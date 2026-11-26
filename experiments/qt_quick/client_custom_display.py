@@ -150,11 +150,12 @@ class CustomGalleryDisplay:
                 else hashlib.sha256((library.root / "manifest.json").read_bytes()).hexdigest()
             )
             route_hash = _route_hash(state["points"])
+            theme = state.get("theme", "original")
             with self._lock:
                 point_numbers, numbers_generation = self._point_numbers, self._numbers_generation
             reference_hash = mask_sha256(reference.clean_mask)
             identity = dict(season=season, kind="custom-gallery", galleryId=gallery_id, libraryVersion=library.version,
-                libraryManifestSha256=manifest_hash, routeSha256=route_hash,
+                libraryManifestSha256=manifest_hash, routeSha256=route_hash, theme=theme,
                 pointNumbers=point_numbers, mapId=str(map_id), floor=str(floor), referencePath=str(reference.path),
                 referenceBinding=deepcopy(binding), referenceMaskSha256=reference_hash,
                 structureVersionKey=reference.metadata.get("structureVersionKey"))
@@ -162,8 +163,10 @@ class CustomGalleryDisplay:
             with self._lock:
                 cached = self._layers.get(key)
             if cached is None:
-                pixels = (library.render_layer(str(map_id), str(floor), reference, state["points"], point_numbers=point_numbers)
-                          if scope is not None else render_game_layer(library, str(map_id), str(floor), state["points"], point_numbers=point_numbers))
+                pixels = (library.render_layer(str(map_id), str(floor), reference, state["points"],
+                                               point_numbers=point_numbers, theme=theme)
+                          if scope is not None else render_game_layer(library, str(map_id), str(floor), state["points"],
+                                                                      point_numbers=point_numbers, theme=theme))
                 if (pixels.dtype != np.uint8 or pixels.ndim != 3 or pixels.shape[2] != 4
                         or tuple(pixels.shape[:2]) != tuple(reference.shape)):
                     raise ValueError("custom-gallery-native-canvas-mismatch")
@@ -183,6 +186,7 @@ class CustomGalleryDisplay:
             )
             if (current is None or current["library"] is not library
                     or _route_hash(current["points"]) != route_hash
+                    or current.get("theme", "original") != theme
                     or current_manifest_hash != manifest_hash):
                 raise ValueError("custom-gallery-changed-during-render")
             library.validate_reference(map_id, str(floor), reference.clean_mask)

@@ -60,6 +60,26 @@ HIGHLIGHT_COLORS = (
     ("#FF4D4F", "红框"),
     ("#63CAFF", "蓝框"),
 )
+BASE_THEMES = (
+    ("original", "原版底图", None, None),
+    ("warm-brown", "暖棕蓝灰", (178, 123, 87), (92, 111, 158)),
+    ("dark-slate", "暗夜高对比", (142, 96, 62), (62, 79, 114)),
+    ("cool-blue", "清爽冰蓝", (126, 166, 214), (75, 99, 135)),
+)
+BASE_THEME_MAP = {tid: (room_rgb, hall_rgb) for tid, _name, room_rgb, hall_rgb in BASE_THEMES}
+DEFAULT_THEME = "original"
+ROUTE_STYLE = {
+    "canvasBaseWidth": 4.2,
+    "canvasOutlineScale": 1.7,
+    "highlightOutlineWidth": 7.0,
+    "highlightStrokeWidth": 4.2,
+    "highlightFillAlpha": 0.12,
+    "numberFontSize": 15,
+    "numberFill": "#14334b",
+    "numberBorder": "#ffe066",
+    "numberText": "#ffe873",
+    "outlineColor": "#0f1b28",
+}
 MAX_POINTS = 128
 PICK_RADIUS = 45  # Native pixels: within one road tile (60 px) of a point.
 PROFILE_PREFIX = "custom:"
@@ -288,6 +308,19 @@ class FloorGraph:
         distance = np.hypot(self.points[:, 0] - x, self.points[:, 1] - y)
         index = int(np.argmin(distance))
         return index if distance[index] <= radius else None
+
+    def room_mask_canvas(self, shape_hw: tuple[int, int], *, pad: float = 14.0) -> np.ndarray:
+        """Build a uint8 mask (255 inside rooms, 0 outside) on ``shape_hw`` for base recoloring."""
+        h, w = int(shape_hw[0]), int(shape_hw[1])
+        mask = np.zeros((h, w), dtype=np.uint8)
+        for room, flag in self.is_room.items():
+            if not flag:
+                continue
+            poly = self.room_contour(room, pad=pad)
+            if poly and len(poly) >= 3:
+                pts = np.round(np.asarray(poly, dtype=np.float32)).astype(np.int32).reshape((-1, 1, 2))
+                cv2.fillPoly(mask, [pts], 255)
+        return mask
 
     def room_contour(self, room: str, *, pad: float = 14.0) -> list[tuple[float, float]] | None:
         """Trace the actual room shape polygon from all graph nodes belonging to ``room``."""
@@ -571,6 +604,47 @@ def _font(size):
 ROUTE_OUTLINE = (15, 27, 40, 255)
 
 
+def recolor_base_image(image: Image.Image, room_mask: np.ndarray | None, theme_id: str) -> Image.Image:
+    """Apply a unified base map color theme while preserving transparency, walls, and colored door icons."""
+    theme = BASE_THEME_MAP.get(str(theme_id or DEFAULT_THEME))
+    if not theme or theme[0] is None:
+        return image
+    room_rgb, hall_rgb = theme
+    rgba = np.asarray(image.convert("RGBA")).copy()
+    alpha = rgba[:, :, 3]
+    visible = alpha > 16
+    if not np.any(visible):
+        return image
+    r = rgba[:, :, 0].astype(np.float32)
+    g = rgba[:, :, 1].astype(np.float32)
+    b = rgba[:, :, 2].astype(np.float32)
+    cmax = np.maximum(np.maximum(r, g), b)
+    cmin = np.minimum(np.minimum(r, g), b)
+    sat = (cmax - cmin) / np.maximum(cmax, 1.0)
+    lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+    # Preserve vivid icons (e.g. green exit door, bright markers) and very dark crisp outlines.
+    recolorable = visible & (sat < 0.35) & (lum > 0.14)
+    if not np.any(recolorable):
+        return image
+    # Modulate target color gently by original luminance so subtle wall shading stays readable.
+    shade = np.clip(0.68 + 0.42 * lum, 0.55, 1.12)
+    if room_mask is not None:
+        rm = room_mask
+        if rm.shape[:2] != rgba.shape[:2]:
+            rm = cv2.resize(rm, (rgba.shape[1], rgba.shape[0]), interpolation=cv2.INTER_NEAREST)
+        in_room = recolorable & (rm > 0)
+        in_hall = recolorable & (rm == 0)
+    else:
+        in_room = np.zeros_like(recolorable)
+        in_hall = recolorable
+    for ch in range(3):
+        if np.any(in_room):
+            rgba[:, :, ch][in_room] = np.clip(room_rgb[ch] * shade[in_room], 0, 255).astype(np.uint8)
+        if np.any(in_hall):
+            rgba[:, :, ch][in_hall] = np.clip(hall_rgb[ch] * shade[in_hall], 0, 255).astype(np.uint8)
+    return Image.fromarray(rgba, "RGBA")
+
+
 def draw_route(draw: ImageDraw.ImageDraw, transform, lines, markers, *, width: float, pill: float,
                marker_offset=0, marker_bounds=None, width_scales=None, highlights=()):
     """Draw room contour highlights, route lines, and numbered markers."""
@@ -613,7 +687,8 @@ def draw_route(draw: ImageDraw.ImageDraw, transform, lines, markers, *, width: f
         draw.text((cx, cy), label, fill=(255, 232, 115, 255), font=font, anchor="mm")
 
 
-def render_game_layer(library: CustomMapLibrary, map_id, floor, points, *, point_numbers=None) -> np.ndarray:
+def render_game_layer(library: CustomMapLibrary, map_id, floor, points, *, point_numbers=None,
+                      theme: str = DEFAULT_THEME) -> np.ndarray:
     """Straight-alpha BGRA on the native canvas: legacy art, entrances, route."""
     asset = library.floor(map_id, floor)
     art = np.asarray(library.image(map_id, floor))
@@ -621,6 +696,11 @@ def render_game_layer(library: CustomMapLibrary, map_id, floor, points, *, point
     warped = cv2.warpAffine(art, asset.to_native[:2], (width, height), flags=cv2.INTER_LINEAR,
                             borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0, 0))
     canvas = Image.fromarray(warped, "RGBA")
+    if theme and theme != DEFAULT_THEME and theme in BASE_THEME_MAP:
+        graph_for_theme = library.graph(map_id)
+        fg = graph_for_theme.floors.get(floor)
+        rmask = fg.room_mask_canvas((height, width)) if fg is not None else None
+        canvas = recolor_base_image(canvas, rmask, theme)
     scale = float(np.sqrt(abs(np.linalg.det(asset.to_native[:2, :2]))))
     icon = None if library.art_includes_exits else library.exit_icon()
     if icon is not None:
@@ -686,6 +766,8 @@ def _clean_gallery(raw, *, scope=None) -> dict | None:
         if points:
             maps[str(map_id)] = dict(points=points)
     gallery = dict(id=raw["id"], name=str(raw.get("name") or "未命名图库")[:24], maps=maps)
+    if raw.get("theme") in BASE_THEME_MAP and raw.get("theme") != DEFAULT_THEME:
+        gallery["theme"] = raw["theme"]
     if scope is not None:
         gallery.update(routeCatalogId=scope.id, scenario=scope.scenario, mode=scope.mode)
     if isinstance(raw.get("originWorkId"), str) and raw["originWorkId"]:
@@ -900,6 +982,33 @@ class GalleryStore:
                 raise self._save_error()
             self.revision += 1
             return gallery["id"]
+
+    def theme(self, gallery_id) -> str:
+        with self._lock:
+            row = self._find(gallery_id)
+            value = row.get("theme") if row else None
+            return value if value in BASE_THEME_MAP else DEFAULT_THEME
+
+    def set_theme(self, gallery_id, theme_id: str) -> bool:
+        if theme_id not in BASE_THEME_MAP:
+            raise RouteError("不支持的底图配色主题")
+        with self._lock:
+            row = self._find(gallery_id)
+            if row is None or self.readonly(gallery_id):
+                raise RouteError("默认图库只读，请先复制后再修改底图配色")
+            old = row.get("theme")
+            if theme_id == DEFAULT_THEME:
+                row.pop("theme", None)
+            else:
+                row["theme"] = theme_id
+            if not self._save():
+                if old is None:
+                    row.pop("theme", None)
+                else:
+                    row["theme"] = old
+                return False
+            self.revision += 1
+            return True
 
     def route(self, gallery_id, map_id) -> list[dict]:
         with self._lock:

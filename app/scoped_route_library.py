@@ -154,13 +154,15 @@ class ScopedRouteLibrary:
         if mask_sha256(clean_mask) != expected:
             raise RouteError("自定义地图与当前游戏结构版本不一致")
 
-    def render_layer(self, mid, floor, reference, points, *, point_numbers=False):
+    def render_layer(self, mid, floor, reference, points, *, point_numbers=False, theme="original"):
         import cv2
         from PIL import ImageDraw
-        from custom_maps import draw_route, marker_groups
+        from custom_maps import DEFAULT_THEME, BASE_THEME_MAP, draw_route, marker_groups, recolor_base_image
         self.validate_reference(mid, floor, reference.clean_mask)
         matrix, _expected = self.display_registration(mid, floor)
         canvas = self.image(mid, floor)
+        if theme and theme != DEFAULT_THEME and theme in BASE_THEME_MAP:
+            canvas = recolor_base_image(canvas, None, theme)
         graph = self.graph(mid)
         segments = graph.plan(points)
         markers = marker_groups(points, floor, per_floor=True) if point_numbers else []

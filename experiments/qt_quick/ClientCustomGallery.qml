@@ -70,9 +70,21 @@ Item {
         }
         Label { visible: !root.editing; text: "选择图库，再点地图排好路线。修改会自动保存。"; color: "#526785"; Layout.fillWidth: true; wrapMode: Text.WordWrap }
         RowLayout {
-            visible: root.editing; Layout.fillWidth: true
+            visible: root.editing; Layout.fillWidth: true; spacing: 10
             RoutePointNumbersSwitch {}
             Label { text: "每层从 1 开始 · 重复选点合并显示"; color: "#526785"; Layout.fillWidth: true; wrapMode: Text.WordWrap }
+            Label { text: "底图配色"; color: "#526785" }
+            ComboBox {
+                objectName: "customThemeChoice"
+                Layout.preferredWidth: 120
+                model: root.state.themes || []
+                textRole: "name"; valueRole: "id"
+                currentIndex: root.selectedIndex(root.state.themes || [], root.state.theme || "original")
+                enabled: !root.state.busy && !root.state.pendingKind && !root.state.readonly
+                ToolTip.visible: hovered; ToolTip.delay: 300
+                ToolTip.text: root.state.readonly ? "默认图库只读，复制后可切换底图配色" : "切换底图配色风格（当前图库生效，并同步到游戏浮层）"
+                onActivated: customGalleryService.setTheme(currentValue)
+            }
         }
         Label { visible: settingsService && (settingsService.loadFailed || settingsService.message.indexOf("失败") >= 0); text: settingsService ? settingsService.message : ""; color: "#b91c1c"; Layout.fillWidth: true; wrapMode: Text.WordWrap }
         RowLayout {
@@ -236,6 +248,13 @@ Item {
                             var scale=art.paintedWidth/root.state.imageWidth
                             var ox=(width-art.paintedWidth)/2, oy=(height-art.paintedHeight)/2
                             ctx.translate(ox,oy); ctx.scale(scale,scale)
+                            var style = root.state.style || {}
+                            var outlineColor = style.outlineColor || "#0f1b28"
+                            var baseW = style.canvasBaseWidth || 4.2
+                            var outlineScale = style.canvasOutlineScale || 1.7
+                            var hlOutW = style.highlightOutlineWidth || 7.0
+                            var hlStrokeW = style.highlightStrokeWidth || 4.2
+                            var hlAlpha = style.highlightFillAlpha !== undefined ? style.highlightFillAlpha : 0.12
                             var highlights=root.state.highlights || []
                             for (var h=0; h<highlights.length; ++h) {
                                 var poly=highlights[h].points || []
@@ -245,13 +264,13 @@ Item {
                                 for (var hp=1; hp<poly.length; ++hp) ctx.lineTo(poly[hp].x, poly[hp].y)
                                 ctx.closePath()
                                 ctx.save()
-                                ctx.globalAlpha=0.12
+                                ctx.globalAlpha=hlAlpha
                                 ctx.fillStyle=highlights[h].color
                                 ctx.fill()
                                 ctx.restore()
-                                ctx.strokeStyle="#0f1b28"; ctx.lineWidth=7.0/scale; ctx.lineJoin="round"
+                                ctx.strokeStyle=outlineColor; ctx.lineWidth=hlOutW/scale; ctx.lineJoin="round"
                                 ctx.stroke()
-                                ctx.strokeStyle=highlights[h].color; ctx.lineWidth=4.2/scale; ctx.lineJoin="round"
+                                ctx.strokeStyle=highlights[h].color; ctx.lineWidth=hlStrokeW/scale; ctx.lineJoin="round"
                                 ctx.stroke()
                             }
                             var lines=root.state.lines
@@ -263,21 +282,25 @@ Item {
                                     var wScale=lines[i].widthScale || 1.0
                                     ctx.beginPath(); ctx.moveTo(pts[0].x,pts[0].y)
                                     for (var j=1; j<pts.length; ++j) ctx.lineTo(pts[j].x,pts[j].y)
-                                    ctx.strokeStyle=pass === 0 ? "#0f1b28" : lines[i].color
-                                    ctx.lineWidth=(pass === 0 ? 6.8 * wScale : 4.0 * wScale)/scale
+                                    ctx.strokeStyle=pass === 0 ? outlineColor : lines[i].color
+                                    ctx.lineWidth=(pass === 0 ? baseW * outlineScale * wScale : baseW * wScale)/scale
                                     ctx.lineJoin="round"; ctx.lineCap="round"; ctx.stroke()
                                 }
                             }
                             if (!root.showPointNumbers) return
+                            var numFont = style.numberFontSize || 15
+                            var numFill = style.numberFill || "#14334b"
+                            var numBorder = style.numberBorder || "#ffe066"
+                            var numText = style.numberText || "#ffe873"
                             for (var k=0; k<root.state.markers.length; ++k) {
                                 var marker=root.state.markers[k]
-                                ctx.font="bold "+(15/scale)+"px sans-serif";ctx.textAlign="center";ctx.textBaseline="middle"
+                                ctx.font="bold "+(numFont/scale)+"px sans-serif";ctx.textAlign="center";ctx.textBaseline="middle"
                                 var half=Math.max(13/scale,ctx.measureText(marker.label).width/2+7/scale)
                                 var mx=Math.max(half, Math.min(root.state.imageWidth-half,marker.x))
                                 var my=Math.max(14/scale,marker.y-28/scale)
-                                ctx.fillStyle="#14334b";ctx.fillRect(mx-half,my-12/scale,half*2,24/scale)
-                                ctx.strokeStyle="#ffe066";ctx.lineWidth=1.4/scale;ctx.strokeRect(mx-half,my-12/scale,half*2,24/scale)
-                                ctx.fillStyle="#ffe873";ctx.fillText(marker.label,mx,my)
+                                ctx.fillStyle=numFill;ctx.fillRect(mx-half,my-12/scale,half*2,24/scale)
+                                ctx.strokeStyle=numBorder;ctx.lineWidth=1.4/scale;ctx.strokeRect(mx-half,my-12/scale,half*2,24/scale)
+                                ctx.fillStyle=numText;ctx.fillText(marker.label,mx,my)
                             }
                         }
                     }

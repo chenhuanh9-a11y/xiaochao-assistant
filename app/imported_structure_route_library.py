@@ -190,49 +190,99 @@ class _WalkableFloor:
                     heapq.heappush(open_heap, (ng + h, ng, nx, ny))
         return [start, goal]
 
-    def room_contour_at(self, x: float, y: float) -> list[tuple[float, float]]:
-        """Trace the actual room contour polygon containing ``(x, y)`` from the walkable mask."""
+    def _ensure_rooms(self):
+        """Segment rooms from narrow corridors once per floor for snapping, contours, and recoloring."""
+        if getattr(self, "_rooms_ready", False):
+            return
         self._ensure_grid()
         grid = self._grid
-        gh, gw = grid.shape
-        gx = min(gw - 1, max(0, int(round(x / self._step))))
-        gy = min(gh - 1, max(0, int(round(y / self._step))))
-        # Morphological opening separates rooms from narrow corridors while keeping true room shapes.
         u8 = (grid.astype(np.uint8) * 255)
         ksize = max(5, int(round(44.0 / max(self._step, 1.0))) | 1)
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize))
         opened = cv2.morphologyEx(u8, cv2.MORPH_OPEN, kernel)
-        if opened[gy, gx] > 0:
-            num, labels, stats, _ = cv2.connectedComponentsWithStats(opened, connectivity=4)
-            lbl = int(labels[gy, gx])
-            if 0 < lbl < num:
-                bx, by, bw, bh, _area = stats[lbl]
-                if bw * self._step <= self.size[0] * 0.55 and bh * self._step <= self.size[1] * 0.55:
-                    comp_mask = np.where(labels == lbl, np.uint8(255), np.uint8(0))
-                    # Slightly dilate back to recover edge pixels eroded by opening, clipped to walkable grid.
-                    k_back = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (max(3, ksize // 2 | 1), max(3, ksize // 2 | 1)))
-                    comp_mask = cv2.bitwise_and(cv2.dilate(comp_mask, k_back, iterations=1), u8)
-                    contours, _ = cv2.findContours(comp_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-                    if contours:
-                        largest = max(contours, key=cv2.contourArea)
-                        peri = cv2.arcLength(largest, True)
-                        approx = cv2.approxPolyDP(largest, max(1.0, 0.012 * peri), True)
-                        poly = [
-                            (
-                                max(0.0, min(float(self.size[0] - 1), float(pt[0][0]) * self._step + self._step * 0.5)),
-                                max(0.0, min(float(self.size[1] - 1), float(pt[0][1]) * self._step + self._step * 0.5)),
-                            )
-                            for pt in approx
-                        ]
-                        if len(poly) >= 3:
-                            return poly
-        # Fallback for narrow corridors: compact diamond/octagon marker around the point.
+        num, labels, stats, centroids = cv2.connectedComponentsWithStats(opened, connectivity=4)
+        k_back = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (max(3, ksize // 2 | 1), max(3, ksize // 2 | 1)))
+        rooms = {}
+        label_to_room = {}
+        room_mask = np.zeros_like(u8)
+        candidates = []
+        for lbl in range(1, num):
+            bx, by, bw, bh, area = stats[lbl]
+            if area < 4:
+                continue
+            if bw * self._step > self.image_size[0] * 0.58 or bh * self._step > self.image_size[1] * 0.58:
+                continue
+            cx = float(centroids[lbl][0]) * self._step + self._step * 0.5
+            cy = float(centroids[lbl][1]) * self._step + self._step * 0.5
+            candidates.append((round(cy / 20.0), round(cx / 20.0), lbl, cx, cy))
+        candidates.sort()
+        for idx, (_ry, _rx, lbl, cx, cy) in enumerate(candidates):
+            rid = f"r-{idx}"
+            comp_mask = np.where(labels == lbl, np.uint8(255), np.uint8(0))
+            comp_mask = cv2.bitwise_and(cv2.dilate(comp_mask, k_back, iterations=1), u8)
+            room_mask = cv2.bitwise_or(room_mask, comp_mask)
+            contours, _ = cv2.findContours(comp_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            poly = []
+            if contours:
+                largest = max(contours, key=cv2.contourArea)
+                peri = cv2.arcLength(largest, True)
+                approx = cv2.approxPolyDP(largest, max(1.0, 0.012 * peri), True)
+                poly = [
+                    (
+                        max(0.0, min(float(self.image_size[0] - 1), float(pt[0][0]) * self._step + self._step * 0.5)),
+                        max(0.0, min(float(self.image_size[1] - 1), float(pt[0][1]) * self._step + self._step * 0.5)),
+                    )
+                    for pt in approx
+                ]
+            snapped_center = self.snap(cx, cy) or (cx, cy)
+            rooms[rid] = dict(center=snapped_center, contour=poly)
+            label_to_room[lbl] = rid
+        self._room_labels = labels
+        self._label_to_room = label_to_room
+        self._rooms = rooms
+        self._room_mask = room_mask
+        self._rooms_ready = True
+
+    def room_mask_canvas(self, shape_hw: tuple[int, int]) -> np.ndarray:
+        self._ensure_rooms()
+        h, w = int(shape_hw[0]), int(shape_hw[1])
+        if self._room_mask.shape[:2] == (h, w):
+            return self._room_mask
+        return cv2.resize(self._room_mask, (w, h), interpolation=cv2.INTER_NEAREST)
+
+    def pick_target(self, x: float, y: float) -> tuple[str, str | None, tuple[float, float]] | None:
+        snapped = self.snap(x, y)
+        if snapped is None:
+            return None
+        self._ensure_rooms()
+        sx, sy = snapped
+        gh, gw = self._room_labels.shape
+        gx = min(gw - 1, max(0, int(round(sx / self._step))))
+        gy = min(gh - 1, max(0, int(round(sy / self._step))))
+        lbl = int(self._room_labels[gy, gx])
+        rid = self._label_to_room.get(lbl)
+        if rid is not None:
+            return ("room", rid, self._rooms[rid]["center"])
+        return ("via", None, snapped)
+
+    def room_contour_at(self, x: float, y: float, room: str | None = None) -> list[tuple[float, float]]:
+        """Trace the actual room contour polygon for ``room`` or containing ``(x, y)``."""
+        self._ensure_rooms()
+        if room and room in self._rooms and len(self._rooms[room]["contour"]) >= 3:
+            return list(self._rooms[room]["contour"])
+        gh, gw = self._room_labels.shape
+        gx = min(gw - 1, max(0, int(round(x / self._step))))
+        gy = min(gh - 1, max(0, int(round(y / self._step))))
+        rid = self._label_to_room.get(int(self._room_labels[gy, gx]))
+        if rid and len(self._rooms[rid]["contour"]) >= 3:
+            return list(self._rooms[rid]["contour"])
+        # Fallback for narrow corridors: compact diamond around the point.
         r = 30.0
         return [
             (max(0.0, x - r), y),
             (x, max(0.0, y - r)),
-            (min(float(self.size[0] - 1), x + r), y),
-            (x, min(float(self.size[1] - 1), y + r)),
+            (min(float(self.image_size[0] - 1), x + r), y),
+            (x, min(float(self.image_size[1] - 1), y + r)),
         ]
 
 
@@ -247,6 +297,8 @@ class _ImportedStructureGraph:
         for fid in self.floor_order:
             row = library._maps[map_id]["floors"][fid]
             self.floors[fid] = _WalkableFloor(row["size"], row.get("mask_cache"))
+        # Optional cross-floor stair transitions declared by the structure package.
+        self.stairs: list[dict] = list(library._maps[map_id].get("stairs") or ())
         self.template_id = map_id
         self.navigation_digest = hashlib.sha256(
             f"imported-structure:{library.version}:{map_id}:{','.join(self.floor_order)}".encode("utf-8")
@@ -257,11 +309,40 @@ class _ImportedStructureGraph:
         wf = self.floors.get(fid)
         if wf is None:
             raise RouteError("地图楼层不属于当前结构包")
-        snapped = wf.snap(x, y)
-        if snapped is None:
+        picked = wf.pick_target(x, y)
+        if picked is None:
             raise RouteError("请点击地图内可通行区域")
-        cx, cy = snapped
-        return dict(floor=fid, x=round(cx, 2), y=round(cy, 2), kind="via", room=None)
+        kind, room, (cx, cy) = picked
+        return dict(floor=fid, x=round(cx, 2), y=round(cy, 2), kind=kind, room=room)
+
+    def _cross_floor_segments(self, src_floor, src_pos, dst_floor, dst_pos, color, width, end_idx):
+        """If the structure package declares stair transitions, route src -> stair -> dst."""
+        if not self.stairs:
+            return []
+        best = None
+        for st in self.stairs:
+            a, b = st.get("from"), st.get("to")
+            if not isinstance(a, dict) or not isinstance(b, dict):
+                continue
+            af, bf = str(a.get("floor", "")), str(b.get("floor", ""))
+            pairs = []
+            if af == src_floor and bf == dst_floor:
+                pairs.append(((float(a["x"]), float(a["y"])), (float(b["x"]), float(b["y"]))))
+            if st.get("bidirectional", True) and bf == src_floor and af == dst_floor:
+                pairs.append(((float(b["x"]), float(b["y"])), (float(a["x"]), float(a["y"]))))
+            for sp, dp in pairs:
+                score = math.hypot(src_pos[0] - sp[0], src_pos[1] - sp[1]) + math.hypot(dst_pos[0] - dp[0], dst_pos[1] - dp[1])
+                if best is None or score < best[0]:
+                    best = (score, sp, dp)
+        if best is None:
+            return []
+        _, sp, dp = best
+        p1 = self.floors[src_floor].shortest_path(src_pos, sp)
+        p2 = self.floors[dst_floor].shortest_path(dp, dst_pos)
+        return [
+            dict(floor=src_floor, color=color, width=width, points=p1, end=end_idx),
+            dict(floor=dst_floor, color=color, width=width, points=p2, end=end_idx),
+        ]
 
     def plan(self, points):
         segments = []
@@ -273,11 +354,14 @@ class _ImportedStructureGraph:
                 continue
             pos = (float(pt["x"]), float(pt["y"]))
             color = str(pt.get("color") or DEFAULT_COLOR)
+            width = pt.get("width") or "normal"
             is_start = bool(pt.get("start", pt.get("newStart", False)))
-            if prev is not None and not is_start and prev[0] == floor:
-                path_pts = self.floors[floor].shortest_path(prev[1], pos)
-                segments.append(dict(floor=floor, color=color, width=pt.get("width") or "normal",
-                                     points=path_pts, end=idx))
+            if prev is not None and not is_start:
+                if prev[0] == floor:
+                    path_pts = self.floors[floor].shortest_path(prev[1], pos)
+                    segments.append(dict(floor=floor, color=color, width=width, points=path_pts, end=idx))
+                else:
+                    segments.extend(self._cross_floor_segments(prev[0], prev[1], floor, pos, color, width, idx))
             prev = (floor, pos)
         return segments
 
@@ -304,7 +388,7 @@ class _ImportedStructureGraph:
                 continue
             color = pt.get("highlight")
             if _valid_color(color):
-                poly = wf.room_contour_at(float(pt["x"]), float(pt["y"]))
+                poly = wf.room_contour_at(float(pt["x"]), float(pt["y"]), room=pt.get("room"))
                 if len(poly) >= 3:
                     polygons.append((poly, color.upper()))
         return polygons
@@ -412,6 +496,24 @@ class ImportedStructureRouteLibrary:
                 raw_floors = tuple(map(str, pack_doc.get("floors", ()))) or self.floor_ids
                 self.floor_ids = raw_floors
                 self.floor_labels = {fl: self.floor_labels.get(fl, _floor_label(fl)) for fl in raw_floors}
+                stairs_by_map: dict[str, list[dict]] = {}
+                stairs_rel = (comp_ref.metadata.get("runtimeInterfaces") or {}).get("stairs")
+                if stairs_rel:
+                    try:
+                        import json as _json
+                        stairs_doc = _json.loads(reader(base_view.path(stairs_rel)).decode("utf-8"))
+                        if isinstance(stairs_doc, dict):
+                            raw_maps = stairs_doc.get("maps")
+                            if isinstance(raw_maps, dict):
+                                for k, v in raw_maps.items():
+                                    if isinstance(v, list):
+                                        stairs_by_map[str(k)] = v
+                            elif isinstance(raw_maps, list):
+                                for item in raw_maps:
+                                    if isinstance(item, dict) and item.get("id") and isinstance(item.get("stairs"), list):
+                                        stairs_by_map[str(item["id"])] = item["stairs"]
+                    except (OSError, ValueError, KeyError, TypeError):
+                        stairs_by_map = {}
                 version_dir = self.cache_root / f"{self.scope.season}_{self.scope.runtime_mode}_{comp_ref.manifest_sha256[:12]}"
                 version_dir.mkdir(parents=True, exist_ok=True)
                 self.root = version_dir
@@ -458,7 +560,7 @@ class ImportedStructureRouteLibrary:
                                 display_rel=display_rel,
                             )
                     if floor_entries:
-                        self._maps[mid] = dict(name=name, floors=floor_entries)
+                        self._maps[mid] = dict(name=name, floors=floor_entries, stairs=stairs_by_map.get(mid, []))
             if not self._maps:
                 self.error = f"「{self.scope.label}」结构包中没有可绘制的地图图层"
         except Exception as error:
@@ -601,10 +703,15 @@ class ImportedStructureRouteLibrary:
         if not self.has(mid) or clean_mask is None:
             raise RouteError("自定义地图与当前结构包不匹配")
 
-    def render_layer(self, mid, floor, reference, points, *, point_numbers=False):
+    def render_layer(self, mid, floor, reference, points, *, point_numbers=False, theme="original"):
+        from custom_maps import DEFAULT_THEME, BASE_THEME_MAP, recolor_base_image
         self.validate_reference(mid, floor, reference.clean_mask)
         canvas = self.image(mid, floor)
         graph = self.graph(mid)
+        if theme and theme != DEFAULT_THEME and theme in BASE_THEME_MAP:
+            wf = graph.floors.get(str(floor))
+            rmask = wf.room_mask_canvas((canvas.height, canvas.width)) if wf is not None else None
+            canvas = recolor_base_image(canvas, rmask, theme)
         segments = graph.plan(points)
         markers = marker_groups(points, str(floor), per_floor=True) if point_numbers else []
         draw_route(

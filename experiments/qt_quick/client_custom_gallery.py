@@ -18,9 +18,10 @@ if str(APP_ROOT) not in sys.path:
     sys.path.insert(0, str(APP_ROOT))
 from route_scopes import SCOPES
 from scoped_route_library import ScopedRouteLibrary
-from custom_maps import (COLORS, DEFAULT_COLOR, DEFAULT_GALLERY_FILE, FLOORS, FLOOR_LABELS,
-                         GALLERY_SCHEMA, HIGHLIGHT_COLORS, LINE_WIDTHS, MAX_POINTS,
-                         CustomMapLibrary, GalleryStore, RouteError, insertion_index, marker_groups)
+from custom_maps import (BASE_THEMES, BASE_THEME_MAP, COLORS, DEFAULT_COLOR, DEFAULT_GALLERY_FILE,
+                         DEFAULT_THEME, FLOORS, FLOOR_LABELS, GALLERY_SCHEMA, HIGHLIGHT_COLORS,
+                         LINE_WIDTHS, MAX_POINTS, ROUTE_STYLE, CustomMapLibrary, GalleryStore,
+                         RouteError, insertion_index, marker_groups, recolor_base_image)
 
 
 class _Signals(QObject):
@@ -111,6 +112,8 @@ class CustomGalleryService(QObject):
                     lineWidth=self._line_width,
                     lineWidths=[dict(id=k, name=n, scale=s) for k, n, s in LINE_WIDTHS],
                     highlightColors=[dict(value=c, name=n) for c, n in HIGHLIGHT_COLORS],
+                    themes=[dict(id=tid, name=name) for tid, name, _, _ in BASE_THEMES],
+                    style=dict(ROUTE_STYLE),
                     newStart=self._start, editing=self._editing,
                     canUse=self._use_handler is not None and not self._data_error, inUse=self._in_use)
 
@@ -244,6 +247,7 @@ class CustomGalleryService(QObject):
                 return None
             result = dict(galleryId=str(gallery_id), galleryName=row["name"],
                 points=deepcopy(row.get("maps", {}).get(str(map_id), {}).get("points", [])),
+                theme=row.get("theme", DEFAULT_THEME),
                 library=saved["library"], revision=saved["revision"], diskDigest=saved["digest"],
                 scopeId=scope_id)
         if saved["path"].is_symlink() or _file_digest(saved["path"]) != result["diskDigest"]:
@@ -345,6 +349,7 @@ class CustomGalleryService(QObject):
             self._map = maps[0]["id"] if maps else ""
         state = dict(galleries=galleries, maps=maps, selectedGallery=self._gallery, selectedMap=self._map,
             galleryName=store.name(self._gallery), mapName=self.library.name(self._map),
+            theme=store.theme(self._gallery),
             drawnCount=len(drawn), mapCount=len(maps),
             selectedFloor=self._floor, floors=[], points=[], lines=[], markers=[], readonly=bool(self._data_error) or store.readonly(self._gallery),
             source=store.source(self._gallery), canDelete=not self._data_error and self._gallery != "default",
@@ -382,10 +387,54 @@ class CustomGalleryService(QObject):
         highlights = [dict(points=[xy(p) for p in poly], color=color)
                       for poly, color in raw_highlights if len(poly) >= 3]
         markers = [dict(**xy((x, y)), label=label) for x, y, label in marker_groups(points, self._floor, per_floor=True)]
+        preview_path = self._themed_preview_path(asset, graph, self._floor, state["theme"])
         state.update(floors=[dict(id=f, name=getattr(self.library, "floor_labels", FLOOR_LABELS)[f]) for f in floors], selectedFloor=self._floor,
-            imageUrl=QUrl.fromLocalFile(str(asset.image_path)).toString(), imageWidth=int(asset.image_size[0]),
+            imageUrl=QUrl.fromLocalFile(str(preview_path)).toString(), imageWidth=int(asset.image_size[0]),
             imageHeight=int(asset.image_size[1]), points=points, lines=lines, markers=markers, highlights=highlights)
         return state
+
+    def _themed_preview_path(self, asset, graph, floor: str, theme: str) -> Path:
+        src = Path(asset.image_path)
+        if not theme or theme == DEFAULT_THEME or theme not in BASE_THEME_MAP or not src.is_file():
+            return src
+        try:
+            st = src.stat()
+            key_raw = f"{src}|{st.st_size}|{st.st_mtime_ns}|{self._scope_id}|{self._map}|{floor}|{theme}"
+            digest = hashlib.sha256(key_raw.encode("utf-8")).hexdigest()[:16]
+            cache_dir = self.paths.work_root / "editor-theme-cache"
+            out_path = cache_dir / f"{digest}_{theme}.png"
+            if out_path.is_file():
+                return out_path
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            import cv2
+            import numpy as np
+            from PIL import Image
+            with Image.open(src) as opened:
+                img = opened.convert("RGBA")
+            rmask = None
+            floor_obj = getattr(graph, "floors", {}).get(str(floor))
+            if floor_obj is not None and hasattr(floor_obj, "room_mask_canvas"):
+                to_img = np.asarray(getattr(asset, "to_image", np.eye(3)), dtype=np.float64)
+                if np.allclose(to_img, np.eye(3), atol=1e-4):
+                    rmask = floor_obj.room_mask_canvas((img.height, img.width))
+                else:
+                    native_size = getattr(asset, "native_size", None)
+                    if native_size is not None and len(native_size) == 2:
+                        nw, nh = int(native_size[0]), int(native_size[1])
+                    else:
+                        nw, nh = img.width, img.height
+                    native_rmask = floor_obj.room_mask_canvas((nh, nw))
+                    if native_rmask is not None:
+                        rmask = cv2.warpPerspective(
+                            native_rmask, to_img, (img.width, img.height), flags=cv2.INTER_NEAREST
+                        )
+            recolored = recolor_base_image(img, rmask, theme)
+            tmp_path = out_path.with_suffix(".tmp.png")
+            recolored.save(tmp_path)
+            os.replace(tmp_path, out_path)
+            return out_path
+        except Exception:
+            return src
 
     def _run(self, function, message="", *, galleries_changed=False, on_done=None):
         if self._closed or self._busy or self._pending:
@@ -525,6 +574,16 @@ class CustomGalleryService(QObject):
         if not self._busy and not self._pending and width in [row[0] for row in LINE_WIDTHS]:
             self._line_width = width
             self.changed.emit()
+
+    @Slot(str)
+    def setTheme(self, theme_id):
+        if theme_id not in BASE_THEME_MAP:
+            return
+        def edit():
+            if self._store.readonly(self._gallery):
+                raise ValueError("默认图集只读，请先创建副本")
+            self._write(lambda: self._store.set_theme(self._gallery, theme_id))
+        self._run(edit, "底图风格已保存", galleries_changed=True)
 
     @Slot(int, str)
     def setPointHighlight(self, index, color):
