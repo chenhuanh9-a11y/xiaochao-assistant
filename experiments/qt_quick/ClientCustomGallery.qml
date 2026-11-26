@@ -177,18 +177,33 @@ Item {
                             delegate: Button {
                                 id: swatch
                                 required property var modelData
-                                implicitWidth: 28; implicitHeight: 32
+                                implicitWidth: 26; implicitHeight: 32
                                 focusPolicy: Qt.StrongFocus; hoverEnabled: true
                                 Accessible.name: "路线颜色：" + modelData.name
                                 ToolTip.visible: hovered; ToolTip.text: modelData.name
                                 enabled: !root.state.busy && !root.state.pendingKind && !root.state.readonly
-                                contentItem: Item { Rectangle { anchors.centerIn: parent; width: 18; height: 18; radius: 9; color: swatch.modelData.value; border.color: "#8da4c4" } }
+                                contentItem: Item { Rectangle { anchors.centerIn: parent; width: 17; height: 17; radius: 8.5; color: swatch.modelData.value; border.color: "#8da4c4" } }
                                 background: Rectangle { radius: 6; color: swatch.hovered ? "#e7effc" : "transparent"; border.color: swatch.activeFocus || root.state.color === swatch.modelData.value ? "#2f66eb" : "transparent"; border.width: 2 }
                                 onClicked: customGalleryService.setColor(modelData.value)
                             }
                         }
+                        Rectangle { width: 1; height: 20; color: "#d6e0ef" }
+                        Repeater {
+                            model: root.state.lineWidths || []
+                            delegate: AppButton {
+                                required property var modelData
+                                variant: "segment"
+                                text: modelData.name
+                                implicitWidth: 34; implicitHeight: 30; padding: 4
+                                selected: (root.state.lineWidth || "normal") === modelData.id
+                                enabled: !root.state.busy && !root.state.pendingKind && !root.state.readonly
+                                ToolTip.visible: hovered; ToolTip.text: "路线粗细：" + modelData.name
+                                onClicked: customGalleryService.setLineWidth(modelData.id)
+                            }
+                        }
                         Item { Layout.fillWidth: true }
                         AppButton {
+                            variant: "outline"
                             text: root.state.newStart ? "取消新起点" : "新起点"; implicitWidth: 86
                             enabled: !root.state.readonly && !root.state.busy
                             ToolTip.visible: hovered; ToolTip.delay: 300
@@ -221,29 +236,43 @@ Item {
                             var scale=art.paintedWidth/root.state.imageWidth
                             var ox=(width-art.paintedWidth)/2, oy=(height-art.paintedHeight)/2
                             ctx.translate(ox,oy); ctx.scale(scale,scale)
+                            var highlights=root.state.highlights || []
+                            for (var h=0; h<highlights.length; ++h) {
+                                var box=highlights[h]
+                                ctx.save()
+                                ctx.globalAlpha=0.14
+                                ctx.fillStyle=box.color
+                                ctx.fillRect(box.x, box.y, box.w, box.h)
+                                ctx.restore()
+                                ctx.strokeStyle="#0f1b28"; ctx.lineWidth=7.5/scale; ctx.lineJoin="round"
+                                ctx.strokeRect(box.x, box.y, box.w, box.h)
+                                ctx.strokeStyle=box.color; ctx.lineWidth=4.5/scale; ctx.lineJoin="round"
+                                ctx.strokeRect(box.x, box.y, box.w, box.h)
+                            }
                             var lines=root.state.lines
                             // Same as custom_maps.draw_route and the Android route: every
                             // dark outline first, then the colours, so crossings keep colour.
                             for (var pass=0; pass<2; ++pass) {
                                 for (var i=0; i<lines.length; ++i) {
                                     var pts=lines[i].points; if (!pts.length) continue
+                                    var wScale=lines[i].widthScale || 1.0
                                     ctx.beginPath(); ctx.moveTo(pts[0].x,pts[0].y)
                                     for (var j=1; j<pts.length; ++j) ctx.lineTo(pts[j].x,pts[j].y)
                                     ctx.strokeStyle=pass === 0 ? "#0f1b28" : lines[i].color
-                                    ctx.lineWidth=(pass === 0 ? 6.8 : 4)/scale
+                                    ctx.lineWidth=(pass === 0 ? 6.8 * wScale : 4.0 * wScale)/scale
                                     ctx.lineJoin="round"; ctx.lineCap="round"; ctx.stroke()
                                 }
                             }
                             if (!root.showPointNumbers) return
                             for (var k=0; k<root.state.markers.length; ++k) {
                                 var marker=root.state.markers[k]
-                                ctx.font="bold "+(13/scale)+"px sans-serif";ctx.textAlign="center";ctx.textBaseline="middle"
-                                var half=Math.max(12/scale,ctx.measureText(marker.label).width/2+6/scale)
+                                ctx.font="bold "+(15/scale)+"px sans-serif";ctx.textAlign="center";ctx.textBaseline="middle"
+                                var half=Math.max(13/scale,ctx.measureText(marker.label).width/2+7/scale)
                                 var mx=Math.max(half, Math.min(root.state.imageWidth-half,marker.x))
-                                var my=Math.max(13/scale,marker.y-28/scale)
-                                ctx.fillStyle="#14334b";ctx.fillRect(mx-half,my-11/scale,half*2,22/scale)
-                                ctx.strokeStyle="#c6efff";ctx.lineWidth=1/scale;ctx.strokeRect(mx-half,my-11/scale,half*2,22/scale)
-                                ctx.fillStyle="white";ctx.fillText(marker.label,mx,my)
+                                var my=Math.max(14/scale,marker.y-28/scale)
+                                ctx.fillStyle="#14334b";ctx.fillRect(mx-half,my-12/scale,half*2,24/scale)
+                                ctx.strokeStyle="#ffe066";ctx.lineWidth=1.4/scale;ctx.strokeRect(mx-half,my-12/scale,half*2,24/scale)
+                                ctx.fillStyle="#ffe873";ctx.fillText(marker.label,mx,my)
                             }
                         }
                     }
@@ -282,9 +311,30 @@ Item {
                             width: points.width; spacing: 4
                             Label { text: (parent.index+1)+". "+root.floorLabel(parent.modelData.floor)+" "+(parent.modelData.start ? "起点 · " : "")+(parent.modelData.kind === "room" ? "房间" : "必经点"); color: "#354f75"; Layout.fillWidth: true; elide: Text.ElideRight }
                             RowLayout {
-                                AppButton { text: "上移"; implicitWidth: 48; implicitHeight: 30; enabled: parent.parent.index>0 && !root.state.readonly && !root.state.busy; onClicked: customGalleryService.movePoint(parent.parent.index,-1) }
-                                AppButton { text: "下移"; implicitWidth: 48; implicitHeight: 30; enabled: parent.parent.index<root.state.points.length-1 && !root.state.readonly && !root.state.busy; onClicked: customGalleryService.movePoint(parent.parent.index,1) }
-                                AppButton { text: "移除"; implicitWidth: 48; implicitHeight: 30; enabled: !root.state.readonly && !root.state.busy; onClicked: customGalleryService.removePoint(parent.parent.index) }
+                                AppButton { variant: "outline"; text: "上移"; implicitWidth: 48; implicitHeight: 28; enabled: parent.parent.index>0 && !root.state.readonly && !root.state.busy; onClicked: customGalleryService.movePoint(parent.parent.index,-1) }
+                                AppButton { variant: "outline"; text: "下移"; implicitWidth: 48; implicitHeight: 28; enabled: parent.parent.index<root.state.points.length-1 && !root.state.readonly && !root.state.busy; onClicked: customGalleryService.movePoint(parent.parent.index,1) }
+                                AppButton { variant: "danger"; text: "移除"; implicitWidth: 48; implicitHeight: 28; enabled: !root.state.readonly && !root.state.busy; onClicked: customGalleryService.removePoint(parent.parent.index) }
+                            }
+                            RowLayout {
+                                visible: parent.modelData.kind === "room" && !root.state.readonly
+                                spacing: 4
+                                Label { text: "框色"; color: "#526785"; font.pixelSize: 11 }
+                                Repeater {
+                                    model: (root.state.highlightColors || []).filter(function(item) { return !!item.value })
+                                    delegate: Button {
+                                        id: hlBtn
+                                        required property var modelData
+                                        readonly property int pointIndex: parent.parent.index
+                                        readonly property bool activeColor: (parent.parent.modelData.highlight || "") === modelData.value
+                                        implicitWidth: 22; implicitHeight: 22
+                                        hoverEnabled: true
+                                        ToolTip.visible: hovered; ToolTip.text: activeColor ? "取消房间高亮框" : ("高亮房间：" + modelData.name)
+                                        enabled: !root.state.busy && !root.state.pendingKind
+                                        contentItem: Item { Rectangle { anchors.centerIn: parent; width: 14; height: 14; radius: 4; color: hlBtn.modelData.value; border.color: "#354f75"; border.width: 1 } }
+                                        background: Rectangle { radius: 5; color: hlBtn.hovered ? "#e7effc" : "transparent"; border.color: hlBtn.activeColor ? "#2f66eb" : "transparent"; border.width: 2 }
+                                        onClicked: customGalleryService.setPointHighlight(hlBtn.pointIndex, hlBtn.activeColor ? "" : hlBtn.modelData.value)
+                                    }
+                                }
                             }
                         }
                     }

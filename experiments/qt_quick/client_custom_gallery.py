@@ -19,8 +19,8 @@ if str(APP_ROOT) not in sys.path:
 from route_scopes import SCOPES
 from scoped_route_library import ScopedRouteLibrary
 from custom_maps import (COLORS, DEFAULT_COLOR, DEFAULT_GALLERY_FILE, FLOORS, FLOOR_LABELS,
-                         GALLERY_SCHEMA, MAX_POINTS, CustomMapLibrary, GalleryStore,
-                         RouteError, insertion_index, marker_groups)
+                         GALLERY_SCHEMA, HIGHLIGHT_COLORS, LINE_WIDTHS, MAX_POINTS,
+                         CustomMapLibrary, GalleryStore, RouteError, insertion_index, marker_groups)
 
 
 class _Signals(QObject):
@@ -85,13 +85,14 @@ class CustomGalleryService(QObject):
         self._map = ""
         self._floor = "1"
         self._color = DEFAULT_COLOR
+        self._line_width = "normal"
         self._start = False
         self._past, self._future = [], []
         self._use_handler = None
         self._in_use = ""
         self._editing = False
         self._map_metadata = []
-        self._state = dict(galleries=[], maps=[], floors=[], points=[], lines=[], markers=[],
+        self._state = dict(galleries=[], maps=[], floors=[], points=[], lines=[], markers=[], highlights=[],
                            selectedGallery="default", selectedMap="", selectedFloor="1", readonly=True,
                            imageUrl="", imageWidth=0, imageHeight=0, planError="", canUndo=False,
                            canRedo=False, available=False, libraryMessage="正在读取自定义图集")
@@ -107,6 +108,9 @@ class CustomGalleryService(QObject):
                     scopeOptions=[dict(id=x.id, name=x.label, season=x.season, mode=x.mode, runtimeMode=x.runtime_mode) for x in SCOPES.values()], busy=self._busy, message=self._message,
                     pendingKind=self._pending["kind"] if self._pending else "",
                     color=self._color, colors=[dict(value=c, name=n) for c, n in COLORS],
+                    lineWidth=self._line_width,
+                    lineWidths=[dict(id=k, name=n, scale=s) for k, n, s in LINE_WIDTHS],
+                    highlightColors=[dict(value=c, name=n) for c, n in HIGHLIGHT_COLORS],
                     newStart=self._start, editing=self._editing,
                     canUse=self._use_handler is not None and not self._data_error, inUse=self._in_use)
 
@@ -367,12 +371,23 @@ class CustomGalleryService(QObject):
         def xy(point):
             x, y, z = inverse @ [point[0], point[1], 1]
             return dict(x=float(x / z), y=float(y / z))
-        lines = [dict(points=[xy(p) for p in line], color=color)
-                 for line, color in graph.floor_lines(segments, self._floor)]
+        raw_lines = graph.floor_lines(segments, self._floor)
+        width_scales = (graph.floor_line_width_scales(segments, self._floor)
+                        if hasattr(graph, "floor_line_width_scales") else [1.0] * len(raw_lines))
+        lines = [dict(points=[xy(p) for p in line], color=color,
+                      widthScale=width_scales[i] if i < len(width_scales) else 1.0)
+                 for i, (line, color) in enumerate(raw_lines)]
+        raw_highlights = (graph.floor_highlights(points, self._floor)
+                          if hasattr(graph, "floor_highlights") else [])
+        highlights = []
+        for x0, y0, x1, y1, color in raw_highlights:
+            p0, p1 = xy((x0, y0)), xy((x1, y1))
+            highlights.append(dict(x=min(p0["x"], p1["x"]), y=min(p0["y"], p1["y"]),
+                                   w=abs(p1["x"] - p0["x"]), h=abs(p1["y"] - p0["y"]), color=color))
         markers = [dict(**xy((x, y)), label=label) for x, y, label in marker_groups(points, self._floor, per_floor=True)]
         state.update(floors=[dict(id=f, name=getattr(self.library, "floor_labels", FLOOR_LABELS)[f]) for f in floors], selectedFloor=self._floor,
             imageUrl=QUrl.fromLocalFile(str(asset.image_path)).toString(), imageWidth=int(asset.image_size[0]),
-            imageHeight=int(asset.image_size[1]), points=points, lines=lines, markers=markers)
+            imageHeight=int(asset.image_size[1]), points=points, lines=lines, markers=markers, highlights=highlights)
         return state
 
     def _run(self, function, message="", *, galleries_changed=False, on_done=None):
@@ -508,6 +523,28 @@ class CustomGalleryService(QObject):
             self._color = color
             self.changed.emit()
 
+    @Slot(str)
+    def setLineWidth(self, width):
+        if not self._busy and not self._pending and width in [row[0] for row in LINE_WIDTHS]:
+            self._line_width = width
+            self.changed.emit()
+
+    @Slot(int, str)
+    def setPointHighlight(self, index, color):
+        def edit():
+            points = self._store.route(self._gallery, self._map)
+            if not 0 <= index < len(points):
+                raise ValueError("目标已不存在")
+            if points[index].get("kind") != "room":
+                raise ValueError("仅房间目标支持高亮边框")
+            value = str(color or "").strip().upper()
+            if value:
+                points[index]["highlight"] = value
+            else:
+                points[index].pop("highlight", None)
+            self._edit(points)
+        self._run(edit, "房间高亮已保存", galleries_changed=True)
+
     @Slot()
     def toggleNewStart(self):
         if self._busy or self._pending:
@@ -528,6 +565,8 @@ class CustomGalleryService(QObject):
             if target is None:
                 raise ValueError("请点击房间内部或可走的道路")
             target["color"] = self._color
+            if self._line_width in ("thin", "thick"):
+                target["width"] = self._line_width
             if self._start and points:
                 target["start"] = True
             try:

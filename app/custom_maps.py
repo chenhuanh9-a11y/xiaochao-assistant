@@ -37,8 +37,29 @@ SCHEMA = "xingtu-custom-maps-v1"
 GALLERY_SCHEMA = "xingtu-custom-gallery-v1"
 FLOORS = ("B1", "1", "2")
 FLOOR_LABELS = {"B1": "负一楼", "1": "一楼", "2": "二楼"}
-COLORS = (("#63CAFF", "浅蓝"), ("#FFD54F", "黄色"), ("#FF6B81", "粉红"), ("#63E6BE", "绿色"), ("#FFFFFF", "白色"))
+COLORS = (
+    ("#FF4D4F", "主红"),
+    ("#63CAFF", "浅蓝"),
+    ("#FFD54F", "黄色"),
+    ("#C06CFF", "亮紫"),
+    ("#FF6B81", "粉红"),
+    ("#63E6BE", "绿色"),
+    ("#FFFFFF", "白色"),
+)
 DEFAULT_COLOR = "#63CAFF"
+LINE_WIDTHS = (
+    ("thin", "细", 0.72),
+    ("normal", "中", 1.0),
+    ("thick", "粗", 1.45),
+)
+LINE_WIDTH_SCALES = {key: scale for key, _name, scale in LINE_WIDTHS}
+HIGHLIGHT_COLORS = (
+    ("", "无"),
+    ("#FFD54F", "黄框"),
+    ("#C06CFF", "紫框"),
+    ("#FF4D4F", "红框"),
+    ("#63CAFF", "蓝框"),
+)
 MAX_POINTS = 128
 PICK_RADIUS = 45  # Native pixels: within one road tile (60 px) of a point.
 PROFILE_PREFIX = "custom:"
@@ -268,6 +289,16 @@ class FloorGraph:
         index = int(np.argmin(distance))
         return index if distance[index] <= radius else None
 
+    def room_bounds(self, room: str, *, pad: float = 18.0) -> tuple[float, float, float, float] | None:
+        """Tight bounding box around all graph nodes belonging to ``room``."""
+        members = self.room_members.get(room)
+        if not members:
+            return None
+        pts = self.points[members]
+        x0, y0 = float(np.min(pts[:, 0])) - pad, float(np.min(pts[:, 1])) - pad
+        x1, y1 = float(np.max(pts[:, 0])) + pad, float(np.max(pts[:, 1])) + pad
+        return (x0, y0, x1, y1)
+
 
 class MapGraph:
     """Three floors joined by stairs; nodes are (floor, point index)."""
@@ -361,11 +392,12 @@ class MapGraph:
             except RouteError as error:
                 raise RouteError(f"第{index}段：{error}") from None
             segments.append(dict(start=index - 1, end=index, cells=cells, cost=cost,
-                                 color=points[index].get("color") or DEFAULT_COLOR))
+                                 color=points[index].get("color") or DEFAULT_COLOR,
+                                 width=points[index].get("width") or "normal"))
         return segments
 
     def floor_lines(self, segments, floor) -> list[tuple[list[tuple[float, float]], str]]:
-        """Polylines on one floor (native pixels), collinear points merged."""
+        """Polylines on one floor (native pixels), simplified to remove grid zigzags."""
         lines = []
         for segment in segments:
             run = []
@@ -374,9 +406,44 @@ class MapGraph:
                     run.append(tuple(self.floors[floor].points[node[1]]))
                     continue
                 if len(run) >= 2:
-                    lines.append((_merge_collinear(run), segment["color"]))
+                    lines.append((_simplify_polyline(run), segment["color"]))
                 run = []
         return lines
+
+    def floor_line_width_scales(self, segments, floor) -> list[float]:
+        """Per-polyline width multiplier matching ``floor_lines(segments, floor)`` order."""
+        scales = []
+        for segment in segments:
+            run = 0
+            scale = LINE_WIDTH_SCALES.get(segment.get("width"), 1.0)
+            for node in segment["cells"] + [(None, None)]:
+                if node[0] == floor:
+                    run += 1
+                    continue
+                if run >= 2:
+                    scales.append(scale)
+                run = 0
+        return scales
+
+    def floor_highlights(self, points, floor) -> list[tuple[float, float, float, float, str]]:
+        """Highlighted room bounding boxes on ``floor`` as ``(x0, y0, x1, y1, color)``."""
+        fg = self.floors.get(floor)
+        if fg is None:
+            return []
+        seen = {}
+        for point in points:
+            if point.get("floor") != floor or point.get("kind") != "room":
+                continue
+            color = point.get("highlight")
+            room = point.get("room")
+            if room and _valid_color(color):
+                seen[room] = color.upper()
+        boxes = []
+        for room, color in seen.items():
+            bounds = fg.room_bounds(room)
+            if bounds is not None:
+                boxes.append((*bounds, color))
+        return boxes
 
 
 def _merge_collinear(points):
@@ -388,6 +455,39 @@ def _merge_collinear(points):
             out.append(current)
     out.append(points[-1])
     return out
+
+
+def _rdp(points, epsilon: float):
+    if len(points) <= 2:
+        return list(points)
+    ax, ay = points[0]
+    bx, by = points[-1]
+    dx, dy = bx - ax, by - ay
+    denom = math.hypot(dx, dy)
+    best_dist = -1.0
+    best_idx = 0
+    for i in range(1, len(points) - 1):
+        px, py = points[i]
+        if denom > 1e-9:
+            dist = abs(dy * px - dx * py + bx * ay - by * ax) / denom
+        else:
+            dist = math.hypot(px - ax, py - ay)
+        if dist > best_dist:
+            best_dist = dist
+            best_idx = i
+    if best_dist > epsilon:
+        left = _rdp(points[:best_idx + 1], epsilon)
+        right = _rdp(points[best_idx:], epsilon)
+        return left[:-1] + right
+    return [points[0], points[-1]]
+
+
+def _simplify_polyline(points, tolerance: float = 7.0):
+    """Merge collinear segments and smooth tiny grid stair-steps while keeping real corners."""
+    merged = _merge_collinear(points)
+    if len(merged) <= 2 or tolerance <= 0:
+        return merged
+    return _rdp(merged, tolerance)
 
 
 def marker_groups(points, floor, *, per_floor=False) -> list[tuple[float, float, str]]:
@@ -449,32 +549,48 @@ ROUTE_OUTLINE = (15, 27, 40, 255)
 
 
 def draw_route(draw: ImageDraw.ImageDraw, transform, lines, markers, *, width: float, pill: float,
-               marker_offset=0, marker_bounds=None):
-    """Draw lines and pills; ``transform`` maps native points to target pixels."""
-    drawn = [([transform(p) for p in line], color) for line, color in lines]
-    # Same as the Android route: a dark outline about a third of the line width on each side, drawn under
-    # every line first so crossing routes keep their colours.
-    outline = width + max(2.0, width * .7)
-    for stroke, fills in ((outline, [ROUTE_OUTLINE] * len(drawn)), (width, [(*_rgb(color), 255) for _, color in drawn])):
-        for (pts, _), fill in zip(drawn, fills):
+               marker_offset=0, marker_bounds=None, width_scales=None, highlights=()):
+    """Draw room highlights, route lines, and numbered markers."""
+    for x0, y0, x1, y1, color in highlights:
+        p0 = transform((x0, y0))
+        p1 = transform((x1, y1))
+        rx0, rx1 = min(p0[0], p1[0]), max(p0[0], p1[0])
+        ry0, ry1 = min(p0[1], p1[1]), max(p0[1], p1[1])
+        rgb = _rgb(color)
+        box_w = max(2, round(width * 1.15))
+        radius = max(4, round(width * 1.2))
+        draw.rounded_rectangle((rx0, ry0, rx1, ry1), radius=radius,
+                               outline=ROUTE_OUTLINE, width=box_w + max(2, round(width * .6)))
+        draw.rounded_rectangle((rx0, ry0, rx1, ry1), radius=radius,
+                               outline=(*rgb, 255), width=box_w)
+
+    drawn = [([transform(p) for p in line], color,
+              (width_scales[i] if width_scales and i < len(width_scales) else 1.0))
+             for i, (line, color) in enumerate(lines)]
+    # Same as the Android route: dark outline under every line first so crossings keep colour.
+    for is_outline in (True, False):
+        for pts, color, w_scale in drawn:
+            seg_w = width * w_scale
+            stroke = (seg_w + max(2.0, seg_w * .7)) if is_outline else seg_w
+            fill = ROUTE_OUTLINE if is_outline else (*_rgb(color), 255)
             draw.line(pts, fill=fill, width=max(1, round(stroke)), joint="curve")
             r = stroke / 2
             for x, y in (pts[0], pts[-1]):
                 draw.ellipse((x - r, y - r, x + r, y + r), fill=fill)
-    font = _font(max(8, round(pill * 1.2)))
+    font = _font(max(10, round(pill * 1.35)))
     for x, y, label in markers:
         cx, cy = transform((x, y))
         cy -= marker_offset
         text = draw.textlength(label, font=font)
-        half = max(pill, text / 2 + pill * .4)
+        half = max(pill * 1.05, text / 2 + pill * .45)
         if marker_bounds is not None:
             # Keep labels at canvas edges visible after the upward offset.
             canvas_width, canvas_height = marker_bounds
             cx = max(half + 1, min(canvas_width - half - 1, cx))
             cy = max(pill + 1, min(canvas_height - pill - 1, cy))
         draw.rounded_rectangle((cx - half, cy - pill, cx + half, cy + pill), radius=pill, fill=PILL_FILL,
-                               outline=PILL_EDGE, width=max(1, round(pill / 10)))
-        draw.text((cx, cy), label, fill=(255, 255, 255, 255), font=font, anchor="mm")
+                               outline=(255, 224, 102, 255), width=max(1, round(pill / 8)))
+        draw.text((cx, cy), label, fill=(255, 232, 115, 255), font=font, anchor="mm")
 
 
 def render_game_layer(library: CustomMapLibrary, map_id, floor, points, *, point_numbers=None) -> np.ndarray:
@@ -506,7 +622,9 @@ def render_game_layer(library: CustomMapLibrary, map_id, floor, points, *, point
         draw_route(draw, lambda p: p, graph.floor_lines(segments, floor), markers,
                    width=6 * scale, pill=20 * scale,
                    marker_offset=48 * scale if point_numbers is True else 0,
-                   marker_bounds=canvas.size if point_numbers is True else None)
+                   marker_bounds=canvas.size if point_numbers is True else None,
+                   width_scales=graph.floor_line_width_scales(segments, floor),
+                   highlights=graph.floor_highlights(points, floor))
     rgba = np.asarray(canvas)
     bgra = np.ascontiguousarray(rgba[:, :, [2, 1, 0, 3]])
     bgra[bgra[:, :, 3] == 0] = 0
@@ -530,6 +648,10 @@ def _clean_points(raw, *, floors=FLOORS, max_points=MAX_POINTS) -> list[dict]:
                      color=point["color"].upper() if _valid_color(point.get("color")) else DEFAULT_COLOR)
         if point.get("start") is True:
             clean["start"] = True
+        if point.get("width") in ("thin", "thick"):
+            clean["width"] = point["width"]
+        if clean["kind"] == "room" and _valid_color(point.get("highlight")):
+            clean["highlight"] = point["highlight"].upper()
         points.append(clean)
     return points[:max_points]
 
