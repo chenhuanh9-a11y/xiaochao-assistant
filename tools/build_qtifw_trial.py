@@ -89,8 +89,12 @@ def build_upgrade_support(output, packages, config, ifw_bin, *, compression=9):
     ifw_bin = Path(ifw_bin)
     boot = output / "upgrade-support/boot"
     boot.mkdir(parents=True)
-    shutil.copy2(ifw_bin / "installerbase.exe", boot / "installerbase.exe")
-    shutil.copy2(ifw_bin / "devtool.exe", boot / "devtool.exe")
+    # Solid LZMA archive shrinks installerbase.exe + devtool.exe (~67 MB) to ~15 MB.
+    import tarfile
+    boot_archive = boot / "boot-tools.tar.xz"
+    with tarfile.open(boot_archive, "w:xz", preset=6) as tf:
+        for tool_name in ("installerbase.exe", "devtool.exe"):
+            tf.add(ifw_bin / tool_name, arcname=tool_name)
     shutil.copy2(config / "controller.js", boot / "upgrade-controller.js")
     repository = boot / "repository"
     subprocess.run([str(ifw_bin / "repogen.exe"), "--compression", str(compression), "-p", str(packages), str(repository)],

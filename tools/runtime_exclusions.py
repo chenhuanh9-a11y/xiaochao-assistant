@@ -108,7 +108,7 @@ def unused_staged_relative(relative: str) -> str | None:
         return "unused-qt-translation"
     if rel.startswith("cv2/data/") and name.endswith(".xml"):
         return "unused-opencv-cascade"
-    if name.endswith(".pdb") or (rel.startswith("pyside6/") and name.endswith(".pyi")):
+    if name.endswith(".pdb") or (rel.startswith("pyside6/") and name.endswith((".pyi", ".qmltypes"))):
         return "unused-debug-or-stub"
     if _DLL_FAMILY.fullmatch(name) or any(token in name for token in (
             "lottie", "virtualkeyboard", "quick3d", "quicktimeline", "qmlcompiler")):

@@ -442,6 +442,29 @@ def _finish(policy, target, record):
                 programFiles=len(policy["files"]), userData="retained-in-place")
 
 
+def _ensure_boot_tools(boot: Path):
+    """Extract solid-compressed boot binaries on demand, preserving raw-file fallback."""
+    expected = ("installerbase.exe", "devtool.exe")
+    if all((boot / name).is_file() for name in expected):
+        return
+    archive = boot / "boot-tools.tar.xz"
+    if not archive.is_file():
+        return
+    import tarfile
+    with tarfile.open(archive, "r:xz") as tf:
+        for member in tf.getmembers():
+            if member.name not in expected or not member.isfile():
+                raise ValueError("native-boot-tools-archive-invalid")
+            target = _safe(boot / member.name)
+            if target.is_file():
+                continue
+            source = tf.extractfile(member)
+            if source is None:
+                raise ValueError("native-boot-tools-archive-invalid")
+            with source, target.open("wb") as sink:
+                shutil.copyfileobj(source, sink)
+
+
 def materialize_repository(support, setup):
     """Read native component archives from this Setup using QtIFW's devtool.
 
@@ -452,6 +475,7 @@ def materialize_repository(support, setup):
     if not setup.is_file() or setup.stat().st_nlink != 1:
         raise ValueError("native-setup-source-unavailable")
     boot = _safe(support / "boot")
+    _ensure_boot_tools(boot)
     layout = _read(boot / "archive-layout.json")
     if not isinstance(layout, list) or not layout:
         raise ValueError("native-repository-layout-unavailable")
@@ -502,6 +526,7 @@ def _run(policy, target, support=None, *, interactive=False):
     target = scoped(policy, target)
     support = Path(support or Path(sys.executable).parent).resolve()
     boot = _safe(support / "boot")
+    _ensure_boot_tools(boot)
     env = dict(os.environ)
     env.pop("XINGTU_QTIFW_UPGRADE_SUPPORT", None)
     env.pop("XINGTU_QTIFW_UPGRADE_BASE", None)
