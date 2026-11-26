@@ -207,14 +207,16 @@ class QtCaptureExclusion(QObject):
                 self._native = _DisplayAffinity()
             for window in self._windows():
                 self._check_request(request)
-                self.protectWindow(window)
+                self.protectWindow(window, flush=False)
+            if request.changed:
+                self._native.flush()
         except Exception as error:
             request.error = error
         finally:
             request.phase = "capturing"
             request.prepared.set()
 
-    def protectWindow(self, window):
+    def protectWindow(self, window, *, flush=True):
         """UI-only, before show; enroll hidden windows and recreated handles too."""
         self._assert_owner()
         request = self._request
@@ -234,7 +236,8 @@ class QtCaptureExclusion(QObject):
             previous = self._native.get(hwnd)
             self._native.set(hwnd, 0x11)
             request.changed.append(dict(hwnd=hwnd, window=window, previous=previous, live=True))
-            self._native.flush()
+            if flush:
+                self._native.flush()
         finally:
             self._enrolling.discard(key)
 

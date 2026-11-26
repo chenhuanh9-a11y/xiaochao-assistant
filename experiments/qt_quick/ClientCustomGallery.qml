@@ -8,6 +8,7 @@ Item {
     id: root
     implicitWidth: 1000
     implicitHeight: 680
+    property bool embedded: false
     readonly property var state: customGalleryService.snapshot
     readonly property bool editing: state.editing || false
     readonly property bool showPointNumbers: settingsService && settingsService.persistedValues.routePointNumbers || false
@@ -38,9 +39,10 @@ Item {
         anchors.fill: parent
         spacing: 12
         RowLayout {
+            visible: !root.embedded || root.editing
             Layout.fillWidth: true
             AppButton { objectName: "customBackToGalleries"; visible: root.editing; text: "返回图库"; enabled: !root.state.busy && !root.state.pendingKind; onClicked: customGalleryService.browseGalleries() }
-            Label { text: root.editing ? root.state.mapName || "地图编辑" : "自定义图库"; color: "#142b4b"; font.pixelSize: 24; font.bold: true; Layout.fillWidth: true; elide: Text.ElideRight }
+            Label { text: root.editing ? root.state.mapName || "地图编辑" : "自定义图库"; color: "#142b4b"; font.pixelSize: root.embedded ? 18 : 24; font.bold: true; Layout.fillWidth: true; elide: Text.ElideRight }
             ComboBox {
                 visible: root.editing
                 objectName: "customMapChoice"
@@ -50,9 +52,10 @@ Item {
                 enabled: !root.state.busy && !root.state.pendingKind
                 onActivated: customGalleryService.selectMap(currentValue)
             }
-            AppButton { text: "刷新"; objectName: "customRefresh"; enabled: !root.state.busy; onClicked: customGalleryService.refresh() }
+            AppButton { visible: !root.embedded; text: "刷新"; objectName: "customRefresh"; enabled: !root.state.busy; onClicked: customGalleryService.refresh() }
         }
         RowLayout {
+            visible: !root.embedded
             Layout.fillWidth: true
             Label { text: "场景与难度"; color: "#526785" }
             ComboBox {

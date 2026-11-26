@@ -174,7 +174,7 @@ class GridBackend:
             path = self.cache_root / f"reference-{self._reference_serial}.u16"
             path.write_bytes(distance.astype("<u2", copy=False).tobytes(order="C"))
             self._references[key] = (prepared, path)
-            if len(self._references) > 4:
+            if len(self._references) > 16:
                 _, (_, obsolete) = self._references.popitem(last=False)
                 obsolete.unlink()  # Only this instance's reproducible distance-field copy.
         self._references.move_to_end(key)

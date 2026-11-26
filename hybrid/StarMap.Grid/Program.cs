@@ -33,13 +33,23 @@ static class Program
 
     sealed class ReferenceCache
     {
-        // The dedicated worker alone validates and replaces this one-entry cache.
-        string? path;
-        long length;
-        DateTime lastWrite;
-        byte[]? field;
+        const int MaxEntries = 16;
+        const long MaxBytes = 256L * 1024 * 1024;
 
-        public ReadOnlySpan<ushort> Load(SearchWork work)
+        sealed class Entry
+        {
+            public required string Path;
+            public required long Length;
+            public required DateTime LastWrite;
+            public required byte[] Field;
+        }
+
+        // The dedicated worker alone validates and updates this bounded LRU cache.
+        readonly LinkedList<Entry> lru = new();
+        readonly Dictionary<string, LinkedListNode<Entry>> byPath = new(StringComparer.OrdinalIgnoreCase);
+        long totalBytes;
+
+        public ReadOnlyMemory<byte> Load(SearchWork work)
         {
             var token = work.Computation.Token;
             token.ThrowIfCancellationRequested();
@@ -48,8 +58,19 @@ static class Program
             long required = checked((long)work.Width * work.Height * sizeof(ushort));
             if (info.Length != required || required > int.MaxValue)
                 throw new InvalidDataException("reference-dimensions-mismatch");
-            if (path == resolved && length == info.Length && lastWrite == info.LastWriteTimeUtc && field is not null)
-                return MemoryMarshal.Cast<byte, ushort>(field.AsSpan());
+            if (byPath.TryGetValue(resolved, out var existing))
+            {
+                var entry = existing.Value;
+                if (entry.Length == info.Length && entry.LastWrite == info.LastWriteTimeUtc)
+                {
+                    lru.Remove(existing);
+                    lru.AddLast(existing);
+                    return entry.Field.AsMemory();
+                }
+                lru.Remove(existing);
+                byPath.Remove(resolved);
+                totalBytes -= entry.Field.Length;
+            }
 
             byte[] bytes = GC.AllocateUninitializedArray<byte>((int)required);
             using (var stream = new FileStream(resolved, new FileStreamOptions
@@ -74,12 +95,25 @@ static class Program
             }
 
             token.ThrowIfCancellationRequested();
-            path = resolved;
-            length = info.Length;
-            lastWrite = info.LastWriteTimeUtc;
-            field = bytes;
+            var added = new Entry
+            {
+                Path = resolved,
+                Length = info.Length,
+                LastWrite = info.LastWriteTimeUtc,
+                Field = bytes
+            };
+            var node = lru.AddLast(added);
+            byPath[resolved] = node;
+            totalBytes += bytes.Length;
+            while (lru.Count > MaxEntries || (lru.Count > 1 && totalBytes > MaxBytes))
+            {
+                var oldest = lru.First!;
+                lru.RemoveFirst();
+                byPath.Remove(oldest.Value.Path);
+                totalBytes -= oldest.Value.Field.Length;
+            }
             // The x64 service consumes the caller's little-endian u16 field in place.
-            return MemoryMarshal.Cast<byte, ushort>(bytes.AsSpan());
+            return bytes.AsMemory();
         }
     }
 

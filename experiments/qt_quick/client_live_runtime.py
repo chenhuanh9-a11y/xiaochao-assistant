@@ -671,7 +671,7 @@ class _AlignmentHost:
         # exactly as the production canonical consumer does after any sensor.
         residual = self._rendered_profile_current_frame_residual(
             frame, reference.clean_mask, fit["matrixSourceToClient"], profile_id="shared-structure",
-            visible_override=context.get("visible") if explicit_domain else None)
+            visible_override=context.get("visible") if (explicit_domain or strategy == "shared-fast-alignment") and context is not None else None)
         if not rendered_profile_residual_is_verified(residual):
             return record_fit(dict(success=False, reason="canonical-current-frame-residual-unverified", residual=residual))
         from single_map_structure import observed_corner_chains, marker_occluded_corner_proposals
@@ -1379,7 +1379,7 @@ class LiveRuntime:
                 and engine is self._engine and session is self._s1_structure_session
                 and ticket == self._s1_structure_ticket)
 
-        def current():
+        def current_memory():
             return (owns_ticket() and not self._cancelled(cancelled)
                 and self._active and self._map_open and self._s1_provisional_enabled()
                 and settings_generation == self._settings_generation
@@ -1387,15 +1387,26 @@ class LiveRuntime:
                 and intent_generation == self._group_intent_generation
                 and floor == self._floor == self._observed_floor
                 and capture_generation == self._capture_generation()
-                and self._capture_is_current(captured.context, capture_generation)
                 and self._identity_observation_current()
                 and self._last_observation["digest"] == digest
                 and tuple(self._last_observation["frame"].shape) == shape
                 and tuple(self._last_observation["captured"].context.full_client_size) == dimensions)
 
+        def current():
+            return current_memory() and self._capture_is_current(captured.context, capture_generation)
+
+        last_native_check = [0.0]
+
         def obsolete():
             with self._lock:
-                return not current()
+                if not current_memory():
+                    return True
+            now = time.perf_counter()
+            if now - last_native_check[0] >= 0.05:
+                last_native_check[0] = now
+                if not self._capture_is_current(captured.context, capture_generation):
+                    return True
+            return False
 
         def withdraw(reason):
             with self._lock:
@@ -6450,7 +6461,12 @@ class LiveRuntime:
         # Static reference follows the independently confirmed map and floor;
         # a failed pose solve must not also remove the player's reference map.
         display = self._display_layer(engine, map_id, floor, self._profile, variant_id=variant_id)
-        reference_pixels = np.ascontiguousarray(display["pixels"][:, :, [2, 1, 0, 3]])
+        raw_display = display["pixels"]
+        if raw_display.ndim == 3 and raw_display.shape[2] == 4 and raw_display.dtype == np.uint8:
+            import cv2
+            reference_pixels = cv2.cvtColor(raw_display, cv2.COLOR_BGRA2RGBA)
+        else:
+            reference_pixels = np.ascontiguousarray(raw_display[:, :, [2, 1, 0, 3]])
         reference_pixels.setflags(write=False)
         with self._lock:
             if display_generation != self._display_generation:
@@ -6642,8 +6658,7 @@ class LiveRuntime:
             if token is None or not core.commit(token):
                 return self._receipt(action, payload, success=False, reason="core-commit-rejected")
             self._seed_group_core(core,target_group)
-            rgba = np.ascontiguousarray(display["pixels"][:, :, [2, 1, 0, 3]])
-            rgba.setflags(write=False)
+            rgba = reference_pixels
             live = self._evidence_kind == "live-client-capture"
             target_render = dict(token=uuid4().hex, epoch=epoch, authorizationId=token.authorization_id,
                 season=self._season, mode=self._mode, profileId=self._profile, mapId=map_id, floor=floor,

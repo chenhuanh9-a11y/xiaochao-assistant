@@ -13,7 +13,8 @@ ApplicationWindow {
     // client_theme.py pins the application color scheme so controls stay readable.
     color: "#f3f6fc"; font.family: "Microsoft YaHei UI"; font.pixelSize: 13
     property string page: "home"
-    property var pages: ["home", "gallery", "resources", "settings", "help", "custom", "downloads", "plaza"]
+    property string galleryTab: "authors"
+    property var pages: ["home", "gallery", "resources", "settings", "help", "downloads", "plaza"]
     readonly property bool compactRail: width < 800 || height < 660
     readonly property int workspaceMargin: width >= 1200 ? 48 : width < 760 ? 16 : 28
     readonly property bool reduceMotion: settingsService.values.reduceMotion === true
@@ -21,14 +22,20 @@ ApplicationWindow {
     readonly property bool shellKeysEnabled: active && !clientCoordinator.textEntryActive
         && !clientCoordinator.closing && !settingsService.shortcutRecording && !closeChoice.opened
         && !(Overlay.overlay && Overlay.overlay.visible)
-    readonly property var sectionOrder: ["home", "gallery", "custom", "plaza", "settings", "help"]
+    readonly property var sectionOrder: ["home", "gallery", "plaza", "settings", "help"]
     readonly property bool shellHeadingVisible: page === "home" || page === "resources" || page === "downloads"
     property string pendingNavFocus: ""
     property bool pageFadeReady: false
+    onPageChanged: {
+        if (page === "custom") {
+            galleryTab = "custom"
+            page = "gallery"
+        }
+    }
     function shellShortcutEnabled(sequence) {
         return shellKeysEnabled && settingsService.reservedShellShortcuts.indexOf(sequence) < 0
     }
-    function section(name) { return name === "resources" || name === "downloads" ? "gallery" : name }
+    function section(name) { return name === "resources" || name === "downloads" || name === "custom" ? "gallery" : name }
     function heading(name) { return ({home:"主页面",gallery:"地图资源",resources:"图包管理",downloads:"在线图包",settings:"设置",help:"帮助与公告",custom:"自定义路线",plaza:"路线广场"})[name] || "星图" }
     function activateSection(name) {
         if (sectionOrder.indexOf(name) < 0) return
@@ -54,7 +61,18 @@ ApplicationWindow {
                 options.push({id: "custom:" + (custom.scopeId && custom.scopeId !== "legacy-nightmare" ? custom.scopeId + "~" : "") + custom.galleries[i].id, name: custom.galleries[i].name})
         return options
     }
-    Connections { target: clientCoordinator; function onPageRequested(name) { root.page = name } }
+    Connections {
+        target: clientCoordinator
+        function onPageRequested(name) {
+            if (name === "custom") {
+                root.galleryTab = "custom"
+                root.page = "gallery"
+                return
+            }
+            if (name === "gallery") root.galleryTab = "authors"
+            root.page = name
+        }
+    }
     function updateInputGuard() {
         var item = activeFocusItem
         var textEntry = item && (item.hasOwnProperty("inputMethodComposing") || item.hasOwnProperty("selectByMouse"))
@@ -70,10 +88,9 @@ ApplicationWindow {
     }
     Shortcut { sequence: "Ctrl+1"; context: Qt.WindowShortcut; autoRepeat: false; enabled: root.shellShortcutEnabled(sequence); onActivated: root.activateSection("home") }
     Shortcut { sequence: "Ctrl+2"; context: Qt.WindowShortcut; autoRepeat: false; enabled: root.shellShortcutEnabled(sequence); onActivated: root.activateSection("gallery") }
-    Shortcut { sequence: "Ctrl+3"; context: Qt.WindowShortcut; autoRepeat: false; enabled: root.shellShortcutEnabled(sequence); onActivated: root.activateSection("custom") }
-    Shortcut { sequence: "Ctrl+4"; context: Qt.WindowShortcut; autoRepeat: false; enabled: root.shellShortcutEnabled(sequence); onActivated: root.activateSection("plaza") }
-    Shortcut { sequence: "Ctrl+5"; context: Qt.WindowShortcut; autoRepeat: false; enabled: root.shellShortcutEnabled(sequence); onActivated: root.activateSection("settings") }
-    Shortcut { sequence: "Ctrl+6"; context: Qt.WindowShortcut; autoRepeat: false; enabled: root.shellShortcutEnabled(sequence); onActivated: root.activateSection("help") }
+    Shortcut { sequence: "Ctrl+3"; context: Qt.WindowShortcut; autoRepeat: false; enabled: root.shellShortcutEnabled(sequence); onActivated: root.activateSection("plaza") }
+    Shortcut { sequence: "Ctrl+4"; context: Qt.WindowShortcut; autoRepeat: false; enabled: root.shellShortcutEnabled(sequence); onActivated: root.activateSection("settings") }
+    Shortcut { sequence: "Ctrl+5"; context: Qt.WindowShortcut; autoRepeat: false; enabled: root.shellShortcutEnabled(sequence); onActivated: root.activateSection("help") }
     Shortcut { sequence: "Ctrl+Tab"; context: Qt.WindowShortcut; autoRepeat: false; enabled: root.shellShortcutEnabled(sequence); onActivated: root.moveSection(1) }
     Shortcut { sequence: "Ctrl+Shift+Tab"; context: Qt.WindowShortcut; autoRepeat: false; enabled: root.shellShortcutEnabled(sequence); onActivated: root.moveSection(-1) }
     Shortcut { sequence: "Ctrl+PgDown"; context: Qt.WindowShortcut; autoRepeat: false; enabled: root.shellShortcutEnabled(sequence); onActivated: root.moveSection(1) }
@@ -116,7 +133,7 @@ ApplicationWindow {
                 }
                 Repeater {
                     model: [{key:"home",label:"主页面",icon:"home"},{key:"gallery",label:"地图资源",icon:"map"},
-                            {key:"custom",label:"自定义",icon:"route"},{key:"plaza",label:"路线广场",icon:"note"},{key:"settings",label:"设置",icon:"settings"},{key:"help",label:"帮助",icon:"help"}]
+                            {key:"plaza",label:"路线广场",icon:"note"},{key:"settings",label:"设置",icon:"settings"},{key:"help",label:"帮助",icon:"help"}]
                     AppButton {
                         id: navigation
                         required property var modelData
@@ -243,7 +260,13 @@ ApplicationWindow {
             ClientHome {}
             ClientLazyPage {
                 objectName: "lazyGalleryPage"; selected: root.page === "gallery"
-                sourceComponent: Component { ClientGallery { packageActions: resourcePage } }
+                sourceComponent: Component {
+                    ClientGallery {
+                        packageActions: resourcePage
+                        activeTab: root.galleryTab
+                        onActiveTabChanged: if (root.galleryTab !== activeTab) root.galleryTab = activeTab
+                    }
+                }
             }
             ClientImportedResources {
                 id: resourcePage
@@ -258,7 +281,6 @@ ApplicationWindow {
                 sourceComponent: Component { ClientSettings { profileOptions: root.routeOptions; profilesMode: routeChoices.mode; profilesSeason: routeChoices.season; profilesBusy: routeChoices.busy } }
             }
             ClientLazyPage { objectName: "lazyHelpPage"; selected: root.page === "help"; sourceComponent: Component { ClientHelp {} } }
-            ClientLazyPage { objectName: "lazyCustomPage"; selected: root.page === "custom"; sourceComponent: Component { ClientCustomGallery {} } }
             ClientLazyPage { objectName: "lazyDownloadsPage"; selected: root.page === "downloads"; sourceComponent: Component { ClientOnlinePackages {} } }
             ClientLazyPage { objectName: "lazyPlazaPage"; selected: root.page === "plaza"; sourceComponent: Component { ClientRoutePlaza {} } }
         }

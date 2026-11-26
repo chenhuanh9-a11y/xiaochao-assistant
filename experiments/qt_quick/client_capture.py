@@ -45,6 +45,7 @@ class ClientCaptureProvider:
         self._expected_context = None
         self._enabled, self._closed = False, False
         self._generation = 0
+        self._fallback_preferred_generation = -1
         self._status, self._message = "disabled", "Client capture is disabled."
         self._last_capture_observation = None
         self._capture_capability = dict(clientDc="not-probed",
@@ -224,9 +225,12 @@ class ClientCaptureProvider:
                         raise CaptureUnavailable("Capture preflight was superseded or cancelled")
                 return
             trace["phase"] = "acquisition"
+            prefer_fallback = (self._full_capture is not None
+                               and self._fallback_preferred_generation == generation)
             frame = capture_client_region(hwnd, region, expected_context=expected or context,
                                           full_capture=self._full_capture, _backend=self._backend,
-                                          reject_blank_full_client=full_client)
+                                          reject_blank_full_client=full_client,
+                                          prefer_full_capture=prefer_fallback)
             with self._lock:
                 if (generation != self._generation or not self._enabled or self._closed
                         or self._cancelled(cancelled)):
@@ -245,6 +249,7 @@ class ClientCaptureProvider:
                 self._capture_capability.update(clientDc="failed" if fallback else "captured",
                     fallbackRequired=fallback)
                 if fallback:
+                    self._fallback_preferred_generation = generation
                     self._capture_capability["safeFallback"] = "verified-for-capture"
             return frame
         except Exception as error:

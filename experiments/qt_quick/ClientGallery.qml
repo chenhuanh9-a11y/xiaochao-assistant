@@ -7,7 +7,28 @@ Item {
     id: page
     readonly property bool compact: width < 720
     readonly property var hostWindow: Window.window
-    readonly property bool contentActive: visible && hostWindow !== null && hostWindow.visible && hostWindow.visibility !== Window.Minimized
+    readonly property bool pageActive: visible && hostWindow !== null && hostWindow.visible && hostWindow.visibility !== Window.Minimized
+    property string activeTab: "authors"
+    readonly property var customService: typeof customGalleryService !== "undefined" ? customGalleryService : null
+    readonly property var customState: customService ? customService.snapshot : ({})
+    readonly property bool customEditing: !!customState.editing
+    readonly property bool customLocked: !!customState.busy || !!customState.pendingKind || customEditing
+    readonly property bool customScopeSupported: {
+        if (!customService) return false
+        var options = customState.scopeOptions || []
+        for (var i = 0; i < options.length; i++) {
+            var opt = options[i]
+            var optMode = opt.runtimeMode || (opt.mode === "hard" ? "difficult" : "nightmare")
+            if (opt.season === backend.season && optMode === backend.mode) return true
+        }
+        return false
+    }
+    readonly property bool customContextMatched: {
+        if (!customService) return false
+        var curMode = customState.runtimeMode || (customState.mode === "hard" ? "difficult" : "nightmare")
+        return customState.season === backend.season && curMode === backend.mode
+    }
+    readonly property bool contentActive: pageActive && activeTab === "authors"
     property bool detailOpen: false
     property var scrollPositions: ({})
     property var detailViews: ({})
@@ -16,8 +37,24 @@ Item {
     readonly property bool packageOperationPending: !packageActions || packageActions.operationPending || packageActions.recoveryPending
     readonly property bool supportsPackageImport: /^s(?:0|[1-9][0-9]*)$/.test(backend.season)
     readonly property bool canImportPackage: supportsPackageImport && !packageOperationPending
-    Component.onCompleted: { backend.setActive(contentActive); if (contentActive) { backend.clearGallerySearch(); backend.selectFirstLayer() } }
+    function syncCustomContext() {
+        if (!customService || customLocked) return
+        if (!customContextMatched) customService.selectContext(backend.season, backend.mode)
+    }
+    function selectTab(name) {
+        if (name !== "authors" && name !== "custom") return
+        if (customLocked && activeTab === "custom" && name !== "custom") return
+        if (activeTab === name) return
+        activeTab = name
+        if (name === "custom") syncCustomContext()
+    }
+    Component.onCompleted: {
+        backend.setActive(contentActive)
+        if (contentActive) { backend.clearGallerySearch(); backend.selectFirstLayer() }
+        if (activeTab === "custom") syncCustomContext()
+    }
     onContentActiveChanged: { backend.setActive(contentActive); if (contentActive) { backend.clearGallerySearch(); backend.selectFirstLayer() } }
+    onActiveTabChanged: { if (activeTab === "custom") syncCustomContext() }
     readonly property var selectedProfile: {
         for (var n = 0; n < backend.profiles.length; n++)
             if (backend.profiles[n].id === backend.profileId) return backend.profiles[n]
@@ -69,6 +106,15 @@ Item {
     function chooseLayer(key) { backend.select(key) }
     function activeAuthorName() {
         if (session.currentProfile === "shared-structure") return "结构底图"
+        if (session.currentProfile && session.currentProfile.indexOf("custom:") === 0) {
+            var raw = session.currentProfile.substring(7)
+            var sep = raw.indexOf("~")
+            var gid = sep >= 0 ? raw.substring(sep + 1) : raw
+            var rows = customState.galleries || []
+            for (var c = 0; c < rows.length; c++)
+                if (rows[c].id === gid) return "自定义路线 · " + rows[c].name
+            return "自定义路线"
+        }
         if (page.sameMode) {
             for (var n = 0; n < backend.profiles.length; n++)
                 if ((backend.profiles[n].runtimeProfileId || backend.profiles[n].id) === session.currentProfile) return backend.profiles[n].name
@@ -106,12 +152,26 @@ Item {
     ColumnLayout {
         anchors.fill: parent; spacing: page.compact ? 8 : 12
         RowLayout {
+            visible: !(page.activeTab === "custom" && page.customEditing)
             Layout.fillWidth: true
             Label { text: "地图资源"; font.pixelSize: 26; font.bold: true; color: "#142b4b" }
             Item { Layout.fillWidth: true }
-            AppButton { objectName: "galleryRefresh"; text: "刷新本机"; enabled: !backend.busy && !resourceService.busy; onClicked: { page.packageStatusOwner = null; backend.refresh() } }
+            AppButton {
+                objectName: "galleryRefresh"
+                text: page.activeTab === "custom" ? "刷新路线" : "刷新本机"
+                enabled: page.activeTab === "custom" ? (!!page.customService && !page.customState.busy) : (!backend.busy && !resourceService.busy)
+                onClicked: {
+                    if (page.activeTab === "custom" && page.customService) {
+                        page.customService.refresh()
+                    } else {
+                        page.packageStatusOwner = null
+                        backend.refresh()
+                    }
+                }
+            }
         }
         RowLayout {
+            visible: !(page.activeTab === "custom" && page.customEditing)
             Layout.fillWidth: true; spacing: 8
             SeasonSelector {
                 id: galleryContextSelector; objectName: "galleryContext"
@@ -119,10 +179,31 @@ Item {
                 season: backend.season; mode: backend.mode
                 // Retired ordinary mode is not a usable gallery entry.
                 browseDifficulty2: false
-                enabled: true
-                onContextRequested: function(season, mode) { backend.setContext(season, mode) }
+                enabled: !page.customLocked
+                onContextRequested: function(season, mode) {
+                    backend.setContext(season, mode)
+                    if (page.customService) page.customService.selectContext(season, mode)
+                }
             }
-            Label { objectName: "galleryMapCount"; visible: !page.compact; text: "仅浏览 · " + backend.mapCount + " 份图"; color: "#526785"; font.pixelSize: 12 }
+            RowLayout {
+                visible: !!page.customService
+                spacing: 4
+                AppButton {
+                    objectName: "galleryTabAuthors"
+                    text: "作者路线"
+                    selected: page.activeTab === "authors"
+                    enabled: !page.customLocked
+                    onClicked: page.selectTab("authors")
+                }
+                AppButton {
+                    objectName: "galleryTabCustom"
+                    text: "自定义路线"
+                    selected: page.activeTab === "custom"
+                    enabled: !page.customLocked
+                    onClicked: page.selectTab("custom")
+                }
+            }
+            Label { objectName: "galleryMapCount"; visible: !page.compact && page.activeTab === "authors"; text: "仅浏览 · " + backend.mapCount + " 份图"; color: "#526785"; font.pixelSize: 12 }
             Item { Layout.fillWidth: true }
             AppButton { objectName: "galleryManagePackages"; text: "图库管理"; onClicked: clientCoordinator.navigate("resources") }
         }
@@ -131,6 +212,7 @@ Item {
             localService: resourceService
         }
         RowLayout {
+            visible: page.activeTab === "authors"
             Layout.fillWidth: true; Layout.fillHeight: true; spacing: 12
             Item {
                 objectName: "galleryListPane"
@@ -315,11 +397,42 @@ Item {
                 }
             }
         }
+        Item {
+            visible: page.activeTab === "custom"
+            Layout.fillWidth: true; Layout.fillHeight: true
+            Loader {
+                id: embeddedCustomLoader
+                objectName: "galleryCustomLoader"
+                anchors.fill: parent
+                active: !!page.customService && (page.activeTab === "custom" || status === Loader.Ready)
+                visible: page.customScopeSupported && page.customContextMatched
+                sourceComponent: Component { ClientCustomGallery { embedded: true } }
+            }
+            Rectangle {
+                visible: page.activeTab === "custom" && (!page.customScopeSupported || !page.customContextMatched)
+                anchors.fill: parent
+                radius: 16; color: "white"; border.width: 1; border.color: "#e3e9f3"
+                Column {
+                    anchors.centerIn: parent; width: Math.min(420, parent.width - 48); spacing: 10
+                    Label {
+                        width: parent.width; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap
+                        text: page.customScopeSupported ? "正在切换到对应赛季与难度的自定义路线…" : "当前赛季与难度暂未开放自定义路线"
+                        color: "#142b4b"; font.pixelSize: 16; font.bold: true
+                    }
+                    Label {
+                        width: parent.width; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap
+                        text: page.customScopeSupported ? "请稍候片刻。" : "导入该赛季结构包后，或在上方切换其他赛季与难度即可管理自定义路线。"
+                        color: "#526785"; font.pixelSize: 12
+                    }
+                }
+            }
+        }
         ColumnLayout {
             objectName: "gallerySelectionFooter"
+            visible: !(page.activeTab === "custom" && page.customEditing)
             Layout.fillWidth: true; spacing: 6
             Label { text: "当前游戏路线：" + page.activeAuthorName(); color: "#354f75"; Layout.fillWidth: true; elide: Text.ElideRight }
-            Label { objectName: "galleryOperationMessage"; text: page.packageStatusOwner ? page.packageStatusOwner.message : backend.message; color: backend.hasError ? "#b8364a" : "#526785"; Layout.fillWidth: true; elide: Text.ElideRight; font.pixelSize: 11 }
+            Label { visible: page.activeTab === "authors"; objectName: "galleryOperationMessage"; text: page.packageStatusOwner ? page.packageStatusOwner.message : backend.message; color: backend.hasError ? "#b8364a" : "#526785"; Layout.fillWidth: true; elide: Text.ElideRight; font.pixelSize: 11 }
         }
     }
 }

@@ -103,7 +103,8 @@ class CustomGalleryService(QObject):
         sync_dynamic_scopes_from_seasons()
         scope = SCOPES[self._scope_id]
         return dict(deepcopy(self._state), scopeId=scope.id, season=scope.season, scenario=scope.scenario, mode=scope.mode,
-                    scopeOptions=[dict(id=x.id, name=x.label) for x in SCOPES.values()], busy=self._busy, message=self._message,
+                    runtimeMode=scope.runtime_mode,
+                    scopeOptions=[dict(id=x.id, name=x.label, season=x.season, mode=x.mode, runtimeMode=x.runtime_mode) for x in SCOPES.values()], busy=self._busy, message=self._message,
                     pendingKind=self._pending["kind"] if self._pending else "",
                     color=self._color, colors=[dict(value=c, name=n) for c, n in COLORS],
                     newStart=self._start, editing=self._editing,
@@ -259,6 +260,19 @@ class CustomGalleryService(QObject):
         return str(gallery_id) if self._scope_id == "legacy-nightmare" else self._scope_id + "~" + str(gallery_id)
 
     scopeId = Property(str, lambda s: s._scope_id, notify=scopeChanged)
+
+    @Slot(str, str, result=bool)
+    def selectContext(self, season, mode):
+        from route_scopes import sync_dynamic_scopes_from_seasons
+        sync_dynamic_scopes_from_seasons()
+        target_season = str(season or "").strip().lower()
+        target_mode = "difficult" if str(mode or "").strip().lower() in ("hard", "difficult") else "nightmare"
+        for scope in SCOPES.values():
+            if scope.season == target_season and scope.runtime_mode == target_mode:
+                if scope.id == self._scope_id:
+                    return True
+                return bool(self.selectScope(scope.id))
+        return False
 
     @Slot(str)
     def selectScope(self, scope_id, *, on_done=None):
