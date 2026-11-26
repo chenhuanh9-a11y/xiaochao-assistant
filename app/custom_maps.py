@@ -650,7 +650,7 @@ def _clean_points(raw, *, floors=FLOORS, max_points=MAX_POINTS) -> list[dict]:
             clean["start"] = True
         if point.get("width") in ("thin", "thick"):
             clean["width"] = point["width"]
-        if clean["kind"] == "room" and _valid_color(point.get("highlight")):
+        if _valid_color(point.get("highlight")):
             clean["highlight"] = point["highlight"].upper()
         points.append(clean)
     return points[:max_points]

@@ -165,7 +165,7 @@ class _WalkableFloor:
                         raw_pts.append((cur[0] * self._step + self._step * 0.5, cur[1] * self._step + self._step * 0.5))
                 raw_pts.append(start)
                 raw_pts.reverse()
-                return _simplify_polyline(raw_pts, eps=1.8)
+                return _simplify_polyline(raw_pts, eps=8.0)
             closed.add(node)
             expansions += 1
             for dx, dy, step_cost in _NEIGHBORS_8:
@@ -180,13 +180,48 @@ class _WalkableFloor:
                 nxt = (nx, ny)
                 if nxt in closed:
                     continue
-                ng = g + step_cost + float(penalty[ny, nx])
+                # Slight preference for orthogonal travel keeps corridor lines straight.
+                diag_bias = 0.08 if (dx != 0 and dy != 0) else 0.0
+                ng = g + step_cost + diag_bias + float(penalty[ny, nx])
                 if ng < g_score.get(nxt, math.inf):
                     g_score[nxt] = ng
                     came_from[nxt] = node
                     h = math.hypot(tx - nx, ty - ny)
                     heapq.heappush(open_heap, (ng + h, ng, nx, ny))
         return [start, goal]
+
+    def room_bounds_at(self, x: float, y: float) -> tuple[float, float, float, float]:
+        """Estimate the bounding box of the room containing ``(x, y)`` from the walkable mask."""
+        self._ensure_grid()
+        grid = self._grid
+        gh, gw = grid.shape
+        gx = min(gw - 1, max(0, int(round(x / self._step))))
+        gy = min(gh - 1, max(0, int(round(y / self._step))))
+        # Morphological opening separates rooms from narrow corridors.
+        u8 = (grid.astype(np.uint8) * 255)
+        ksize = max(5, int(round(48.0 / max(self._step, 1.0))) | 1)
+        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (ksize, ksize))
+        opened = cv2.morphologyEx(u8, cv2.MORPH_OPEN, kernel)
+        if opened[gy, gx] > 0:
+            num, labels, stats, _ = cv2.connectedComponentsWithStats(opened, connectivity=4)
+            lbl = int(labels[gy, gx])
+            if 0 < lbl < num:
+                bx, by, bw, bh, _area = stats[lbl]
+                pad = max(14.0, self._step * 1.5)
+                x0 = max(0.0, bx * self._step - pad)
+                y0 = max(0.0, by * self._step - pad)
+                x1 = min(float(self.size[0] - 1), (bx + bw) * self._step + pad)
+                y1 = min(float(self.size[1] - 1), (by + bh) * self._step + pad)
+                if (x1 - x0) <= self.size[0] * 0.55 and (y1 - y0) <= self.size[1] * 0.55:
+                    return (x0, y0, x1, y1)
+        # Fallback for narrow corridors or large open halls: clean fixed box around the point.
+        half = 48.0
+        return (
+            max(0.0, x - half),
+            max(0.0, y - half),
+            min(float(self.size[0] - 1), x + half),
+            min(float(self.size[1] - 1), y + half),
+        )
 
 
 class _ImportedStructureGraph:
@@ -229,7 +264,8 @@ class _ImportedStructureGraph:
             is_start = bool(pt.get("start", pt.get("newStart", False)))
             if prev is not None and not is_start and prev[0] == floor:
                 path_pts = self.floors[floor].shortest_path(prev[1], pos)
-                segments.append(dict(floor=floor, color=color, points=path_pts, end=idx))
+                segments.append(dict(floor=floor, color=color, width=pt.get("width") or "normal",
+                                     points=path_pts, end=idx))
             prev = (floor, pos)
         return segments
 
@@ -237,6 +273,28 @@ class _ImportedStructureGraph:
     def floor_lines(segments, floor):
         fid = str(floor)
         return [(list(seg["points"]), seg["color"]) for seg in segments if str(seg["floor"]) == fid]
+
+    @staticmethod
+    def floor_line_width_scales(segments, floor):
+        from custom_maps import LINE_WIDTH_SCALES
+        fid = str(floor)
+        return [LINE_WIDTH_SCALES.get(seg.get("width"), 1.0) for seg in segments if str(seg["floor"]) == fid]
+
+    def floor_highlights(self, points, floor):
+        from custom_maps import _valid_color
+        fid = str(floor)
+        wf = self.floors.get(fid)
+        if wf is None:
+            return []
+        boxes = []
+        for pt in points or ():
+            if str(pt.get("floor", "")) != fid:
+                continue
+            color = pt.get("highlight")
+            if _valid_color(color):
+                x0, y0, x1, y1 = wf.room_bounds_at(float(pt["x"]), float(pt["y"]))
+                boxes.append((x0, y0, x1, y1, color.upper()))
+        return boxes
 
     def document(self, points):
         scope = self.library.scope
@@ -539,6 +597,8 @@ class ImportedStructureRouteLibrary:
         draw_route(
             ImageDraw.Draw(canvas), lambda p: p, graph.floor_lines(segments, str(floor)), markers,
             width=6, pill=20, marker_offset=48 if point_numbers else 0, marker_bounds=canvas.size,
+            width_scales=graph.floor_line_width_scales(segments, str(floor)),
+            highlights=graph.floor_highlights(points, str(floor)),
         )
         height, width = reference.shape[:2]
         rgba = np.asarray(canvas)

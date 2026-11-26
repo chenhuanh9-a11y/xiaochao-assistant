@@ -535,8 +535,6 @@ class CustomGalleryService(QObject):
             points = self._store.route(self._gallery, self._map)
             if not 0 <= index < len(points):
                 raise ValueError("目标已不存在")
-            if points[index].get("kind") != "room":
-                raise ValueError("仅房间目标支持高亮边框")
             value = str(color or "").strip().upper()
             if value:
                 points[index]["highlight"] = value

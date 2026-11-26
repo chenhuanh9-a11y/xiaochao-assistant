@@ -165,7 +165,9 @@ class ScopedRouteLibrary:
         segments = graph.plan(points)
         markers = marker_groups(points, floor, per_floor=True) if point_numbers else []
         draw_route(ImageDraw.Draw(canvas), lambda p: p, graph.floor_lines(segments, floor), markers,
-                   width=6, pill=20, marker_offset=48 if point_numbers else 0, marker_bounds=canvas.size)
+                   width=6, pill=20, marker_offset=48 if point_numbers else 0, marker_bounds=canvas.size,
+                   width_scales=graph.floor_line_width_scales(segments, floor),
+                   highlights=graph.floor_highlights(points, floor))
         height, width = reference.shape
         rgba = cv2.warpAffine(np.asarray(canvas), matrix[:2], (width, height), flags=cv2.INTER_LINEAR,
                               borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0, 0))
@@ -365,11 +367,17 @@ class ScopedRouteGraph:
         if not points:
             return []
         route = self._execute("model.plan(floors,model.transitionsForTemplate(template),points)", points=self.encode_points(points))
-        return [dict(start=s["from"], end=s["to"], cost=s["cost"], color=s.get("color") or DEFAULT_COLOR,
-                     cells=[(UI_FLOORS[p["floor"]], p["cell"]) for p in s["cells"]]) for s in route["segments"]]
+        result = []
+        for s in route["segments"]:
+            end_idx = s["to"]
+            w = points[end_idx].get("width") if isinstance(end_idx, int) and 0 <= end_idx < len(points) else "normal"
+            result.append(dict(start=s["from"], end=end_idx, cost=s["cost"], color=s.get("color") or DEFAULT_COLOR,
+                               width=w or "normal",
+                               cells=[(UI_FLOORS[p["floor"]], p["cell"]) for p in s["cells"]]))
+        return result
 
     def floor_lines(self, segments, floor):
-        from custom_maps import _merge_collinear
+        from custom_maps import _simplify_polyline
         lines = []
         for segment in segments:
             run = []
@@ -378,6 +386,34 @@ class ScopedRouteGraph:
                     run.append(self.floors[floor].points[cell])
                 else:
                     if len(run) > 1:
-                        lines.append((_merge_collinear(run), segment["color"]))
+                        lines.append((_simplify_polyline(run), segment["color"]))
                     run = []
         return lines
+
+    def floor_line_width_scales(self, segments, floor):
+        from custom_maps import LINE_WIDTH_SCALES
+        scales = []
+        for segment in segments:
+            run = 0
+            scale = LINE_WIDTH_SCALES.get(segment.get("width"), 1.0)
+            for fid, _cell in segment["cells"] + [(None, None)]:
+                if fid == floor:
+                    run += 1
+                else:
+                    if run > 1:
+                        scales.append(scale)
+                    run = 0
+        return scales
+
+    def floor_highlights(self, points, floor):
+        from custom_maps import _valid_color
+        boxes = []
+        half = 48.0
+        for pt in points or ():
+            if pt.get("floor") != floor:
+                continue
+            color = pt.get("highlight")
+            if _valid_color(color):
+                x, y = float(pt["x"]), float(pt["y"])
+                boxes.append((max(0.0, x - half), max(0.0, y - half), x + half, y + half, color.upper()))
+        return boxes

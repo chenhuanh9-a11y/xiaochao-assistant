@@ -316,7 +316,7 @@ Item {
                                 AppButton { variant: "danger"; text: "移除"; implicitWidth: 48; implicitHeight: 28; enabled: !root.state.readonly && !root.state.busy; onClicked: customGalleryService.removePoint(parent.parent.index) }
                             }
                             RowLayout {
-                                visible: parent.modelData.kind === "room" && !root.state.readonly
+                                visible: !root.state.readonly
                                 spacing: 4
                                 Label { text: "框色"; color: "#526785"; font.pixelSize: 11 }
                                 Repeater {
