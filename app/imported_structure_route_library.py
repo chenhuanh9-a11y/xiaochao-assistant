@@ -190,38 +190,50 @@ class _WalkableFloor:
                     heapq.heappush(open_heap, (ng + h, ng, nx, ny))
         return [start, goal]
 
-    def room_bounds_at(self, x: float, y: float) -> tuple[float, float, float, float]:
-        """Estimate the bounding box of the room containing ``(x, y)`` from the walkable mask."""
+    def room_contour_at(self, x: float, y: float) -> list[tuple[float, float]]:
+        """Trace the actual room contour polygon containing ``(x, y)`` from the walkable mask."""
         self._ensure_grid()
         grid = self._grid
         gh, gw = grid.shape
         gx = min(gw - 1, max(0, int(round(x / self._step))))
         gy = min(gh - 1, max(0, int(round(y / self._step))))
-        # Morphological opening separates rooms from narrow corridors.
+        # Morphological opening separates rooms from narrow corridors while keeping true room shapes.
         u8 = (grid.astype(np.uint8) * 255)
-        ksize = max(5, int(round(48.0 / max(self._step, 1.0))) | 1)
-        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (ksize, ksize))
+        ksize = max(5, int(round(44.0 / max(self._step, 1.0))) | 1)
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize))
         opened = cv2.morphologyEx(u8, cv2.MORPH_OPEN, kernel)
         if opened[gy, gx] > 0:
             num, labels, stats, _ = cv2.connectedComponentsWithStats(opened, connectivity=4)
             lbl = int(labels[gy, gx])
             if 0 < lbl < num:
                 bx, by, bw, bh, _area = stats[lbl]
-                pad = max(14.0, self._step * 1.5)
-                x0 = max(0.0, bx * self._step - pad)
-                y0 = max(0.0, by * self._step - pad)
-                x1 = min(float(self.size[0] - 1), (bx + bw) * self._step + pad)
-                y1 = min(float(self.size[1] - 1), (by + bh) * self._step + pad)
-                if (x1 - x0) <= self.size[0] * 0.55 and (y1 - y0) <= self.size[1] * 0.55:
-                    return (x0, y0, x1, y1)
-        # Fallback for narrow corridors or large open halls: clean fixed box around the point.
-        half = 48.0
-        return (
-            max(0.0, x - half),
-            max(0.0, y - half),
-            min(float(self.size[0] - 1), x + half),
-            min(float(self.size[1] - 1), y + half),
-        )
+                if bw * self._step <= self.size[0] * 0.55 and bh * self._step <= self.size[1] * 0.55:
+                    comp_mask = np.where(labels == lbl, np.uint8(255), np.uint8(0))
+                    # Slightly dilate back to recover edge pixels eroded by opening, clipped to walkable grid.
+                    k_back = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (max(3, ksize // 2 | 1), max(3, ksize // 2 | 1)))
+                    comp_mask = cv2.bitwise_and(cv2.dilate(comp_mask, k_back, iterations=1), u8)
+                    contours, _ = cv2.findContours(comp_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                    if contours:
+                        largest = max(contours, key=cv2.contourArea)
+                        peri = cv2.arcLength(largest, True)
+                        approx = cv2.approxPolyDP(largest, max(1.0, 0.012 * peri), True)
+                        poly = [
+                            (
+                                max(0.0, min(float(self.size[0] - 1), float(pt[0][0]) * self._step + self._step * 0.5)),
+                                max(0.0, min(float(self.size[1] - 1), float(pt[0][1]) * self._step + self._step * 0.5)),
+                            )
+                            for pt in approx
+                        ]
+                        if len(poly) >= 3:
+                            return poly
+        # Fallback for narrow corridors: compact diamond/octagon marker around the point.
+        r = 30.0
+        return [
+            (max(0.0, x - r), y),
+            (x, max(0.0, y - r)),
+            (min(float(self.size[0] - 1), x + r), y),
+            (x, min(float(self.size[1] - 1), y + r)),
+        ]
 
 
 class _ImportedStructureGraph:
@@ -286,15 +298,16 @@ class _ImportedStructureGraph:
         wf = self.floors.get(fid)
         if wf is None:
             return []
-        boxes = []
+        polygons = []
         for pt in points or ():
             if str(pt.get("floor", "")) != fid:
                 continue
             color = pt.get("highlight")
             if _valid_color(color):
-                x0, y0, x1, y1 = wf.room_bounds_at(float(pt["x"]), float(pt["y"]))
-                boxes.append((x0, y0, x1, y1, color.upper()))
-        return boxes
+                poly = wf.room_contour_at(float(pt["x"]), float(pt["y"]))
+                if len(poly) >= 3:
+                    polygons.append((poly, color.upper()))
+        return polygons
 
     def document(self, points):
         scope = self.library.scope

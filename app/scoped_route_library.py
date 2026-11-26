@@ -407,13 +407,14 @@ class ScopedRouteGraph:
 
     def floor_highlights(self, points, floor):
         from custom_maps import _valid_color
-        boxes = []
-        half = 48.0
+        polygons = []
+        r = 36.0
         for pt in points or ():
             if pt.get("floor") != floor:
                 continue
             color = pt.get("highlight")
             if _valid_color(color):
                 x, y = float(pt["x"]), float(pt["y"])
-                boxes.append((max(0.0, x - half), max(0.0, y - half), x + half, y + half, color.upper()))
-        return boxes
+                polygons.append(([(max(0.0, x - r), max(0.0, y - r)), (x + r, max(0.0, y - r)),
+                                  (x + r, y + r), (max(0.0, x - r), y + r)], color.upper()))
+        return polygons

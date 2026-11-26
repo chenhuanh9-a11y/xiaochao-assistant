@@ -289,15 +289,38 @@ class FloorGraph:
         index = int(np.argmin(distance))
         return index if distance[index] <= radius else None
 
-    def room_bounds(self, room: str, *, pad: float = 18.0) -> tuple[float, float, float, float] | None:
-        """Tight bounding box around all graph nodes belonging to ``room``."""
+    def room_contour(self, room: str, *, pad: float = 14.0) -> list[tuple[float, float]] | None:
+        """Trace the actual room shape polygon from all graph nodes belonging to ``room``."""
         members = self.room_members.get(room)
         if not members:
             return None
         pts = self.points[members]
-        x0, y0 = float(np.min(pts[:, 0])) - pad, float(np.min(pts[:, 1])) - pad
-        x1, y1 = float(np.max(pts[:, 0])) + pad, float(np.max(pts[:, 1])) + pad
-        return (x0, y0, x1, y1)
+        if len(pts) < 3:
+            cx, cy = float(np.mean(pts[:, 0])), float(np.mean(pts[:, 1]))
+            r = max(24.0, pad * 2.0)
+            return [(cx - r, cy - r), (cx + r, cy - r), (cx + r, cy + r), (cx - r, cy + r)]
+        # Rasterize room nodes on a compact grid to preserve concave/L-shaped/octagonal silhouettes.
+        step = 15.0
+        min_x, min_y = float(np.min(pts[:, 0])) - pad - step * 3, float(np.min(pts[:, 1])) - pad - step * 3
+        max_x, max_y = float(np.max(pts[:, 0])) + pad + step * 3, float(np.max(pts[:, 1])) + pad + step * 3
+        gw = max(8, int(math.ceil((max_x - min_x) / step)) + 1)
+        gh = max(8, int(math.ceil((max_y - min_y) / step)) + 1)
+        mask = np.zeros((gh, gw), dtype=np.uint8)
+        gx = np.clip(np.round((pts[:, 0] - min_x) / step).astype(np.int32), 0, gw - 1)
+        gy = np.clip(np.round((pts[:, 1] - min_y) / step).astype(np.int32), 0, gh - 1)
+        mask[gy, gx] = 255
+        # Dilate by half a typical node pitch + pad, then close small holes.
+        k_dil = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        mask = cv2.dilate(mask, k_dil, iterations=1)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, k_dil)
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not contours:
+            return None
+        largest = max(contours, key=cv2.contourArea)
+        peri = cv2.arcLength(largest, True)
+        approx = cv2.approxPolyDP(largest, max(1.0, 0.015 * peri), True)
+        poly = [(float(pt[0][0] * step + min_x), float(pt[0][1] * step + min_y)) for pt in approx]
+        return poly if len(poly) >= 3 else None
 
 
 class MapGraph:
@@ -425,8 +448,8 @@ class MapGraph:
                 run = 0
         return scales
 
-    def floor_highlights(self, points, floor) -> list[tuple[float, float, float, float, str]]:
-        """Highlighted room bounding boxes on ``floor`` as ``(x0, y0, x1, y1, color)``."""
+    def floor_highlights(self, points, floor) -> list[tuple[list[tuple[float, float]], str]]:
+        """Highlighted room contour polygons on ``floor`` as ``([(x, y), ...], color)``."""
         fg = self.floors.get(floor)
         if fg is None:
             return []
@@ -438,12 +461,12 @@ class MapGraph:
             room = point.get("room")
             if room and _valid_color(color):
                 seen[room] = color.upper()
-        boxes = []
+        polygons = []
         for room, color in seen.items():
-            bounds = fg.room_bounds(room)
-            if bounds is not None:
-                boxes.append((*bounds, color))
-        return boxes
+            poly = fg.room_contour(room)
+            if poly is not None:
+                polygons.append((poly, color))
+        return polygons
 
 
 def _merge_collinear(points):
@@ -550,19 +573,16 @@ ROUTE_OUTLINE = (15, 27, 40, 255)
 
 def draw_route(draw: ImageDraw.ImageDraw, transform, lines, markers, *, width: float, pill: float,
                marker_offset=0, marker_bounds=None, width_scales=None, highlights=()):
-    """Draw room highlights, route lines, and numbered markers."""
-    for x0, y0, x1, y1, color in highlights:
-        p0 = transform((x0, y0))
-        p1 = transform((x1, y1))
-        rx0, rx1 = min(p0[0], p1[0]), max(p0[0], p1[0])
-        ry0, ry1 = min(p0[1], p1[1]), max(p0[1], p1[1])
+    """Draw room contour highlights, route lines, and numbered markers."""
+    for poly, color in highlights:
+        if len(poly) < 3:
+            continue
+        pts = [transform(p) for p in poly]
+        closed = pts + [pts[0]]
         rgb = _rgb(color)
-        box_w = max(2, round(width * 1.15))
-        radius = max(4, round(width * 1.2))
-        draw.rounded_rectangle((rx0, ry0, rx1, ry1), radius=radius,
-                               outline=ROUTE_OUTLINE, width=box_w + max(2, round(width * .6)))
-        draw.rounded_rectangle((rx0, ry0, rx1, ry1), radius=radius,
-                               outline=(*rgb, 255), width=box_w)
+        box_w = max(2, round(width * 1.05))
+        draw.line(closed, fill=ROUTE_OUTLINE, width=box_w + max(2, round(width * .55)), joint="curve")
+        draw.line(closed, fill=(*rgb, 255), width=box_w, joint="curve")
 
     drawn = [([transform(p) for p in line], color,
               (width_scales[i] if width_scales and i < len(width_scales) else 1.0))

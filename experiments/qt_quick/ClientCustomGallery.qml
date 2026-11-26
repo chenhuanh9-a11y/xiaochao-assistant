@@ -238,16 +238,21 @@ Item {
                             ctx.translate(ox,oy); ctx.scale(scale,scale)
                             var highlights=root.state.highlights || []
                             for (var h=0; h<highlights.length; ++h) {
-                                var box=highlights[h]
+                                var poly=highlights[h].points || []
+                                if (poly.length < 3) continue
+                                ctx.beginPath()
+                                ctx.moveTo(poly[0].x, poly[0].y)
+                                for (var hp=1; hp<poly.length; ++hp) ctx.lineTo(poly[hp].x, poly[hp].y)
+                                ctx.closePath()
                                 ctx.save()
-                                ctx.globalAlpha=0.14
-                                ctx.fillStyle=box.color
-                                ctx.fillRect(box.x, box.y, box.w, box.h)
+                                ctx.globalAlpha=0.12
+                                ctx.fillStyle=highlights[h].color
+                                ctx.fill()
                                 ctx.restore()
-                                ctx.strokeStyle="#0f1b28"; ctx.lineWidth=7.5/scale; ctx.lineJoin="round"
-                                ctx.strokeRect(box.x, box.y, box.w, box.h)
-                                ctx.strokeStyle=box.color; ctx.lineWidth=4.5/scale; ctx.lineJoin="round"
-                                ctx.strokeRect(box.x, box.y, box.w, box.h)
+                                ctx.strokeStyle="#0f1b28"; ctx.lineWidth=7.0/scale; ctx.lineJoin="round"
+                                ctx.stroke()
+                                ctx.strokeStyle=highlights[h].color; ctx.lineWidth=4.2/scale; ctx.lineJoin="round"
+                                ctx.stroke()
                             }
                             var lines=root.state.lines
                             // Same as custom_maps.draw_route and the Android route: every

@@ -379,11 +379,8 @@ class CustomGalleryService(QObject):
                  for i, (line, color) in enumerate(raw_lines)]
         raw_highlights = (graph.floor_highlights(points, self._floor)
                           if hasattr(graph, "floor_highlights") else [])
-        highlights = []
-        for x0, y0, x1, y1, color in raw_highlights:
-            p0, p1 = xy((x0, y0)), xy((x1, y1))
-            highlights.append(dict(x=min(p0["x"], p1["x"]), y=min(p0["y"], p1["y"]),
-                                   w=abs(p1["x"] - p0["x"]), h=abs(p1["y"] - p0["y"]), color=color))
+        highlights = [dict(points=[xy(p) for p in poly], color=color)
+                      for poly, color in raw_highlights if len(poly) >= 3]
         markers = [dict(**xy((x, y)), label=label) for x, y, label in marker_groups(points, self._floor, per_floor=True)]
         state.update(floors=[dict(id=f, name=getattr(self.library, "floor_labels", FLOOR_LABELS)[f]) for f in floors], selectedFloor=self._floor,
             imageUrl=QUrl.fromLocalFile(str(asset.image_path)).toString(), imageWidth=int(asset.image_size[0]),
