@@ -367,6 +367,7 @@ def _extract_archive(archive, root: Path, parsed, cancelled, ownership):
     _ensure_owned_directories(root, package_root, ownership)
     manifest_path = package_root / MANIFEST_NAME
     _write_owned_file(root, manifest_path, raw_manifest, ownership)
+    written_files = []
     for (component_id, relative), row in inventory.items():
         _check_cancelled(cancelled)
         archive_path = f'data/{component_id}/{relative}'
@@ -378,7 +379,6 @@ def _extract_archive(archive, root: Path, parsed, cancelled, ownership):
                 observed = _read_member(archive, member, row['bytes'], cancelled,
                                         sink=sink, expected=row['bytes'])
                 sink.flush()
-                os.fsync(sink.fileno())
                 identity = _identity(os.fstat(sink.fileno()))
         except FileExistsError as error:
             raise files.ImportRejected('resource-archive-staging-conflict') from error
@@ -387,12 +387,36 @@ def _extract_archive(archive, root: Path, parsed, cancelled, ownership):
         relative_to_stage = target.relative_to(root).as_posix()
         staged_row = {'path': relative_to_stage, 'bytes': row['bytes'],
                       'sha256': observed.hex()}
-        if not package_upgrade._matches(target, staged_row, list(identity)):
+        try:
+            stat_after = target.lstat()
+        except OSError as error:
+            raise files.ImportRejected('resource-archive-staged-file-changed') from error
+        if (stat.S_ISLNK(stat_after.st_mode) or not stat.S_ISREG(stat_after.st_mode)
+                or stat_after.st_size != row['bytes'] or _identity(stat_after) != identity):
             _reject('staged-file-changed')
         ownership['files'][relative_to_stage] = (staged_row, identity)
-        _directory_sync(target.parent)
         if observed.hex() != row['sha256']:
             _reject('file-integrity-mismatch')
+        written_files.append(target)
+
+    def _sync_written(path):
+        try:
+            fd = os.open(path, os.O_RDWR | getattr(os, 'O_BINARY', 0))
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except OSError as error:
+            raise files.ImportRejected('resource-archive-storage-unavailable') from error
+
+    if len(written_files) >= 4:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(8, len(written_files))) as pool:
+            for _ in pool.map(_sync_written, written_files):
+                pass
+    else:
+        for path in written_files:
+            _sync_written(path)
     _check_cancelled(cancelled)
     return package_root
 

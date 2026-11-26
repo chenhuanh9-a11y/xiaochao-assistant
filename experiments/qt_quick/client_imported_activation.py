@@ -50,7 +50,7 @@ def _resolved_root(resolver, paths):
 
 
 def _validate_context(inspected, paths, base_ref, controls_ref, *, season, mode, cancelled,
-                      base_qualified=False):
+                      base_qualified=False, qualified_displays=()):
     def operation_current():
         files._check_cancelled(cancelled)
 
@@ -58,6 +58,7 @@ def _validate_context(inspected, paths, base_ref, controls_ref, *, season, mode,
     controls_view = inspected.views.get(controls_ref)
     if base_view is None or controls_view is None:
         raise catalog.ResourceCatalogError('resource-component-not-selected')
+    qualified_display_set = frozenset(qualified_displays)
     with ExitStack() as stack:
         for view in inspected.views.values():
             stack.enter_context(view.read_scope(cancelled))
@@ -70,7 +71,9 @@ def _validate_context(inspected, paths, base_ref, controls_ref, *, season, mode,
                 view = inspected.views[display_ref]
                 if {'season': season, 'mode': mode} not in view.component['contexts']:
                     continue
-                display = decode_author_display(view, engine.qt_native_base, engine.qt_shared_provider)
+                display = decode_author_display(
+                    view, engine.qt_native_base, engine.qt_shared_provider,
+                    validate_images=display_ref not in qualified_display_set)
                 profile = display.profile_id
                 if profile in profiles:
                     raise catalog.ResourceCatalogError('resource-display-profile-conflict')
@@ -142,15 +145,10 @@ class _SelectionValidator:
         with ExitStack() as stack:
             scopes = {ref: stack.enter_context(view.read_scope(self.cancelled))
                       for ref, view in inspected.views.items()}
-            checked_packages = set()
             for ref, view in inspected.views.items():
                 self._current()
-                package = (ref.package_id, ref.resource_version, ref.manifest_sha256)
-                if package not in checked_packages:
-                    view.validate_inventory()
-                    checked_packages.add(package)
-                # The tree has just been read successfully. Each selected
-                # component separately joins the final actual byte proof.
+                # inspect_selection already validated each package tree; here each
+                # selected component joins the final actual byte proof on scope exit.
                 for relative in view.inventory:
                     scopes[ref].record_consumed(FileRef(ref, relative))
             if self.check_updates is not None:
@@ -166,10 +164,10 @@ class _SelectionValidator:
             return stopped.is_set() or (self.cancelled is not None and self.cancelled())
 
         def qualify(item):
-            season, mode, base_ref, controls_ref, key, base_qualified = item
+            season, mode, base_ref, controls_ref, key, base_qualified, qualified_displays = item
             _validate_context(inspected, self.paths, base_ref, controls_ref,
                 season=season, mode=mode, cancelled=cancelled,
-                base_qualified=base_qualified)
+                base_qualified=base_qualified, qualified_displays=qualified_displays)
             return key
 
         if len(pending) == 1:
@@ -191,6 +189,8 @@ class _SelectionValidator:
                     raise
         for key in keys:
             self._qualified.add((key[0], ()))
+            for display_ref in key[1]:
+                self._qualified.add((key[0], (display_ref,)))
             self._qualified.add(key)
 
     def __call__(self, document):
@@ -215,8 +215,11 @@ class _SelectionValidator:
                 reused = True
             else:
                 base_qualified = self._known(base_key)
-                pending.append((season, mode, base_ref, controls_ref, key, base_qualified))
-                reused |= base_qualified
+                qualified_displays = tuple(
+                    display_ref for display_ref in key[1]
+                    if self._known((key[0], (display_ref,))))
+                pending.append((season, mode, base_ref, controls_ref, key, base_qualified, qualified_displays))
+                reused |= base_qualified or bool(qualified_displays)
         # Base checks do not consume author data. Successful subresults never
         # combine separately qualified authors into a qualified author group.
         self._qualify_missing(inspected, pending)

@@ -330,11 +330,10 @@ def _joint_signed_column(gray, width, height):
     x0, y0, x1, y1 = round(.55 * width), round(.04 * height), round(.985 * width), round(.93 * height)
     reference_width = viewport.width
     scales = sorted({round(reference_width * factor) for factor in (.5, .65, .8, 1., 1.25, 1.6, 2.)})
-    base_roi = gray[y0:y1, x0:x1]
     accepted = []
     for exposure in (1., 1.25, 1.6, 2.):
-        image = None
-        roi = base_roi if exposure == 1. else cv2.convertScaleAbs(base_roi, alpha=exposure)
+        image = gray if exposure == 1. else cv2.convertScaleAbs(gray, alpha=exposure)
+        roi = image[y0:y1, x0:x1]
         components = _label_components(roi)
         if any(len(stats) > 4096 for _, stats in components):
             continue
@@ -388,8 +387,6 @@ def _joint_signed_column(gray, width, height):
                 bottom = min(height, round(rows[-1]["y"] + .025 * local_width))
                 # Re-extract at the pitch-derived scale. This catches a sign
                 # pairing ambiguity hidden by a coarser seed-scale hypothesis.
-                if image is None:
-                    image = gray if exposure == 1. else cv2.convertScaleAbs(gray, alpha=exposure)
                 verified = _labels(image[top:bottom, left:right], local_width, (left, top))
                 identities = {(tuple(row["signBounds"]), tuple(row["digitBounds"]), row["polarity"]) for row in verified}
                 if any((tuple(row["signBounds"]), tuple(row["digitBounds"]), row["polarity"]) not in identities for row in rows):

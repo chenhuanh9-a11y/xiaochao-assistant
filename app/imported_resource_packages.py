@@ -347,6 +347,8 @@ class PackageView:
             parts = (component_id, *path.split('/'))
             allowed_directories.update(tuple(parts[:index]) for index in range(1, len(parts)))
 
+        file_tasks = []
+
         def walk(directory, relative_parts):
             with os.scandir(directory) as children:
                 for entry in children:
@@ -377,15 +379,7 @@ class PackageView:
                             _reject('undeclared-file')
                         if info.st_size != row['bytes']:
                             _reject('file-size-mismatch')
-                        try:
-                            raw, stamp = resource_snapshot_io.read_stable_file(
-                                child, files.MAX_FILE_BYTES, no_links=files._no_links,
-                                reject=lambda reason: _reject('file-' + reason))
-                        except OSError as error:
-                            raise files.ImportRejected('resource-package-file-unavailable') from error
-                        if (len(raw) != row['bytes']
-                                or stamp['sha256'] != row['sha256']):
-                            _reject('file-integrity-mismatch')
+                        file_tasks.append((child, row))
                         actual_files.add(key)
                     else:
                         _reject('non-regular-package-entry')
@@ -393,6 +387,27 @@ class PackageView:
         walk(data_root, ())
         if actual_files != set(inventory):
             _reject('incomplete-file-inventory')
+
+        def verify_file(item):
+            child, row = item
+            try:
+                raw, stamp = resource_snapshot_io.read_stable_file(
+                    child, files.MAX_FILE_BYTES, no_links=files._no_links,
+                    reject=lambda reason: _reject('file-' + reason))
+            except OSError as error:
+                raise files.ImportRejected('resource-package-file-unavailable') from error
+            if (len(raw) != row['bytes']
+                    or stamp['sha256'] != row['sha256']):
+                _reject('file-integrity-mismatch')
+
+        if len(file_tasks) >= 4:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=min(4, len(file_tasks))) as pool:
+                for _ in pool.map(verify_file, file_tasks):
+                    pass
+        else:
+            for item in file_tasks:
+                verify_file(item)
 
     @property
     def root(self):

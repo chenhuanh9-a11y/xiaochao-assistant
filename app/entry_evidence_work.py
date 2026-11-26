@@ -20,8 +20,8 @@ class FrameSnapshot:
     """
     _pixels: bytes = field(repr=False)
     shape: tuple
-    _sha256: str | None = field(repr=False, compare=False)
-    _frame_key: str | None = field(repr=False, compare=False)
+    sha256: str
+    frame_key: str
     _view: np.ndarray = field(repr=False, compare=False)
 
     def __init__(self, frame):
@@ -34,29 +34,10 @@ class FrameSnapshot:
         shape = tuple(frame.shape)
         object.__setattr__(self, '_pixels', pixels)
         object.__setattr__(self, 'shape', shape)
-        object.__setattr__(self, '_sha256', None)
-        object.__setattr__(self, '_frame_key', None)
+        object.__setattr__(self, 'sha256', hashlib.sha256(
+            json.dumps(shape).encode() + b'\0uint8\0' + pixels).hexdigest())
+        object.__setattr__(self, 'frame_key', hashlib.sha256(pixels).hexdigest())
         object.__setattr__(self, '_view', np.frombuffer(pixels, dtype=np.uint8).reshape(shape))
-
-    @property
-    def sha256(self) -> str:
-        digest = self._sha256
-        if digest is None:
-            h = hashlib.sha256()
-            h.update(json.dumps(self.shape).encode())
-            h.update(b'\0uint8\0')
-            h.update(self._pixels)
-            digest = h.hexdigest()
-            object.__setattr__(self, '_sha256', digest)
-        return digest
-
-    @property
-    def frame_key(self) -> str:
-        digest = self._frame_key
-        if digest is None:
-            digest = hashlib.sha256(self._pixels).hexdigest()
-            object.__setattr__(self, '_frame_key', digest)
-        return digest
 
     @property
     def pixels(self):

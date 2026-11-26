@@ -17,7 +17,16 @@ Item {
             resourceRequired.message = message
             resourceRequired.open()
         }
-        function onOpenCustomRequested() { if (root.visible) clientCoordinator.navigate("custom") }
+        function onOpenCustomRequested() {
+            if (!root.visible) return
+            if (typeof backend !== "undefined" && typeof customGalleryService !== "undefined") {
+                var snap = customGalleryService.snapshot || {}
+                var targetSeason = snap.season || (snap.scenario === "phosphorescence" ? "s1" : "s0")
+                var targetMode = snap.runtimeMode || (snap.mode === "hard" ? "difficult" : "nightmare")
+                if (targetSeason && targetMode) backend.setContext(targetSeason, targetMode)
+            }
+            clientCoordinator.navigate("custom")
+        }
     }
     onVisibleChanged: {
         if (!visible) resourceRequired.close()
@@ -47,19 +56,26 @@ Item {
             Layout.fillWidth: true
             columns: root.compact ? 2 : 3; columnSpacing: 8; rowSpacing: 6
             Label { text: "路线广场"; color: "#142b4b"; font.pixelSize: 22; font.bold: true; Layout.fillWidth: true }
-            RowLayout {
-                spacing: 4
-                AppButton { objectName: "plazaSquare"; text: "广场"; selected: root.state.tab !== "mine"; enabled: !root.state.busy; onClicked: routePlazaService.selectTab("square") }
-                AppButton { objectName: "plazaMine"; text: "我的投稿"; selected: root.state.tab === "mine"; enabled: !root.state.busy; onClicked: routePlazaService.selectTab("mine") }
+            Rectangle {
+                radius: 10; color: "#e5ecf7"
+                implicitWidth: plazaTabRow.implicitWidth + 6
+                implicitHeight: plazaTabRow.implicitHeight + 6
+                RowLayout {
+                    id: plazaTabRow
+                    anchors.centerIn: parent
+                    spacing: 2
+                    AppButton { objectName: "plazaSquare"; variant: "tab"; text: "广场"; selected: root.state.tab !== "mine"; enabled: !root.state.busy; onClicked: routePlazaService.selectTab("square") }
+                    AppButton { objectName: "plazaMine"; variant: "tab"; text: "我的投稿"; selected: root.state.tab === "mine"; enabled: !root.state.busy; onClicked: routePlazaService.selectTab("mine") }
+                }
             }
             RowLayout {
                 Layout.columnSpan: root.compact ? 2 : 1; Layout.alignment: Qt.AlignRight
                 spacing: 6
                 Label { objectName: "plazaAccountStatus"; text: root.state.username ? "已登录：" + root.state.username : "未登录"; color: "#526785"; textFormat: Text.PlainText; Layout.maximumWidth: 118; elide: Text.ElideRight }
-                AppButton { objectName: "plazaLogin"; text: "登录"; visible: !root.state.username; enabled: !root.state.busy; onClicked: routePlazaService.openAccount() }
-                AppButton { objectName: "plazaRecovery"; text: "领取恢复码"; visible: !!root.state.recoveryPending; enabled: !root.state.busy; onClicked: routePlazaService.openAccount() }
-                AppButton { objectName: "plazaLogout"; text: "退出登录"; visible: !!root.state.username; enabled: !root.state.busy; onClicked: routePlazaService.logout() }
-                AppButton { objectName: "plazaSubmit"; text: "投稿"; enabled: !root.state.busy; onClicked: routePlazaService.openSubmission("") }
+                AppButton { objectName: "plazaLogin"; variant: "outline"; text: "登录"; visible: !root.state.username; enabled: !root.state.busy; onClicked: routePlazaService.openAccount() }
+                AppButton { objectName: "plazaRecovery"; variant: "outline"; text: "领取恢复码"; visible: !!root.state.recoveryPending; enabled: !root.state.busy; onClicked: routePlazaService.openAccount() }
+                AppButton { objectName: "plazaLogout"; variant: "outline"; text: "退出登录"; visible: !!root.state.username; enabled: !root.state.busy; onClicked: routePlazaService.logout() }
+                AppButton { objectName: "plazaSubmit"; primary: true; text: "投稿"; enabled: !root.state.busy; onClicked: routePlazaService.openSubmission("") }
             }
         }
         Label { visible: settingsService && (settingsService.loadFailed || settingsService.message.indexOf("失败") >= 0); text: settingsService ? settingsService.message : ""; color: "#b91c1c"; Layout.fillWidth: true; wrapMode: Text.WordWrap }

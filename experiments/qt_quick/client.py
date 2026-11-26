@@ -174,10 +174,14 @@ class QtClient:
                                             structure_available=self.resources.contextAvailable)
         self.resources.setLeaseProvider(self.session)
         self.settings.setAvailableContexts(self.resources.availableContexts)
+        self._custom_refresh_timer = QTimer(self.app)
+        self._custom_refresh_timer.setSingleShot(True)
+        self._custom_refresh_timer.setInterval(0)
+        self._custom_refresh_timer.timeout.connect(self.custom_galleries.refresh)
         self.resources.availabilityChanged.connect(lambda:
             self.settings.setAvailableContexts(self.resources.availableContexts))
         self.resources.availabilityChanged.connect(self.route_plaza.refreshAvailability)
-        self.resources.availabilityChanged.connect(self.custom_galleries.refresh)
+        self.resources.availabilityChanged.connect(self._custom_refresh_timer.start)
         QTimer.singleShot(0, self.resources.listPackages)
         self.online_packages = OnlinePackagesService(self.sandbox, self.resources,
             index_url=None if probe_output else os.environ.get("STAR_MAP_PACKAGE_INDEX_URL"),
@@ -191,9 +195,10 @@ class QtClient:
         self.route_choices = Backend(self.sandbox, resource_resolver=self.resource_resolver)
         self.resources.resourcesChanged.connect(self.route_choices.refresh)
         self.resources.resourcesChanged.connect(self._schedule_resource_preparation)
-        self.resources.resourcesChanged.connect(self.custom_galleries.refresh)
-        self.settings.changed.connect(lambda: self.route_choices.setContext(self.settings.values.get("gameSeason", "s0"), self.settings.values.get("gameMode", "nightmare")))
-        self.route_choices.setContext(season, mode)
+        self.resources.resourcesChanged.connect(self._custom_refresh_timer.start)
+        self.settings.changed.connect(self._sync_work_context_to_views)
+        self._last_work_context = None
+        self._sync_work_context_to_views()
         self.windows = WindowController()
         self.windows.setBeforeShow(self.capture_exclusion.protectWindow)
         self.preview = PreviewService(self.backend, self.windows)
@@ -383,6 +388,23 @@ class QtClient:
         self.problems.record(event)
         if not self.coordinator.closing:
             self.coordinator.notificationRequested.emit(event["title"], event["summary"], event["kind"])
+
+    def _sync_work_context_to_views(self):
+        if self._closed:
+            return
+        values = self.settings.values
+        season = str(values.get("gameSeason", "s0") or "s0")
+        mode = str(values.get("gameMode", "nightmare") or "nightmare")
+        self.route_choices.setContext(season, mode)
+        target = (season, mode)
+        if target == self._last_work_context:
+            return
+        self._last_work_context = target
+        self.backend.setContext(season, mode)
+        if not self.custom_galleries.snapshot.get("editing"):
+            self.custom_galleries.selectContext(season, mode)
+        plaza_mode = "hard" if mode == "difficult" else "nightmare"
+        self.route_plaza.setPublicFilter(season, plaza_mode)
 
     def _refresh_home_context(self, *, force=False):
         if self._closed or self.coordinator.closing:

@@ -784,9 +784,9 @@ class CustomGalleryService(QObject):
     def plazaSources(self):
         """Read only the committed snapshots; each store belongs to its worker."""
         with self._committed_lock:
-            return {(scope_id, row["source"]["workId"]): dict(row["source"])
+            return {(scope_id, row["source"]["workId"]): dict(row["source"], galleryId=gid)
                     for scope_id, saved in self._scope_snapshots.items() if not saved["error"]
-                    for row in saved["galleries"].values() if row.get("source")}
+                    for gid, row in saved["galleries"].items() if row.get("source")}
 
     def plazaPreviewInput(self, scope_id, work_id, version_id):
         """Capture resource identity and the exact downloaded revision without changing editor selection."""

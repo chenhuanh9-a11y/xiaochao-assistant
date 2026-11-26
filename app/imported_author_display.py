@@ -192,6 +192,7 @@ def _decode(view, base, reference_provider, *, validate_images=True):
     owned = {component['entrypoint']}
     seen, layers, gaps = set(), [], []
     base_inventory = base_view.inventory
+    image_validations = []
     for row in rows:
         if not isinstance(row, dict) or set(row) != _LAYER_FIELDS:
             _reject('layer-fields-invalid')
@@ -241,7 +242,7 @@ def _decode(view, base, reference_provider, *, validate_images=True):
         base.reader(reference_path)
         if validate_images:
             raw = reader(image_path)
-            validate_display_image(raw, encoding, row['displayShapeHW'], reject=_reject)
+            image_validations.append((raw, encoding, row['displayShapeHW']))
         base.assert_current()
         view.root  # Do not admit a result decoded across a component change.
         owned.add(image.path)
@@ -254,6 +255,19 @@ def _decode(view, base, reference_provider, *, validate_images=True):
             tuple(tuple(value for value in line) for line in row['matrixDisplayToReference']), encoding))
     if owned != set(inventory):
         _reject('unlisted-display-file')
+    if image_validations:
+        def _validate_one(item):
+            raw_bytes, enc, shape_hw = item
+            validate_display_image(raw_bytes, enc, shape_hw, reject=_reject)
+        if len(image_validations) >= 2:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=min(4, len(image_validations))) as pool:
+                for _ in pool.map(_validate_one, image_validations):
+                    pass
+        else:
+            _validate_one(image_validations[0])
+        base.assert_current()
+        view.root
     if allow_partial_upgrade and not layers:
         _reject('reference-file-mismatch')
     result = ImportedAuthorDisplay(view, base, reader, document, layers, gaps)

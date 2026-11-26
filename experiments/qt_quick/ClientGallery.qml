@@ -158,6 +158,7 @@ Item {
             Item { Layout.fillWidth: true }
             AppButton {
                 objectName: "galleryRefresh"
+                variant: "outline"
                 text: page.activeTab === "custom" ? "刷新路线" : "刷新本机"
                 enabled: page.activeTab === "custom" ? (!!page.customService && !page.customState.busy) : (!backend.busy && !resourceService.busy)
                 onClicked: {
@@ -172,7 +173,7 @@ Item {
         }
         RowLayout {
             visible: !(page.activeTab === "custom" && page.customEditing)
-            Layout.fillWidth: true; spacing: 8
+            Layout.fillWidth: true; spacing: 10
             SeasonSelector {
                 id: galleryContextSelector; objectName: "galleryContext"
                 seasons: settingsService.seasonOptions
@@ -185,27 +186,36 @@ Item {
                     if (page.customService) page.customService.selectContext(season, mode)
                 }
             }
-            RowLayout {
+            Rectangle {
                 visible: !!page.customService
-                spacing: 4
-                AppButton {
-                    objectName: "galleryTabAuthors"
-                    text: "作者路线"
-                    selected: page.activeTab === "authors"
-                    enabled: !page.customLocked
-                    onClicked: page.selectTab("authors")
-                }
-                AppButton {
-                    objectName: "galleryTabCustom"
-                    text: "自定义路线"
-                    selected: page.activeTab === "custom"
-                    enabled: !page.customLocked
-                    onClicked: page.selectTab("custom")
+                radius: 10; color: "#e5ecf7"
+                implicitWidth: tabRow.implicitWidth + 6
+                implicitHeight: tabRow.implicitHeight + 6
+                RowLayout {
+                    id: tabRow
+                    anchors.centerIn: parent
+                    spacing: 2
+                    AppButton {
+                        objectName: "galleryTabAuthors"
+                        variant: "tab"
+                        text: "作者路线"
+                        selected: page.activeTab === "authors"
+                        enabled: !page.customLocked
+                        onClicked: page.selectTab("authors")
+                    }
+                    AppButton {
+                        objectName: "galleryTabCustom"
+                        variant: "tab"
+                        text: "自定义路线"
+                        selected: page.activeTab === "custom"
+                        enabled: !page.customLocked
+                        onClicked: page.selectTab("custom")
+                    }
                 }
             }
             Label { objectName: "galleryMapCount"; visible: !page.compact && page.activeTab === "authors"; text: "仅浏览 · " + backend.mapCount + " 份图"; color: "#526785"; font.pixelSize: 12 }
             Item { Layout.fillWidth: true }
-            AppButton { objectName: "galleryManagePackages"; text: "图库管理"; onClicked: clientCoordinator.navigate("resources") }
+            AppButton { objectName: "galleryManagePackages"; variant: "outline"; text: "图库管理"; onClicked: clientCoordinator.navigate("resources") }
         }
         ClientPackageProgress {
             Layout.fillWidth: true
@@ -382,10 +392,10 @@ Item {
                     RowLayout {
                         id: detailActions
                         Layout.fillWidth: true; spacing: 8
-                        AppButton { objectName: "galleryShowReference"; text: "打开独立预览"; enabled: backend.selectedImage !== ""; onClicked: backend.showOverlay() }
+                        AppButton { objectName: "galleryShowReference"; variant: "outline"; text: "打开独立预览"; enabled: backend.selectedImage !== ""; onClicked: backend.showOverlay() }
                         Item { Layout.fillWidth: true }
                         AppButton {
-                            objectName: "galleryRemovePackage"; text: "删除此图包"; enabled: page.canRemovePackage
+                            objectName: "galleryRemovePackage"; variant: "danger"; text: "删除此图包"; enabled: page.canRemovePackage
                             Accessible.name: "删除图包 " + page.selectedProfile.name
                             ToolTip.visible: hovered
                             ToolTip.text: page.selectedPackage ? "核对并确认后删除此图包；未知或改动过的文件会保留。" : "内置资源或未登记归属的图包不可删除。"

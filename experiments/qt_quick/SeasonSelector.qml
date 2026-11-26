@@ -134,6 +134,7 @@ Item {
         }
         AppButton {
             objectName: root.nightmareObjectName
+            variant: "segment"
             text: "噩梦"; implicitWidth: 64; implicitHeight: 34
             enabled: root.contextAvailable(root.season, "nightmare")
             selected: root.seasons.length > 0 && root.mode === "nightmare"
@@ -142,6 +143,7 @@ Item {
         }
         AppButton {
             objectName: root.difficultObjectName
+            variant: "segment"
             text: "困难"; implicitWidth: 64; implicitHeight: 34
             enabled: root.contextAvailable(root.season, "difficult")
             selected: root.seasons.length > 0 && root.mode === "difficult"
@@ -151,6 +153,7 @@ Item {
         AppButton {
             id: ordinaryButton
             objectName: root.objectName + "Difficulty2"
+            variant: "segment"
             visible: root.ordinaryAvailable
             text: "普通"; implicitWidth: 64; implicitHeight: 34
             selected: root.mode === "difficulty2"

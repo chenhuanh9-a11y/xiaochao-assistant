@@ -826,7 +826,13 @@ class RoutePlazaService(QObject):
     def openInstalledRoute(self, key):
         route = self._routes.get(key)
         if route is not None and not (self._closed or self._closing or self._busy or self._preparing_scope):
-            self._in_route_scope(route, lambda _route: self.openCustomRequested.emit())
+            def _open_selected(target):
+                source = self.galleries.plazaSources().get((target.scope.id, target.work_id), {})
+                gid = source.get("galleryId")
+                if gid:
+                    self.galleries.selectGallery(str(gid))
+                self.openCustomRequested.emit()
+            self._in_route_scope(route, _open_selected)
 
     def _in_route_scope(self, route, action):
         if route.scope.id == self._scope_id:

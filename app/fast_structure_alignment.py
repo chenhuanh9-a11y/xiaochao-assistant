@@ -142,7 +142,7 @@ def load_prepared(reference, *, source=None):
             # another resource through an existing in-memory cache entry.
             _prepared[key] = (reference, result)
             _prepared.move_to_end(key)
-            trim_prepared_cache(_prepared, max_entries=16,
+            trim_prepared_cache(_prepared, max_entries=4,
                 max_bytes=PREPARED_CACHE_MAX_BYTES, arrays_for=_prepared_arrays)
         return result
     except (OSError, ValueError, KeyError):
