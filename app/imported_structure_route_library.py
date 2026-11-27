@@ -137,6 +137,18 @@ class _WalkableFloor:
         sy = min(gh - 1, max(0, int(round(start[1] / self._step))))
         tx = min(gw - 1, max(0, int(round(goal[0] / self._step))))
         ty = min(gh - 1, max(0, int(round(goal[1] / self._step))))
+        if not grid[sy, sx]:
+            snapped = self.snap(start[0], start[1])
+            if snapped is None:
+                return [start, goal]
+            sx = min(gw - 1, max(0, int(round(snapped[0] / self._step))))
+            sy = min(gh - 1, max(0, int(round(snapped[1] / self._step))))
+        if not grid[ty, tx]:
+            snapped = self.snap(goal[0], goal[1])
+            if snapped is None:
+                return [start, goal]
+            tx = min(gw - 1, max(0, int(round(snapped[0] / self._step))))
+            ty = min(gh - 1, max(0, int(round(snapped[1] / self._step))))
         if not grid[sy, sx] or not grid[ty, tx]:
             return [start, goal]
         if (sx, sy) == (tx, ty):
@@ -872,9 +884,17 @@ class ImportedStructureRouteLibrary:
                 scale_y = float(h) / float(max(1, nh))
             else:
                 step = max(1.0, float(grid_step or (2.0 if self.scope.id == "legacy-nightmare" else 4.0)))
-                nw, nh = w, h
-                cols = max(1, int(math.ceil(nw / step)))
-                scale_x, scale_y = 1.0, 1.0
+                # Universal Android editor area-normalized grid (~1254x1254 px) for S1+ / S2+ maps
+                if step >= 3.5 and (w * h) > 1700000:
+                    nw = max(1, int(round(math.sqrt(1572864.0 * (float(w) / float(max(1, h)))))))
+                    nh = max(1, int(round(math.sqrt(1572864.0 * (float(h) / float(max(1, w)))))))
+                    cols = max(1, int(math.ceil(nw / step)))
+                    scale_x = float(w) / float(nw)
+                    scale_y = float(h) / float(nh)
+                else:
+                    nw, nh = w, h
+                    cols = max(1, int(math.ceil(nw / step)))
+                    scale_x, scale_y = 1.0, 1.0
             if isinstance(cell, (list, tuple)) and len(cell) == 2:
                 ax = min(float(nw - 1), float(cell[0]) * step + step * 0.5)
                 ay = min(float(nh - 1), float(cell[1]) * step + step * 0.5)
@@ -887,13 +907,33 @@ class ImportedStructureRouteLibrary:
             y = min(float(h - 1), max(0.0, ay * scale_y))
         else:
             raise RouteError("路线点缺少坐标信息")
-        return dict(
+        # Snap imported point onto the walkable floor so slight canvas rounding never
+        # forces A* to draw a straight diagonal line through walls.
+        wf = self.graph(mid).floors.get(fid)
+        kind = str(pt.get("kind") or "via")
+        room = pt.get("room")
+        if wf is not None:
+            snapped = wf.snap(x, y)
+            if snapped is not None:
+                x, y = snapped
+                if kind == "room" and not room:
+                    picked = wf.pick_target(x, y)
+                    if picked is not None and picked[0] == "room":
+                        kind, room, (x, y) = picked
+        result = dict(
             floor=fid,
             x=round(x, 2),
             y=round(y, 2),
+            kind=kind,
+            room=room,
             color=str(pt.get("color") or default_color or DEFAULT_COLOR),
             start=bool(pt.get("start", pt.get("newStart", False))),
         )
+        if pt.get("width") in ("thin", "thick"):
+            result["width"] = pt["width"]
+        if pt.get("highlight"):
+            result["highlight"] = pt["highlight"]
+        return result
 
     def import_maps(self, manifest):
         if (manifest.get("routeCatalogId"), manifest.get("scenario"), manifest.get("mode")) != (

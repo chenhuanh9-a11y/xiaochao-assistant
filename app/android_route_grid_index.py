@@ -18,5 +18,10 @@ def lookup_android_grid(template_id: str, map_id: str, floor: str) -> tuple[int,
         if hit is not None:
             return hit
     if map_id:
-        return GRID_BY_MAP.get((str(map_id), fid))
+        mid = str(map_id)
+        hit = GRID_BY_MAP.get((mid, fid))
+        if hit is not None:
+            return hit
+        if mid.startswith("difficult-"):
+            return GRID_BY_MAP.get((mid[len("difficult-"):], fid))
     return None
