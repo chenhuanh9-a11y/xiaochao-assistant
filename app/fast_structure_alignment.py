@@ -56,6 +56,11 @@ def _prepared_arrays(entry):
     return (*reference_arrays(reference), result.distance, result.chains, result.rays)
 
 
+def clear_prepared_cache():
+    with _prepared_lock:
+        _prepared.clear()
+
+
 def prepared_memory_snapshot():
     with _prepared_lock:
         return prepared_cache_snapshot(_prepared, max_entries=4,

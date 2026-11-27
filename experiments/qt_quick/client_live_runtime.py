@@ -1487,6 +1487,7 @@ class LiveRuntime:
                                 # committed. Refresh identity metadata only; its
                                 # token, transform and display grant do not change.
                                 self._render.update(self._identity_fields())
+                            self._clear_s1_filter_cache()
                             self._notify("private-experimental-locked", reason="private-unique-pool-current-material",
                                 **pool.snapshot(), privateResourceDigest=catalog.resource_key)
             return True
@@ -1821,9 +1822,30 @@ class LiveRuntime:
         with self._lock:
             self._clear_private_pool()
 
+    def _clear_s1_filter_cache(self):
+        engine = self._engine
+        if engine is None:
+            return
+        for attr in ("qt_s1_private_observer", "qt_s1_private_coordinate_prepare"):
+            obj = getattr(engine, attr, None)
+            owner = getattr(obj, "__self__", obj)
+            flt = getattr(owner, "filter", None)
+            if flt is not None and hasattr(flt, "clear_cache"):
+                flt.clear_cache()
+
     def _clear_private_pool(self):
         self._s1_private_pool = None
         self._s1_private_jobs.discard_pending()
+        self._clear_s1_filter_cache()
+        try:
+            import gc
+            import fast_structure_alignment as _fsa
+            import idvb0059_steady as _steady
+            _fsa.clear_prepared_cache()
+            _steady.clear_prepared_cache()
+            gc.collect()
+        except Exception:
+            pass
 
     def _private_pool_scope_current(self, pool):
         if pool is None or self._s1_private_pool is not pool:
@@ -1953,21 +1975,8 @@ class LiveRuntime:
                             self._s1_candidate_preference = self._s1_candidate_pose_hint = None
                             self._s1_steady_scales.clear()
                             self._revoke_render("s1-candidate-excluded")
-                            row = None
-                        if (len(pool.remaining) == 1
-                                and row is not None and row.get("candidateDisplayOnly")
-                                and row.get("mapId") == pool.remaining[0]
-                                and self._display_current(row)
-                                and evidence.get("coordinateVerified") is True
-                                and pool.accept_material(pool.remaining[0], coordinate_current=True)):
-                            if self._native_s1_final_round_lock:
-                                self._s1_round_map_id = pool.remaining[0]
-                                self._render.update(self._identity_fields())
-                            self._notify("private-experimental-locked", reason="private-unique-pool-current-material",
-                                **pool.snapshot(), privateResourceDigest=catalog.resource_key)
-                        else:
-                            self._notify("s1-candidate-pool-changed", reason=reason,
-                                **pool.snapshot(), privateResourceDigest=catalog.resource_key)
+                        self._notify("s1-candidate-pool-changed", reason=reason,
+                            **pool.snapshot(), privateResourceDigest=catalog.resource_key)
                     # Formal evidence needs bounded reasons too; the optional
                     # private timing sink is deliberately disabled in production.
                     try:

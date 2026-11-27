@@ -24,6 +24,10 @@ class CommonCoordinateFilter:
         self._cache=OrderedDict()
         self._pool_pending=OrderedDict()
 
+    def clear_cache(self):
+        self._cache.clear()
+        self._pool_pending.clear()
+
     def _pool(self, ids, floor, cancelled):
         """Resume only immutable resource work; no frame/pose/evidence is cached.
 
@@ -40,9 +44,8 @@ class CommonCoordinateFilter:
             return None
         job = self._pool_pending.get(pool_key)
         if job is None:
-            # Pending and complete products share the same three-pool bound.
-            # Drop the oldest partial job first, then the oldest complete pool.
-            while len(self._pool_pending) + len(self._cache) >= 3:
+            # Keep only 1 active pool in RAM at a time to prevent 1GB+ multi-floor buildup.
+            while len(self._pool_pending) + len(self._cache) >= 1:
                 if self._pool_pending:
                     self._pool_pending.popitem(last=False)
                 else:
@@ -92,8 +95,10 @@ class CommonCoordinateFilter:
             h, w = mask.shape
             canvas[y:y+h, x:x+w] = mask
             edge = cv2.morphologyEx(canvas, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8))
-            field = cv2.distanceTransform(1-edge, cv2.DIST_L2, 3)
-            void_field = cv2.distanceTransform(1-canvas, cv2.DIST_L2, 3)
+            # Store distance fields as uint8 (0..255px, 1 byte/px vs float32 4 bytes/px):
+            # cuts S1 pool RAM by 4x with <=0.5px native error (<< 7.5px/16px thresholds).
+            field = np.minimum(np.rint(cv2.distanceTransform(1-edge, cv2.DIST_L2, 3)), 255).astype(np.uint8)
+            void_field = np.minimum(np.rint(cv2.distanceTransform(1-canvas, cv2.DIST_L2, 3)), 255).astype(np.uint8)
             masks.append(canvas); edges.append(edge); fields.append(field); void_fields.append(void_field)
         if cancelled():
             return None
@@ -168,7 +173,7 @@ class CommonCoordinateFilter:
         # just expired. It must not authorize that obsolete frame's result.
         self._cache[pool_key] = data
         self._pool_pending.pop(pool_key, None)
-        while len(self._cache) > 3:
+        while len(self._cache) > 1:
             self._cache.popitem(last=False)
         return None if cancelled() else data
 

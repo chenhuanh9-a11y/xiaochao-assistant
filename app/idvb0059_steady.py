@@ -43,6 +43,11 @@ def _prepared_arrays(entry):
             result.distance, result.reference_points)
 
 
+def clear_prepared_cache():
+    with _cache_lock:
+        _cache.clear()
+
+
 def prepared_memory_snapshot():
     with _cache_lock:
         return prepared_cache_snapshot(_cache, max_entries=6,

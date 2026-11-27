@@ -48,7 +48,7 @@ def owns_native_arrays(reference, owner):
 
 class NativeStructureDisplayMaterials:
     """An LRU of two immutable color buffers, never a source-authorization cache."""
-    def __init__(self, *, max_entries=3, max_bytes=192 * 1024 * 1024):
+    def __init__(self, *, max_entries=2, max_bytes=96 * 1024 * 1024):
         self.max_entries, self.max_bytes = max_entries, max_bytes
         self.entries = OrderedDict()
         self.retained_bytes = 0

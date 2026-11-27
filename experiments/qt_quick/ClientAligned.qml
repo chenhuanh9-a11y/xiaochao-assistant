@@ -82,6 +82,7 @@ Window {
         visible: false
         source: aligned.validData(aligned.pendingData) ? aligned.pendingData.routeUrl : ""
         asynchronous: true
+        cache: false
         width: aligned.pendingData.routeWidth || 1
         height: aligned.pendingData.routeHeight || 1
         onStatusChanged: Qt.callLater(aligned.reportPendingMaterial)
@@ -106,6 +107,7 @@ Window {
                 width: aligned.valid ? aligned.alignedData.routeWidth : 1
                 height: aligned.valid ? aligned.alignedData.routeHeight : 1
                 asynchronous: true
+                cache: false
                 fillMode: Image.Stretch
                 opacity: settingsService.values.sheetOpacity
                 onStatusChanged: aligned.scheduleReport()
