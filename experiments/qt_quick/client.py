@@ -401,8 +401,6 @@ class QtClient:
             return
         self._last_work_context = target
         self.backend.setContext(season, mode)
-        if not self.custom_galleries.snapshot.get("editing"):
-            self.custom_galleries.selectContext(season, mode)
         plaza_mode = "hard" if mode == "difficult" else "nightmare"
         self.route_plaza.setPublicFilter(season, plaza_mode)
 

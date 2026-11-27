@@ -548,17 +548,193 @@ class MapLocalEntryIdentity:
         if deadline <= started:
             return [], dict(reason='side-budget-incomplete', complete=False)
         context, nodes, qpairs = self._observe(frame)
+        local_search = self.side_search if str(floor) == '2' and map_id is None else None
+        if str(floor) == '2' and map_id is None and self.side_doors and context is not None:
+            q_fast = np.array([n['point'] for n in nodes]) if nodes else np.empty((0, 2), float)
+            qr_fast = np.array([n['rays'] for n in nodes]) if nodes else np.empty((0, 2, 2), float)
+            fast_hit = self._rank_side_door_anchor_fast(
+                frame, context, q_fast, qr_fast, started, deadline,
+                candidate_map_ids=candidate_map_ids,
+            )
+            if fast_hit is not None:
+                return fast_hit
         if len(nodes) < 4 or not len(qpairs):
             return [], dict(reason='side-visible-structure-insufficient', complete=True,
                             queryTurns=len(nodes), minimumQueryTurns=4, queryPairs=len(qpairs))
         q = np.array([n['point'] for n in nodes])
         qr = np.array([n['rays'] for n in nodes])
-        local_search = self.side_search if str(floor) == '2' and map_id is None else None
         rows, result = self._rank_observed(frame, floor, map_id, context, q, qr, qpairs,
                                           started, deadline, local_search,
                                           candidate_map_ids=candidate_map_ids)
         return rows, dict(result, sideDoorPath='door-local-index' if local_search else 'ordinary-structure',
                           sideDoorResourceError=self.side_door_error, sideLocalIndexError=self.side_search_error)
+
+    def _rank_side_door_anchor_fast(self, frame, context, q, qr, started, deadline, *, candidate_map_ids=None):
+        """Anchor-first side-door fast path: fixes translation from the door icon and scores circular fog IoU.
+
+        Falls back to ordinary structure search (returns None) on any ambiguity, low margin,
+        or verification failure, ensuring 1F main-door frames can never be misclassified as 2F side doors.
+        """
+        from side_entry_geometry import observed_side_boundary
+        query_raw = context.get('query')
+        if query_raw is None:
+            return None
+        query_mask = np.asarray(query_raw) > 0
+        if int(query_mask.sum()) < 400:
+            return None
+        try:
+            observed = observed_side_boundary(self._entry_observations(frame, context=context))
+        except (ValueError, TypeError, KeyError, OSError, cv2.error):
+            return None
+        if observed is None:
+            return None
+        obs_center = np.asarray(observed['center'], dtype=np.float64)
+        obs_dir = observed['direction']
+        fh, fw = frame.shape[:2]
+        min_side = float(min(fh, fw))
+
+        # Tight crop around the explored fog footprint centered on the observed door
+        ys, xs = np.nonzero(query_mask)
+        dists_q = np.hypot(xs - obs_center[0], ys - obs_center[1])
+        r_obs = float(np.percentile(dists_q, 96)) if dists_q.size else 0.0
+        r_crop = int(min(max(48.0, r_obs + 12.0), min_side * 0.48))
+        x0 = max(0, int(round(obs_center[0])) - r_crop)
+        y0 = max(0, int(round(obs_center[1])) - r_crop)
+        x1 = min(fw, int(round(obs_center[0])) + r_crop + 1)
+        y1 = min(fh, int(round(obs_center[1])) + r_crop + 1)
+        cw, ch = x1 - x0, y1 - y0
+        if cw < 32 or ch < 32:
+            return None
+        # Evaluate at ~160px max side for sub-millisecond per-candidate scoring
+        ds = min(1.0, 160.0 / float(max(cw, ch)))
+        dw, dh = max(16, int(round(cw * ds))), max(16, int(round(ch * ds)))
+        q_crop = cv2.resize(query_mask[y0:y1, x0:x1].astype(np.uint8), (dw, dh), interpolation=cv2.INTER_NEAREST) > 0
+        yy, xx = np.ogrid[:dh, :dw]
+        cx_d = (obs_center[0] - x0) * ds
+        cy_d = (obs_center[1] - y0) * ds
+        circle_d = ((xx - cx_d) ** 2 + (yy - cy_d) ** 2) <= (max(12.0, r_obs * ds) ** 2)
+        q_circ = q_crop & circle_d
+        if int(q_circ.sum()) < 30:
+            return None
+
+        scored = []
+        base_scales = (0.18, 0.22, 0.27, 0.33, 0.40, 0.49, 0.60)
+        for item, source, rays, _spairs in self.entries:
+            if str(item['floor']) != '2':
+                continue
+            mid = item['mapId']
+            if candidate_map_ids is not None and mid not in candidate_map_ids:
+                continue
+            door = self.side_doors.get(mid)
+            if door is None or door.get('outwardDirection') != obs_dir:
+                continue
+            if time.perf_counter() >= deadline:
+                return None
+            profile = self.profile_for_map(mid)
+            product = None
+            if self.shared_reference_provider is not None:
+                try:
+                    product = self.shared_reference_provider(profile, mid, '2')
+                except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+                    product = None
+            else:
+                product = self.structures.load(profile, mid, '2')
+            if product is None or product.clean_mask is None:
+                continue
+            ref_u8 = (product.clean_mask > 0).astype(np.uint8)
+            unit = float(item['unit'])
+            door_center = np.asarray(door['boundaryCenter'], dtype=np.float64)
+
+            # Collect candidate scales from 1-turn door-anchored ratios + fallback zoom grid
+            cand_scales = list(base_scales)
+            if len(q) and len(source):
+                compat = np.min(np.sum(qr[:, None] * rays[None], axis=3), axis=2) >= 0.95
+                qids, sids = np.nonzero(compat)
+                if len(qids):
+                    sv = source[sids] - door_center
+                    s_len2 = np.sum(sv * sv, axis=1)
+                    near = (s_len2 >= (0.6 * unit) ** 2) & (s_len2 <= (5.5 * unit) ** 2)
+                    if np.any(near):
+                        qv = q[qids[near]] - obs_center
+                        sv_n = sv[near]
+                        est = np.sum(qv * sv_n, axis=1) / s_len2[near]
+                        valid = est[(est * unit >= 8.0) & (est * unit <= min_side / 4.0)]
+                        if valid.size:
+                            # Deduplicate within 2%
+                            for val in np.unique(np.round(valid, 3))[:12]:
+                                cand_scales.append(float(val))
+
+            best_s_iou = -1.0
+            best_s = 0.0
+            def eval_scale(s_val: float) -> float:
+                if not (8.0 <= s_val * unit <= min_side / 4.0):
+                    return -1.0
+                t = obs_center - s_val * door_center
+                m = np.array([
+                    [s_val * ds, 0.0, (t[0] - x0) * ds],
+                    [0.0, s_val * ds, (t[1] - y0) * ds],
+                ], dtype=np.float32)
+                warped = cv2.warpAffine(ref_u8, m, (dw, dh), flags=cv2.INTER_NEAREST) > 0
+                w_circ = warped & circle_d
+                inter = int((q_circ & w_circ).sum())
+                union = int((q_circ | w_circ).sum())
+                return inter / max(1, union)
+
+            for s_val in cand_scales:
+                sc = eval_scale(s_val)
+                if sc > best_s_iou:
+                    best_s_iou, best_s = sc, s_val
+            if best_s <= 0:
+                continue
+            # Local 1D refinement around best_s
+            for step in (0.06, 0.03, 0.015):
+                for mul in (1.0 - step, 1.0 + step):
+                    sc = eval_scale(best_s * mul)
+                    if sc > best_s_iou:
+                        best_s_iou, best_s = sc, best_s * mul
+            t_best = obs_center - best_s * door_center
+            scored.append((best_s_iou, best_s, t_best, item, door))
+
+        if not scored:
+            return None
+        scored.sort(key=lambda r: -r[0])
+        best_iou, best_s, t_best, item, door = scored[0]
+        second_iou = scored[1][0] if len(scored) > 1 else 0.0
+        if best_iou < 0.72 or (len(scored) > 1 and (best_iou - second_iou) < 0.12):
+            return None
+
+        mid = item['mapId']
+        unit = float(item['unit'])
+        tx, ty = float(t_best[0]), float(t_best[1])
+        row = dict(
+            mapId=mid, floor='2', region=item['region'], profileId=self.profile_for_map(mid),
+            entryKind='side-neighborhood', score=float(best_iou * 20.0),
+            hypothesis=dict(scale=best_s, translation=[tx, ty], chainCount=max(6, len(q)),
+                            extentGrid=[max(2.0, r_obs / max(1.0, best_s * unit))] * 2, pairs=[]),
+            matrixSourceToClient=[[best_s, 0.0, tx], [0.0, best_s, ty], [0.0, 0.0, 1.0]],
+            sideGates=item.get('gates', []), sourceProduct=item['sourceProduct'],
+            identityVerified=False,
+            sideDoorConstraint=dict(door=door, observed=observed, unit=unit),
+            evidenceScope='side-door-anchor-circular-fog-fast-path',
+        )
+        row['verification'] = self.verify(frame, row, context=context)
+        if not (row['verification'].get('success') and (row['verification'].get('residual') or {}).get('verified')):
+            return None
+        row['competitionComplete'] = True
+        row['poseAmbiguous'] = False
+        diag = dict(
+            reason='side-door-anchor-fast', complete=True, queryTurns=len(q),
+            competitiveHypotheses=1, seedCorrespondences=len(scored),
+            verificationComplete=True, identityAmbiguous=False,
+            sideDoorPath='side-door-anchor-fast',
+            sideAnchorBestIou=round(float(best_iou), 4),
+            sideAnchorSecondIou=round(float(second_iou), 4),
+            sideAnchorCandidates=len(scored),
+            sideDoorResourceError=self.side_door_error,
+            sideLocalIndexError=self.side_search_error,
+            elapsedMs=(time.perf_counter() - started) * 1000.0,
+        )
+        return [row], diag
 
     def _rank_observed(self, frame, floor, map_id, context, q, qr, qpairs, started, deadline, local_search=None,
                        *, candidate_map_ids=None):

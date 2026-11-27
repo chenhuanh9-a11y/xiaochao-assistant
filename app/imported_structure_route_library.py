@@ -327,33 +327,56 @@ class _ImportedStructureGraph:
         return dict(floor=fid, x=round(cx, 2), y=round(cy, 2), kind=kind, room=room)
 
     def _cross_floor_segments(self, src_floor, src_pos, dst_floor, dst_pos, color, width, end_idx):
-        """If the structure package declares stair transitions, route src -> stair -> dst."""
-        if not self.stairs:
+        """Route across floors via shortest stair sequence (supports 1-hop and multi-hop)."""
+        if not self.stairs or src_floor not in self.floors or dst_floor not in self.floors:
             return []
-        best = None
+        edges: dict[str, list[tuple[tuple[float, float], str, tuple[float, float]]]] = {}
         for st in self.stairs:
             a, b = st.get("from"), st.get("to")
             if not isinstance(a, dict) or not isinstance(b, dict):
                 continue
             af, bf = str(a.get("floor", "")), str(b.get("floor", ""))
-            pairs = []
-            if af == src_floor and bf == dst_floor:
-                pairs.append(((float(a["x"]), float(a["y"])), (float(b["x"]), float(b["y"]))))
-            if st.get("bidirectional", True) and bf == src_floor and af == dst_floor:
-                pairs.append(((float(b["x"]), float(b["y"])), (float(a["x"]), float(a["y"]))))
-            for sp, dp in pairs:
-                score = math.hypot(src_pos[0] - sp[0], src_pos[1] - sp[1]) + math.hypot(dst_pos[0] - dp[0], dst_pos[1] - dp[1])
-                if best is None or score < best[0]:
-                    best = (score, sp, dp)
-        if best is None:
+            if af not in self.floors or bf not in self.floors:
+                continue
+            ap = self.floors[af].snap(float(a["x"]), float(a["y"])) or (float(a["x"]), float(a["y"]))
+            bp = self.floors[bf].snap(float(b["x"]), float(b["y"])) or (float(b["x"]), float(b["y"]))
+            edges.setdefault(af, []).append((ap, bf, bp))
+            if st.get("bidirectional", True):
+                edges.setdefault(bf, []).append((bp, af, ap))
+
+        pq: list[tuple[float, int, str, tuple[float, float], list]] = [(0.0, 0, src_floor, src_pos, [])]
+        best_cost: dict[tuple[str, int, int], float] = {}
+        counter = 0
+        best_plan = None
+        while pq:
+            cost, _c, cur_fl, cur_pos, steps = heapq.heappop(pq)
+            if best_plan is not None and cost >= best_plan[0]:
+                break
+            if cur_fl == dst_floor:
+                total = cost + math.hypot(cur_pos[0] - dst_pos[0], cur_pos[1] - dst_pos[1])
+                if best_plan is None or total < best_plan[0]:
+                    best_plan = (total, steps + [(cur_fl, cur_pos, dst_pos)])
+                continue
+            if len(steps) >= 3:
+                continue
+            state_key = (cur_fl, int(round(cur_pos[0] / 10)), int(round(cur_pos[1] / 10)))
+            if best_cost.get(state_key, float("inf")) <= cost:
+                continue
+            best_cost[state_key] = cost
+            for sp, nxt_fl, dp in edges.get(cur_fl, ()):
+                if any(s[0] == nxt_fl for s in steps) or nxt_fl == src_floor:
+                    continue
+                leg = math.hypot(cur_pos[0] - sp[0], cur_pos[1] - sp[1])
+                counter += 1
+                heapq.heappush(pq, (cost + leg + 120.0, counter, nxt_fl, dp, steps + [(cur_fl, cur_pos, sp)]))
+
+        if best_plan is None:
             return []
-        _, sp, dp = best
-        p1 = self.floors[src_floor].shortest_path(src_pos, sp)
-        p2 = self.floors[dst_floor].shortest_path(dp, dst_pos)
-        return [
-            dict(floor=src_floor, color=color, width=width, points=p1, end=end_idx),
-            dict(floor=dst_floor, color=color, width=width, points=p2, end=end_idx),
-        ]
+        result = []
+        for fl, p_start, p_end in best_plan[1]:
+            path_pts = self.floors[fl].shortest_path(p_start, p_end)
+            result.append(dict(floor=fl, color=color, width=width, points=path_pts, end=end_idx))
+        return result
 
     def plan(self, points):
         segments = []
@@ -524,6 +547,19 @@ class ImportedStructureRouteLibrary:
                                         stairs_by_map[str(item["id"])] = item["stairs"]
                     except (OSError, ValueError, KeyError, TypeError):
                         stairs_by_map = {}
+                if not stairs_by_map:
+                    try:
+                        import json as _json, sys as _sys
+                        bundled_stairs = Path(getattr(_sys, "_MEIPASS", Path(__file__).resolve().parent)) / "s1_cross_floor_stairs.json"
+                        if bundled_stairs.is_file():
+                            sdoc = _json.loads(bundled_stairs.read_text(encoding="utf-8"))
+                            season_stairs = (sdoc.get("seasons") or {}).get(self.scope.season, {}).get(self.scope.runtime_mode, {})
+                            if isinstance(season_stairs, dict):
+                                for k, v in season_stairs.items():
+                                    if isinstance(v, list):
+                                        stairs_by_map[str(k)] = v
+                    except (OSError, ValueError, KeyError, TypeError):
+                        stairs_by_map = {}
                 version_dir = self.cache_root / f"{self.scope.season}_{self.scope.runtime_mode}_{comp_ref.manifest_sha256[:12]}"
                 version_dir.mkdir(parents=True, exist_ok=True)
                 self.root = version_dir
@@ -629,7 +665,7 @@ class ImportedStructureRouteLibrary:
                 except (OSError, ValueError, KeyError):
                     binary = None
             if binary is not None:
-                cv2.imwrite(str(mask_cache), binary * 255)
+                cv2.imwrite(str(mask_cache), binary * 255, [cv2.IMWRITE_PNG_COMPRESSION, 1])
 
         if out_path.is_file():
             with Image.open(out_path) as img:
@@ -638,6 +674,10 @@ class ImportedStructureRouteLibrary:
         if display_rel:
             try:
                 raw = reader(base_view.path(display_rel))
+                if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+                    out_path.write_bytes(raw)
+                    with Image.open(out_path) as img:
+                        return out_path, img.size, (mask_cache if mask_cache.is_file() else None)
                 arr = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_UNCHANGED)
                 if arr is not None and arr.ndim == 3 and arr.shape[2] in (3, 4):
                     rgba = cv2.cvtColor(arr, cv2.COLOR_BGR2RGBA if arr.shape[2] == 3 else cv2.COLOR_BGRA2RGBA)

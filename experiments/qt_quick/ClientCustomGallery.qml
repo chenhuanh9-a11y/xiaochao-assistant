@@ -12,6 +12,33 @@ Item {
     readonly property var state: customGalleryService.snapshot
     readonly property bool editing: state.editing || false
     readonly property bool showPointNumbers: settingsService && settingsService.persistedValues.routePointNumbers || false
+    property real savedMapsScrollY: 0
+    property real savedPointsScrollY: 0
+    property int prevPointCount: 0
+    property string prevMapId: ""
+    property string prevGalleryKey: ""
+    function restoreMapsScroll() {
+        Qt.callLater(function() {
+            if (!maps || root.editing) return
+            var maxY = Math.max(0, maps.contentHeight - maps.height)
+            maps.contentY = Math.max(0, Math.min(root.savedMapsScrollY, maxY))
+        })
+    }
+    function restorePointsScroll(scrollToEnd) {
+        Qt.callLater(function() {
+            if (!points || !root.editing) return
+            if (scrollToEnd) {
+                points.positionViewAtEnd()
+                root.savedPointsScrollY = points.contentY
+            } else {
+                var maxY = Math.max(0, points.contentHeight - points.height)
+                points.contentY = Math.max(0, Math.min(root.savedPointsScrollY, maxY))
+            }
+        })
+    }
+    onEditingChanged: {
+        if (!editing) restoreMapsScroll()
+    }
     onShowPointNumbersChanged: drawing.requestPaint()
     function selectedIndex(rows, id) {
         for (var i=0; i<rows.length; ++i) if (rows[i].id === id) return i
@@ -30,7 +57,29 @@ Item {
     }
     Connections {
         target: customGalleryService
-        function onChanged() { drawing.requestPaint() }
+        function onChanged() {
+            drawing.requestPaint()
+            var gKey = (root.state.scopeId || "") + "|" + (root.state.selectedGallery || "")
+            if (gKey !== root.prevGalleryKey) {
+                root.prevGalleryKey = gKey
+                root.savedMapsScrollY = 0
+            }
+            var curMap = root.state.selectedMap || ""
+            var newPts = (root.state.points || []).length
+            if (root.editing) {
+                if (curMap !== root.prevMapId) {
+                    root.prevMapId = curMap
+                    root.prevPointCount = newPts
+                    root.savedPointsScrollY = 0
+                } else {
+                    var added = newPts > root.prevPointCount
+                    root.prevPointCount = newPts
+                    root.restorePointsScroll(added)
+                }
+            } else {
+                root.restoreMapsScroll()
+            }
+        }
         function onConfirmationRequested(title, message) {
             confirmation.title=title; confirmationMessage.text=message; confirmation.open()
         }
@@ -159,7 +208,10 @@ Item {
                                 Text { width: parent.width; text: tile.modelData.name; color: "#142b4b"; font.pixelSize: 12; horizontalAlignment: Text.AlignHCenter; elide: Text.ElideRight }
                                 Text { width: parent.width; text: tile.modelData.thumbnailError ? "资源待检查" : tile.modelData.drawn ? "已绘制" : "未绘制"; color: tile.modelData.drawn ? "#17775a" : "#526785"; font.pixelSize: 11; horizontalAlignment: Text.AlignHCenter }
                             }
-                            onClicked: customGalleryService.selectMap(modelData.id)
+                            onClicked: {
+                                root.savedMapsScrollY = maps.contentY
+                                customGalleryService.selectMap(modelData.id)
+                            }
                         }
                     }
                     Label { visible: !root.state.mapCount; text: root.state.libraryMessage || "自定义地图资源尚未安装"; color: "#526785"; wrapMode: Text.WordWrap; Layout.fillWidth: true }
@@ -311,6 +363,7 @@ Item {
                         onClicked: function(mouse) {
                             var ox=(width-art.paintedWidth)/2, oy=(height-art.paintedHeight)/2
                             if (mouse.x<ox || mouse.y<oy || mouse.x>width-ox || mouse.y>height-oy) return
+                            root.savedPointsScrollY = points.contentY
                             customGalleryService.addPoint((mouse.x-ox)*root.state.imageWidth/art.paintedWidth,
                                 (mouse.y-oy)*root.state.imageHeight/art.paintedHeight)
                         }
@@ -339,9 +392,9 @@ Item {
                             width: points.width; spacing: 4
                             Label { text: (parent.index+1)+". "+root.floorLabel(parent.modelData.floor)+" "+(parent.modelData.start ? "起点 · " : "")+(parent.modelData.kind === "room" ? "房间" : "必经点"); color: "#354f75"; Layout.fillWidth: true; elide: Text.ElideRight }
                             RowLayout {
-                                AppButton { variant: "outline"; text: "上移"; implicitWidth: 48; implicitHeight: 28; enabled: parent.parent.index>0 && !root.state.readonly && !root.state.busy; onClicked: customGalleryService.movePoint(parent.parent.index,-1) }
-                                AppButton { variant: "outline"; text: "下移"; implicitWidth: 48; implicitHeight: 28; enabled: parent.parent.index<root.state.points.length-1 && !root.state.readonly && !root.state.busy; onClicked: customGalleryService.movePoint(parent.parent.index,1) }
-                                AppButton { variant: "danger"; text: "移除"; implicitWidth: 48; implicitHeight: 28; enabled: !root.state.readonly && !root.state.busy; onClicked: customGalleryService.removePoint(parent.parent.index) }
+                                AppButton { variant: "outline"; text: "上移"; implicitWidth: 48; implicitHeight: 28; enabled: parent.parent.index>0 && !root.state.readonly && !root.state.busy; onClicked: { root.savedPointsScrollY = points.contentY; customGalleryService.movePoint(parent.parent.index,-1) } }
+                                AppButton { variant: "outline"; text: "下移"; implicitWidth: 48; implicitHeight: 28; enabled: parent.parent.index<root.state.points.length-1 && !root.state.readonly && !root.state.busy; onClicked: { root.savedPointsScrollY = points.contentY; customGalleryService.movePoint(parent.parent.index,1) } }
+                                AppButton { variant: "danger"; text: "移除"; implicitWidth: 48; implicitHeight: 28; enabled: !root.state.readonly && !root.state.busy; onClicked: { root.savedPointsScrollY = points.contentY; customGalleryService.removePoint(parent.parent.index) } }
                             }
                             RowLayout {
                                 visible: !root.state.readonly
@@ -360,7 +413,7 @@ Item {
                                         enabled: !root.state.busy && !root.state.pendingKind
                                         contentItem: Item { Rectangle { anchors.centerIn: parent; width: 14; height: 14; radius: 4; color: hlBtn.modelData.value; border.color: "#354f75"; border.width: 1 } }
                                         background: Rectangle { radius: 5; color: hlBtn.hovered ? "#e7effc" : "transparent"; border.color: hlBtn.activeColor ? "#2f66eb" : "transparent"; border.width: 2 }
-                                        onClicked: customGalleryService.setPointHighlight(hlBtn.pointIndex, hlBtn.activeColor ? "" : hlBtn.modelData.value)
+                                        onClicked: { root.savedPointsScrollY = points.contentY; customGalleryService.setPointHighlight(hlBtn.pointIndex, hlBtn.activeColor ? "" : hlBtn.modelData.value) }
                                     }
                                 }
                             }

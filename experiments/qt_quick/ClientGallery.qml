@@ -12,7 +12,7 @@ Item {
     readonly property var customService: typeof customGalleryService !== "undefined" ? customGalleryService : null
     readonly property var customState: customService ? customService.snapshot : ({})
     readonly property bool customEditing: !!customState.editing
-    readonly property bool customLocked: !!customState.busy || !!customState.pendingKind || customEditing
+    readonly property bool customLocked: activeTab === "custom" && (!!customState.busy || !!customState.pendingKind || customEditing)
     readonly property bool customScopeSupported: {
         if (!customService) return false
         var options = customState.scopeOptions || []
@@ -53,6 +53,7 @@ Item {
         if (contentActive) { backend.clearGallerySearch(); backend.selectFirstLayer() }
         if (activeTab === "custom") syncCustomContext()
     }
+    onPageActiveChanged: { if (pageActive && activeTab === "custom") syncCustomContext() }
     onContentActiveChanged: { backend.setActive(contentActive); if (contentActive) { backend.clearGallerySearch(); backend.selectFirstLayer() } }
     onActiveTabChanged: { if (activeTab === "custom") syncCustomContext() }
     readonly property var selectedProfile: {
@@ -183,7 +184,7 @@ Item {
                 enabled: !page.customLocked
                 onContextRequested: function(season, mode) {
                     backend.setContext(season, mode)
-                    if (page.customService) page.customService.selectContext(season, mode)
+                    if (page.activeTab === "custom" && page.customService) page.customService.selectContext(season, mode)
                 }
             }
             Rectangle {
