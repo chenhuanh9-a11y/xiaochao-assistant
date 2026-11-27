@@ -61,6 +61,7 @@ def remember_committed(assistant, map_id, floor, frame, fit=None):
             assistant._log('idvb0059-coverage-unavailable', mapId=map_id,
                            floor=str(floor), reason=str(error))
     state['floors'][key] = dict(reference=reference, scale=float(matrix[0, 0]),
+                                offset=(float(matrix[0, 2]), float(matrix[1, 2])),
                                 coverage=coverage)
 
 
@@ -80,7 +81,7 @@ def try_alignment(assistant, frame, map_id, floor, *, cancelled=None):
     from idvb0059_steady import solve
     started = time.perf_counter()
     result = solve(frame, reference, row['scale'], cancelled=cancelled,
-                   coverage_state=row['coverage'])
+                   coverage_state=row['coverage'], prior_offset=row.get('offset'))
     diagnostics = dict(result['diagnostics'])
     assistant._log('idvb0059-steady', mapId=map_id, floor=str(floor),
                    accepted=result['accepted'], reason=result['reason'],

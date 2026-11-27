@@ -722,8 +722,73 @@ def observe_coverage(frame, reference, matrix, *, coverage_state=None) -> dict:
     return state
 
 
+def _prior_fast_verify(observation, prepared, scale, prior_offset, *, cancelled=None):
+    """Fast prior-pose verification when reopening the same floor without panning.
+
+    Strictly verifies the prior translation (with local +/-6px & +/-1.5px refine)
+    against current-frame structural contours. Returns a bootstrap-compatible
+    accepted dict only when high-confidence spatial agreement holds; otherwise
+    returns None so solve() falls back seamlessly to full _bootstrap().
+    """
+    if _cancelled(cancelled):
+        return None
+    try:
+        offset = np.asarray(prior_offset, np.float64).reshape(-1)
+    except (TypeError, ValueError):
+        return None
+    if offset.shape != (2,) or not np.isfinite(offset).all():
+        return None
+    started = time.perf_counter()
+    client_points = observation.points + np.asarray(observation.origin)
+    refined = _refine_many(client_points, prepared, scale, [(float(offset[0]), float(offset[1]), 0)])[0]
+    candidate = _spatial(observation, prepared, scale, refined)
+    if _cancelled(cancelled):
+        return None
+    if (not candidate['spatiallyConsistent']
+            or candidate['weightedScore'] < max(MIN_SCORE, 0.78)
+            or candidate['globalScore'] < max(MIN_SCORE, 0.75)
+            or candidate['hitPoints'] < 25):
+        return None
+    h, w = observation.valid_mask.shape
+    lo = (np.asarray(observation.origin) - candidate['offset']) / candidate['scale']
+    hi = (np.asarray(observation.origin) + np.array([w, h]) - candidate['offset']) / candidate['scale']
+    overlap = np.minimum(hi, prepared.shape[::-1]) - np.maximum(lo, 0.)
+    if np.any(overlap < 50):
+        return None
+    elapsed_ms = (time.perf_counter() - started) * 1000
+    diagnostics = dict(
+        algorithm='idvb0059-prior-fast-verify',
+        scaleLocked=True,
+        scale=scale,
+        priorOffset=offset.tolist(),
+        referenceBinding=dict(prepared.binding),
+        referenceRepresentation=prepared.representation,
+        sparsePointCount=len(observation.points),
+        observedEdgePixels=cv2.countNonZero(observation.observed_edges),
+        proposalEdgePixels=cv2.countNonZero(observation.proposal_edges),
+        observationBounds=[*observation.origin, w, h],
+        refinedCandidates=1,
+        overlapSourcePixels=overlap.tolist(),
+        best={k: v.tolist() if isinstance(v, np.ndarray) else v for k, v in candidate.items()},
+        timingMs=dict(total=elapsed_ms, refineAndVerify=elapsed_ms),
+    )
+    matrix = np.array([
+        [candidate['scale'], 0., candidate['offset'][0]],
+        [0., candidate['scale'], candidate['offset'][1]],
+    ], np.float64)
+    return dict(
+        accepted=True,
+        reason='',
+        diagnostics=diagnostics,
+        testedScaleHypotheses=1,
+        scale=candidate['scale'],
+        matrixSourceToClient=matrix,
+        confidence=candidate['weightedScore'],
+    )
+
+
 def solve(frame, reference, scale, *, cancelled=None, coverage_state=None,
-          allow_scale_lock=True, low_structure=False) -> dict:
+          allow_scale_lock=True, low_structure=False, prior_offset=None) -> dict:
     """Full 0059 alignment wrapper around current-frame Bootstrap evidence.
 
     Pass only a trusted scale for this target floor. ``coverage_state`` is the
@@ -784,8 +849,15 @@ def solve(frame, reference, scale, *, cancelled=None, coverage_state=None,
                                  restoredState=bool(valid_state), initialScaleLocked=selected_lock)
     mark = time.perf_counter()
     if selected_lock:
-        result = _bootstrap(observation, prepared, scale, cancelled=cancelled)
+        result = (_prior_fast_verify(observation, prepared, scale, prior_offset, cancelled=cancelled)
+                  if prior_offset is not None else None)
+        if result is not None:
+            wrapper['priorFastVerify'] = True
+        else:
+            wrapper['priorFastVerify'] = False
+            result = _bootstrap(observation, prepared, scale, cancelled=cancelled)
     else:
+        wrapper['priorFastVerify'] = False
         result = _fresh_scale_solve(observation, prepared, cancelled)
     timing['initialBootstrap'] = (time.perf_counter()-mark)*1000
     tested = result['testedScaleHypotheses']

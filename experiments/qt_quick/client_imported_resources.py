@@ -86,6 +86,51 @@ def _activation_refs(row, season, mode):
     return tuple(refs)
 
 
+def _friendly_context_label(context):
+    from season_context import mode_label, season_label
+    if not isinstance(context, str) or ':' not in context:
+        return str(context)
+    season, mode = context.split(':', 1)
+    try:
+        s_label = season_label(season)
+    except (ValueError, KeyError):
+        s_label = season.upper()
+    return f'{s_label} · {mode_label(mode)}'
+
+
+def _friendly_package_title(row):
+    components = row.get('components') or ()
+    types = {item.get('type') for item in components if isinstance(item, dict)}
+    contexts = []
+    for item in components:
+        if not isinstance(item, dict):
+            continue
+        for ctx in item.get('contexts') or ():
+            if ctx not in contexts:
+                contexts.append(ctx)
+    ctx_text = ' / '.join(_friendly_context_label(ctx) for ctx in contexts)
+    if 'recognition-base' in types:
+        if ctx_text:
+            return f'{ctx_text}（基础结构包）'
+        return f"{row.get('displayName') or row.get('title') or row.get('packageId')}（基础结构包）"
+    if 'display' in types:
+        name = (row.get('displayName') or '').strip()
+        if not name:
+            for item in components:
+                if isinstance(item, dict) and item.get('type') == 'display':
+                    name = (item.get('displayName') or item.get('author') or '').strip()
+                    if name:
+                        break
+        if not name:
+            name = str(row.get('title') or row.get('packageId') or '')
+        if ctx_text:
+            if '路线' in name:
+                return f'{name}（{ctx_text}）'
+            return f'{name} · {ctx_text}（作者路线包）'
+        return name if '路线' in name else f'{name}（作者路线包）'
+    return str(row.get('displayName') or row.get('title') or row.get('packageId') or '')
+
+
 def _display_options(row):
     from season_context import is_valid_context_key, mode_label
     options = []
@@ -888,7 +933,14 @@ class ImportedResourceService(QObject):
         for row in rows:
             contexts = [f'{season}:{mode}' for season, mode in _ACTIVATION_CONTEXTS
                        if _activation_refs(row, season, mode) is not None]
-            decorated.append(dict(row, canActivate=bool(contexts), activatableContexts=contexts))
+            selected_labels = [_friendly_context_label(ctx) for ctx in row.get('selectedContexts') or ()]
+            decorated.append(dict(
+                row,
+                friendlyTitle=_friendly_package_title(row),
+                selectedContextLabels=selected_labels,
+                canActivate=bool(contexts),
+                activatableContexts=contexts,
+            ))
         rows = decorated
         current_keys = {row['key'] for row in rows}
         for key in tuple(self._display_models):

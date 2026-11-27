@@ -117,15 +117,13 @@ class S1PreLockToastTests(unittest.TestCase):
         self.release.set()
         self.result = lambda ids, floor: conflict.evidence(ids, floor)
 
-    def test_prelock_pool_progress_and_provisional_preview_emit_info_toasts_without_claiming_lock(self):
+    def test_prelock_pool_progress_updates_status_silently_without_noisy_toasts_or_claiming_lock(self):
         self.producer.show()
         self.settle()
         titles = [n[0] for n in self.notices]
-        self.assertIn("正在核对地图", titles, self.notices)
+        self.assertNotIn("正在核对地图", titles, self.notices)
         self.assertFalse(any("锁定" in title for title in titles), self.notices)
-        # No duplicate toast for same remaining count.
-        progress_notices = [n for n in self.notices if n[0] == "正在核对地图"]
-        self.assertTrue(all(n[2] == "info" for n in progress_notices))
+        self.assertIn("剩余", self.coordinator.message)
 
 
 class AlignmentSpeedContractTests(unittest.TestCase):

@@ -57,7 +57,11 @@ Item {
         }
     }
     function statusText(row) {
-        if (row.status === "selected") return "已选用 · " + row.selectedContexts.join("、")
+        if (row.status === "selected") {
+            const labels = (row.selectedContextLabels && row.selectedContextLabels.length)
+                ? row.selectedContextLabels : row.selectedContexts
+            return "已选用 · " + labels.join("、")
+        }
         if (row.status === "saved") return "文件已核对，还没启用"
         if (row.status === "damaged") return "文件或版本记录有问题，请重新获取这个资源包"
         return "已保存，内容还没核对，也还没启用"
@@ -122,7 +126,7 @@ Item {
                         id: details
                         anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.topMargin: 12
                         spacing: 5
-                        Label { Layout.fillWidth: true; text: modelData.title; elide: Text.ElideRight; font.pixelSize: 15; font.bold: true; color: "#142b4b"; textFormat: Text.PlainText }
+                        Label { Layout.fillWidth: true; text: modelData.friendlyTitle || modelData.title; elide: Text.ElideRight; font.pixelSize: 15; font.bold: true; color: "#142b4b"; textFormat: Text.PlainText }
                         Label { Layout.fillWidth: true; text: "版本 " + modelData.resourceVersion; elide: Text.ElideRight; color: "#354f75"; textFormat: Text.PlainText }
                         Label { objectName: "packageStatusLabel-" + modelData.key; Layout.fillWidth: true; text: panel.statusText(modelData); wrapMode: Text.Wrap; color: modelData.status === "damaged" ? "#b8364a" : modelData.status === "selected" ? "#17775a" : "#526785" }
                         Repeater {

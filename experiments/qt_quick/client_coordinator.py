@@ -2541,18 +2541,6 @@ class ClientCoordinator(QObject):
                 remaining = int(state.get("s1RemainingCandidateCount", 0))
                 self._message = "正在核对地图 · 剩余 " + str(remaining) + " 个候选"
                 self.changed.emit()
-                if remaining > 0:
-                    pool_notice_key = ("s1-pool-progress", state.get("roundId"),
-                                       event.get("privatePoolId"), remaining)
-                    if pool_notice_key not in self._notified:
-                        self._notified.add(pool_notice_key)
-                        if event.get("reason") == "s1-pool-created":
-                            detail = f"已开始核对结构（共 {remaining} 个候选），继续探索将自动确认"
-                        elif remaining == 1:
-                            detail = "已缩小至最后 1 个候选，正在最终核对当前画面"
-                        else:
-                            detail = f"已缩小范围 · 剩余 {remaining} 个候选地图"
-                        self.notificationRequested.emit("正在核对地图", detail, "info")
                 should_probe = remaining == 1 or (remaining > 1 and not state.get("displayAuthorized"))
                 if (should_probe and state.get("mapOpen") and self._bound
                         and self._pointer_drag is None

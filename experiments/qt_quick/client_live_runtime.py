@@ -1056,6 +1056,7 @@ class LiveRuntime:
                                      and existing.get("resource_key") == session.catalog.resource_key else None)
                     self._s1_steady_scales[steady_key] = dict(
                         scale=float(matrix[0, 0]),
+                        offset=(float(matrix[0, 2]), float(matrix[1, 2])),
                         coverage=proposal["fit"].get("idvb0059Coverage", prev_coverage),
                         scope=proposal["candidateScope"],
                         resource_key=session.catalog.resource_key,
@@ -1582,6 +1583,11 @@ class LiveRuntime:
                             or entry.get("resource_key") != catalog.resource_key):
                         return None
                     scale_val = entry["scale"]
+                    offset_val = entry.get("offset")
+                    if offset_val is None:
+                        prior_mat = pose_priors.get((str(map_id), str(floor_in)))
+                        if prior_mat is not None:
+                            offset_val = (float(prior_mat[0, 2]), float(prior_mat[1, 2]))
                     coverage_val = copy.deepcopy(entry.get("coverage"))
                 reference = host._shared_structure_reference("shared-structure", map_id, floor_in)
                 if reference is None:
@@ -1590,7 +1596,7 @@ class LiveRuntime:
                 from author_display_policy import shared_route_validation_spec
                 t0 = time.perf_counter()
                 res = steady_solve(frame_in, reference, scale_val, cancelled=cancel_fn,
-                                   coverage_state=coverage_val)
+                                   coverage_state=coverage_val, prior_offset=offset_val)
                 diagnostics = dict(res.get("diagnostics") or {})
                 host._log("idvb0059-steady", mapId=map_id, floor=str(floor_in),
                           accepted=res.get("accepted"), reason=res.get("reason"),
