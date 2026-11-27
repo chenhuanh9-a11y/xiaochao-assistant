@@ -571,6 +571,25 @@ class MapLocalEntryIdentity:
         return rows, dict(result, sideDoorPath='door-local-index' if local_search else 'ordinary-structure',
                           sideDoorResourceError=self.side_door_error, sideLocalIndexError=self.side_search_error)
 
+    def rank_side_door_anchor_fast(self, frame, floor, *, budget_seconds=0.5, candidate_map_ids=None):
+        """Public entry for anchor-first circular-fog side-door identification."""
+        started = time.perf_counter()
+        deadline = started + max(0.0, float(budget_seconds))
+        if floor is None or not self.side_doors or deadline <= started:
+            return None
+        target_floor = str(floor)
+        if not any(str(d.get('floor')) == target_floor for d in self.side_doors.values()):
+            return None
+        context, nodes, _qpairs = self._observe(frame)
+        if context is None:
+            return None
+        q_fast = np.array([n['point'] for n in nodes]) if nodes else np.empty((0, 2), float)
+        qr_fast = np.array([n['rays'] for n in nodes]) if nodes else np.empty((0, 2, 2), float)
+        return self._rank_side_door_anchor_fast(
+            frame, target_floor, context, q_fast, qr_fast, started, deadline,
+            candidate_map_ids=candidate_map_ids,
+        )
+
     def _rank_side_door_anchor_fast(self, frame, target_floor, context, q, qr, started, deadline, *, candidate_map_ids=None):
         """Anchor-first side-door fast path: fixes translation from the door icon and scores circular fog IoU.
 
@@ -688,13 +707,25 @@ class MapLocalEntryIdentity:
                     best_s_iou, best_s = sc, s_val
             if best_s <= 0:
                 continue
-            # Local 1D refinement around best_s
+            # Local 1D scale + micro-translation refinement around best_s
             for step in (0.06, 0.03, 0.015):
                 for mul in (1.0 - step, 1.0 + step):
                     sc = eval_scale(best_s * mul)
                     if sc > best_s_iou:
                         best_s_iou, best_s = sc, best_s * mul
             t_best = obs_center - best_s * door_center
+            for shift in (4.0, 2.0):
+                for ddx, ddy in ((shift, 0.0), (-shift, 0.0), (0.0, shift), (0.0, -shift)):
+                    t_try = t_best + np.array([ddx, ddy])
+                    m = np.array([
+                        [best_s * ds, 0.0, (t_try[0] - x0) * ds],
+                        [0.0, best_s * ds, (t_try[1] - y0) * ds],
+                    ], dtype=np.float32)
+                    warped = cv2.warpAffine(ref_u8, m, (dw, dh), flags=cv2.INTER_NEAREST) > 0
+                    w_circ = warped & circle_d
+                    sc = int((q_circ & w_circ).sum()) / max(1, int((q_circ | w_circ).sum()))
+                    if sc > best_s_iou:
+                        best_s_iou, t_best = sc, t_try
             scored.append((best_s_iou, best_s, t_best, item, door))
 
         if not scored:
@@ -721,7 +752,11 @@ class MapLocalEntryIdentity:
         )
         row['verification'] = self.verify(frame, row, context=context)
         if not (row['verification'].get('success') and (row['verification'].get('residual') or {}).get('verified')):
-            return None
+            refined = self.refine_candidate(frame, row)
+            if (refined.get('verification') or {}).get('success') and (refined['verification'].get('residual') or {}).get('verified'):
+                row = refined
+            else:
+                return None
         row['competitionComplete'] = True
         row['poseAmbiguous'] = False
         diag = dict(

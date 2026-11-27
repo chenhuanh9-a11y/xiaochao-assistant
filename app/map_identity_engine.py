@@ -790,6 +790,23 @@ class MapIdentityEngine(NightmareCandidateEngine):
             side_producer='passport'
             side_rows,side_diagnostics=passport_rows,passport_diagnostics
             side_winner=verified_entry_candidate(side_rows,side_diagnostics,floor,profile_id=self.identity_profile_for_map)
+            if (side_winner is None and self.side_entry_identity is not None
+                    and hasattr(self.side_entry_identity, 'rank_side_door_anchor_fast') and remaining() > 0):
+                try:
+                    fast_hit = self.side_entry_identity.rank_side_door_anchor_fast(
+                        frame, floor, budget_seconds=remaining(), **gate_args
+                    )
+                    if fast_hit is not None:
+                        fast_rows, fast_diag = fast_hit
+                        fast_winner = verified_side_candidate(
+                            fast_rows, fast_diag, floor, entry_rows, frame.shape,
+                            profile_id=self.identity_profile_for_map,
+                        )
+                        if fast_winner is not None:
+                            side_producer = 'side-door-anchor-fast'
+                            side_rows, side_diagnostics, side_winner = fast_rows, fast_diag, fast_winner
+                except (ValueError, TypeError, KeyError, OSError, cv2.error):
+                    pass
         if (not passport_selected and fallback_allowed
                 and not any(row['identityVerified'] for row in entry_rows) and self.side_entry_identity is not None):
             side_producer='local-structure'
