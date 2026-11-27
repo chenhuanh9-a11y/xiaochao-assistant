@@ -197,14 +197,24 @@ class _WalkableFloor:
         self._ensure_grid()
         grid = self._grid
         u8 = (grid.astype(np.uint8) * 255)
-        ksize = max(5, int(round(44.0 / max(self._step, 1.0))) | 1)
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize))
-        opened = cv2.morphologyEx(u8, cv2.MORPH_OPEN, kernel)
+        dist = cv2.distanceTransform(u8, cv2.DIST_L2, 3)
+        vals = dist[u8 > 0]
+        if vals.size == 0:
+            self._room_labels = np.zeros_like(u8, dtype=np.int32)
+            self._label_to_room = {}
+            self._rooms = {}
+            self._room_mask = np.zeros_like(u8)
+            self._rooms_ready = True
+            return
+        thr = max(4.5, float(np.percentile(vals, 55)))
+        opened = (dist > thr).astype(np.uint8) * 255
         num, labels, stats, centroids = cv2.connectedComponentsWithStats(opened, connectivity=4)
-        k_back = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (max(3, ksize // 2 | 1), max(3, ksize // 2 | 1)))
+        k_back_sz = max(3, int(round(thr * 1.6)) | 1)
+        k_back = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_back_sz, k_back_sz))
         rooms = {}
         label_to_room = {}
         room_mask = np.zeros_like(u8)
+        expanded_labels = np.zeros_like(labels, dtype=np.int32)
         candidates = []
         for lbl in range(1, num):
             bx, by, bw, bh, area = stats[lbl]
@@ -221,6 +231,7 @@ class _WalkableFloor:
             comp_mask = np.where(labels == lbl, np.uint8(255), np.uint8(0))
             comp_mask = cv2.bitwise_and(cv2.dilate(comp_mask, k_back, iterations=1), u8)
             room_mask = cv2.bitwise_or(room_mask, comp_mask)
+            expanded_labels[comp_mask > 0] = lbl
             contours, _ = cv2.findContours(comp_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             poly = []
             if contours:
@@ -237,7 +248,7 @@ class _WalkableFloor:
             snapped_center = self.snap(cx, cy) or (cx, cy)
             rooms[rid] = dict(center=snapped_center, contour=poly)
             label_to_room[lbl] = rid
-        self._room_labels = labels
+        self._room_labels = expanded_labels
         self._label_to_room = label_to_room
         self._rooms = rooms
         self._room_mask = room_mask
@@ -497,11 +508,10 @@ class ImportedStructureRouteLibrary:
                 self.floor_ids = raw_floors
                 self.floor_labels = {fl: self.floor_labels.get(fl, _floor_label(fl)) for fl in raw_floors}
                 stairs_by_map: dict[str, list[dict]] = {}
-                stairs_rel = (comp_ref.metadata.get("runtimeInterfaces") or {}).get("stairs")
+                stairs_rel = interfaces.get("stairs")
                 if stairs_rel:
                     try:
-                        import json as _json
-                        stairs_doc = _json.loads(reader(base_view.path(stairs_rel)).decode("utf-8"))
+                        stairs_doc = reader.json(stairs_rel)
                         if isinstance(stairs_doc, dict):
                             raw_maps = stairs_doc.get("maps")
                             if isinstance(raw_maps, dict):
