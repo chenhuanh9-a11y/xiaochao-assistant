@@ -29,11 +29,27 @@ class CheatsheetRoutePackageTests(unittest.TestCase):
 
         floors = builder._extract_three_floors(canvas)
         self.assertEqual(set(floors.keys()), {"-1", "-2", "-3"})
-        # Exterior corner pixel must be transparent (alpha=0)
         for fid in ("-1", "-2", "-3"):
-            rgba = floors[fid]["rgba"]
-            self.assertEqual(int(rgba[0, 0, 3]), 0)
-            self.assertGreater(int((rgba[:, :, 3] > 0).sum()), 1000)
+            self.assertGreater(int(floors[fid]["silhouette"].sum()), 1000)
+
+    def test_cutout_with_structure_mask_removes_interior_black_hole(self):
+        # Ring-shaped map with a large enclosed black hole in the center
+        crop_bgr = np.zeros((200, 200, 3), dtype=np.uint8)
+        ref_mask = np.zeros((200, 200), dtype=np.uint8)
+        crop_bgr[20:180, 20:180] = (90, 125, 180)
+        crop_bgr[60:140, 60:140] = (0, 0, 0)  # big interior courtyard hole
+        ref_mask[20:180, 20:180] = 1
+        ref_mask[60:140, 60:140] = 0
+        # Bright yellow label sitting right outside wall
+        crop_bgr[188:196, 80:110] = (0, 230, 255)
+        keep_mask = np.ones((200, 200), dtype=bool)
+        identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0, 0, 1]]
+
+        rgba = builder._cutout_with_structure_mask(crop_bgr, keep_mask, identity, ref_mask)
+        self.assertEqual(int(rgba[100, 100, 3]), 0, "interior black hole must be transparent")
+        self.assertEqual(int(rgba[0, 0, 3]), 0, "exterior black must be transparent")
+        self.assertEqual(int(rgba[30, 100, 3]), 255, "map body must be opaque")
+        self.assertEqual(int(rgba[192, 95, 3]), 255, "bright label near wall must be preserved")
 
     def test_register_floor_affine_and_compress_preserves_mapping(self):
         ref = np.zeros((400, 400), dtype=np.uint8)

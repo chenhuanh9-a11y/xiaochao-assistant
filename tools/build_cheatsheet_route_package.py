@@ -159,32 +159,67 @@ def _extract_three_floors(bgr: np.ndarray) -> dict[str, dict]:
         sil_full = (sil_region & (cmx > 26) & (csat > 12)).astype(np.uint8)
         sil_full = cv2.morphologyEx(sil_full, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
 
-        # Compute transparent alpha: remove pixels outside keep_mask, plus exterior black via flood-fill.
-        dark = (cmx < 22) | (~keep_mask)
-        # Flood fill from 1-px border so interior dark borders/icons remain opaque!
-        padded = np.ones((ch + 2, cw + 2), dtype=np.uint8)
-        padded[1:-1, 1:-1] = dark.astype(np.uint8)
-        ff = padded.copy()
-        ff_mask = np.zeros((ch + 4, cw + 4), dtype=np.uint8)
-        cv2.floodFill(ff, ff_mask, (0, 0), 2)
-        exterior_bg = (ff[1:-1, 1:-1] == 2)
-
-        alpha = np.where(exterior_bg, np.uint8(0), np.uint8(255))
-        # Soft anti-alias 1px outer fringe on pure-black halo
-        rgba = np.empty((ch, cw, 4), dtype=np.uint8)
-        rgba[:, :, 0] = crop_bgr[:, :, 2]
-        rgba[:, :, 1] = crop_bgr[:, :, 1]
-        rgba[:, :, 2] = crop_bgr[:, :, 0]
-        rgba[:, :, 3] = alpha
-        rgba[alpha == 0] = 0
-
         out[fid] = dict(
-            rgba=rgba,
+            bgr=crop_bgr,
+            keep_mask=keep_mask,
             silhouette=sil_full,
             small_silhouette=_tight_crop(comp_masks_small[fid]),
             crop_origin=(x0, y0),
         )
     return out
+
+
+def _cutout_with_structure_mask(
+    crop_bgr: np.ndarray,
+    keep_mask: np.ndarray,
+    matrix_orig: list[list[float]],
+    ref_mask: np.ndarray,
+    *,
+    core_pad_px: int = 8,
+    label_pad_px: int = 60,
+) -> np.ndarray:
+    """Clip a floor crop cleanly using its registered ground-truth structure mask.
+
+    - Everything inside `dilate(ref_mask, core_pad_px)` stays opaque (rooms, corridors, walls, routes).
+    - Outside `core_keep` (including enclosed interior courtyards and exterior space), only bright/vivid
+      annotations near the walls (e.g. 矿车/发令台/锅炉房/炼金室 icons & yellow labels) are kept;
+      all pure black holes, exterior black background, and dim gray watermarks become alpha=0.
+    """
+    ch, cw = crop_bgr.shape[:2]
+    m23 = np.array(matrix_orig[:2], dtype=np.float64)
+    inv_m = cv2.invertAffineTransform(m23).astype(np.float32)
+    ref_in_crop = cv2.warpAffine(
+        (ref_mask > 0).astype(np.uint8) * 255,
+        inv_m,
+        (cw, ch),
+        flags=cv2.INTER_NEAREST,
+    ) > 0
+
+    k_core = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (core_pad_px * 2 + 1, core_pad_px * 2 + 1))
+    core_keep = cv2.dilate(ref_in_crop.astype(np.uint8), k_core) > 0
+
+    if label_pad_px > core_pad_px:
+        k_lbl = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (label_pad_px * 2 + 1, label_pad_px * 2 + 1))
+        label_zone = (cv2.dilate(ref_in_crop.astype(np.uint8), k_lbl) > 0) & (~core_keep) & keep_mask
+        mx = crop_bgr.max(axis=2)
+        mn = crop_bgr.min(axis=2)
+        sat = mx.astype(np.int16) - mn.astype(np.int16)
+        # Keep bright yellow/green/white labels & icons; drop black holes & dim gray watermarks.
+        bright_lbl = label_zone & ((mx >= 145) | ((mx >= 95) & (sat >= 60)))
+        # Dilate label strokes slightly so anti-aliased edges stay crisp, without grabbing dark background.
+        lbl_dil = (cv2.dilate(bright_lbl.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0) & (mx >= 32)
+        final_keep = core_keep | lbl_dil
+    else:
+        final_keep = core_keep
+
+    alpha = np.where(final_keep, np.uint8(255), np.uint8(0))
+    rgba = np.empty((ch, cw, 4), dtype=np.uint8)
+    rgba[:, :, 0] = crop_bgr[:, :, 2]
+    rgba[:, :, 1] = crop_bgr[:, :, 1]
+    rgba[:, :, 2] = crop_bgr[:, :, 0]
+    rgba[:, :, 3] = alpha
+    rgba[alpha == 0] = 0
+    return rgba
 
 
 def _coarse_mask_iou(m1: np.ndarray, m2: np.ndarray, size: tuple[int, int] = (160, 160)) -> float:
@@ -379,16 +414,17 @@ def _save_overlay_preview(
     ref_mask: np.ndarray,
     preview_path: Path,
 ) -> None:
-    """Save a half-scale visual verification overlay (red outline = reference mask)."""
+    """Save a half-scale visual verification overlay on light gray bg (so any black hole shows immediately)."""
     rh, rw = ref_mask.shape[:2]
     src = cv2.imdecode(np.fromfile(str(rgba_path), dtype=np.uint8), cv2.IMREAD_UNCHANGED)
     m = np.array(matrix[:2], dtype=np.float32)
     warped = cv2.warpAffine(src, m, (rw, rh), flags=cv2.INTER_LINEAR)
-    bg = np.zeros((rh, rw, 3), dtype=np.uint8)
+    # Light gray background matching client gallery card so leftover black holes are immediately obvious.
+    bg = np.full((rh, rw, 3), 240, dtype=np.uint8)
     alpha = warped[:, :, 3:4].astype(np.float32) / 255.0
     comp = (warped[:, :, :3].astype(np.float32) * alpha + bg * (1.0 - alpha)).astype(np.uint8)
     edge = cv2.morphologyEx((ref_mask > 0).astype(np.uint8), cv2.MORPH_GRADIENT, np.ones((5, 5), np.uint8)) > 0
-    comp[edge] = (0, 255, 0)  # Bright green structure outline over warped cheat sheet
+    comp[edge] = (0, 200, 0)  # Green structure outline over warped cheat sheet
     small = cv2.resize(comp, (rw // 2, rh // 2), interpolation=cv2.INTER_AREA)
     preview_path.parent.mkdir(parents=True, exist_ok=True)
     ok, buf = cv2.imencode(".png", small)
@@ -480,10 +516,16 @@ def build_package(args) -> dict:
             for fl in floors:
                 fl_data = fl_dict[fl]
                 matrix_orig, align_iou = _register_floor_affine(fl_data["silhouette"], ref_masks[mid][fl])
+                rgba = _cutout_with_structure_mask(
+                    fl_data["bgr"],
+                    fl_data["keep_mask"],
+                    matrix_orig,
+                    ref_masks[mid][fl],
+                )
                 rel_img = f"{mid}/{fl}.png"
                 out_png = image_root / rel_img
                 matrix_final, png_bytes = _compress_rgba_png(
-                    fl_data["rgba"],
+                    rgba,
                     matrix_orig,
                     out_png,
                     max_dim=args.max_dim,
@@ -524,17 +566,20 @@ def build_package(args) -> dict:
             match_rows.append(row)
 
         layers.sort(key=lambda r: (r["mapId"], r["floor"]))
+        mode_cn = "困难" if mode == "difficult" else "噩梦"
+        profile_id = args.profile_id or f"author-{args.author_slug}-{season}"
+        display_name = args.display_name or f"{args.author_name} · {season.upper()} {mode_cn}"
         reg_path = tmp / "registration.json"
         reg_doc = dict(
             schema=exporter.INPUT_SCHEMA,
-            profileId=args.profile_id,
+            profileId=profile_id,
             authorName=args.author_name,
-            displayName=args.display_name,
+            displayName=display_name,
             layers=layers,
         )
         reg_path.write_text(json.dumps(reg_doc, ensure_ascii=False, indent=2), encoding="utf-8")
 
-        package_id = args.package_id or f"{args.profile_id}-package"
+        package_id = args.package_id or f"{profile_id}-{mode}"
         export_result = exporter.export_component(
             base_root,
             base_ref,
@@ -552,9 +597,10 @@ def build_package(args) -> dict:
             sha256=export_result["archiveSha256"],
             season=season,
             mode=mode,
-            profileId=args.profile_id,
+            profileId=profile_id,
+            packageId=package_id,
             authorName=args.author_name,
-            displayName=args.display_name,
+            displayName=display_name,
             resourceVersion=args.resource_version,
             mapsMatched=len(match_rows),
             mapsInBase=len(map_ids),
@@ -579,9 +625,10 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Build a compressed .xingtu-route package from cheat-sheet images.")
     parser.add_argument("--base-package", required=True, help="Path to official .xingtu-map structure package")
     parser.add_argument("--source-dir", required=True, help="Directory containing cheat-sheet images")
-    parser.add_argument("--profile-id", required=True, help="Generic author profileId (e.g. author-zhan10-s1-difficult)")
+    parser.add_argument("--author-slug", default="", help="Author slug (e.g. zhan10 -> profileId author-zhan10-<season>)")
+    parser.add_argument("--profile-id", default="", help="Explicit author profileId override (default: author-<slug>-<season>)")
     parser.add_argument("--author-name", required=True, help="Author display name (e.g. 展十)")
-    parser.add_argument("--display-name", required=True, help="Route display name (e.g. 展十小抄)")
+    parser.add_argument("--display-name", default="", help="Route display name override (default: <authorName> · <SEASON> <难度>)")
     parser.add_argument("--package-id", default="", help="Optional packageId override")
     parser.add_argument("--resource-version", required=True, help="Resource version string (e.g. 2026.10.14)")
     parser.add_argument("--output", required=True, help="Output .xingtu-route path")
