@@ -194,7 +194,7 @@ class CustomGalleryDisplay:
                 if numbers_generation != self._numbers_generation:
                     raise ValueError("custom-gallery-number-preference-changed")
                 self._layers[key] = cached
-                while len(self._layers) > 6:
+                while len(self._layers) > 3:
                     self._layers.pop(next(iter(self._layers)))
                 self._last_error = ""
             # Metadata is copied; immutable native pixels are shared with the

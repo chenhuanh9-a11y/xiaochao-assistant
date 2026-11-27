@@ -1953,8 +1953,21 @@ class LiveRuntime:
                             self._s1_candidate_preference = self._s1_candidate_pose_hint = None
                             self._s1_steady_scales.clear()
                             self._revoke_render("s1-candidate-excluded")
-                        self._notify("s1-candidate-pool-changed", reason=reason,
-                            **pool.snapshot(), privateResourceDigest=catalog.resource_key)
+                            row = None
+                        if (len(pool.remaining) == 1
+                                and row is not None and row.get("candidateDisplayOnly")
+                                and row.get("mapId") == pool.remaining[0]
+                                and self._display_current(row)
+                                and evidence.get("coordinateVerified") is True
+                                and pool.accept_material(pool.remaining[0], coordinate_current=True)):
+                            if self._native_s1_final_round_lock:
+                                self._s1_round_map_id = pool.remaining[0]
+                                self._render.update(self._identity_fields())
+                            self._notify("private-experimental-locked", reason="private-unique-pool-current-material",
+                                **pool.snapshot(), privateResourceDigest=catalog.resource_key)
+                        else:
+                            self._notify("s1-candidate-pool-changed", reason=reason,
+                                **pool.snapshot(), privateResourceDigest=catalog.resource_key)
                     # Formal evidence needs bounded reasons too; the optional
                     # private timing sink is deliberately disabled in production.
                     try:

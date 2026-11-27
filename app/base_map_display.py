@@ -46,9 +46,9 @@ class BaseMapDisplay:
     Recognition always retains its separate clean-mask/pose inputs.
     """
 
-    def __init__(self, capacity=6, max_bytes=96 * 1024 * 1024):
-        self.capacity = max(1, min(int(capacity), 6))
-        self.max_bytes = max(1, min(int(max_bytes), 96 * 1024 * 1024))
+    def __init__(self, capacity=4, max_bytes=48 * 1024 * 1024):
+        self.capacity = max(1, min(int(capacity), 4))
+        self.max_bytes = max(1, min(int(max_bytes), 48 * 1024 * 1024))
         self._cache = OrderedDict()
         self._lock = threading.RLock()
         self._generation = 0

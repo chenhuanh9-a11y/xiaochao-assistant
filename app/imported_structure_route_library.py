@@ -793,8 +793,14 @@ class ImportedStructureRouteLibrary:
         key = str(mid)
         if key not in self._maps:
             raise RouteError("当前结构包中找不到该地图")
-        if key not in self._graphs:
-            self._graphs[key] = _ImportedStructureGraph(self, key)
+        if key in self._graphs:
+            # Refresh LRU recency
+            g = self._graphs.pop(key)
+            self._graphs[key] = g
+            return g
+        self._graphs[key] = _ImportedStructureGraph(self, key)
+        while len(self._graphs) > 3:
+            self._graphs.pop(next(iter(self._graphs)))
         return self._graphs[key]
 
     def validate_reference(self, mid, floor, clean_mask):

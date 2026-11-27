@@ -216,7 +216,7 @@ class ImportedAuthorDisplays:
         with self._lock:
             self._cache[key] = pixels
             self._cache.move_to_end(key)
-            while len(self._cache) > 6 or sum(value.nbytes for value in self._cache.values()) > 96 * 1024 * 1024:
+            while len(self._cache) > 4 or sum(value.nbytes for value in self._cache.values()) > 48 * 1024 * 1024:
                 self._cache.popitem(last=False)
         package.assert_current()
         self.assert_current()

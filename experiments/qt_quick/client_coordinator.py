@@ -2070,6 +2070,25 @@ class ClientCoordinator(QObject):
             self._trace("hide", payload=public, reason="preference-disabled",
                         window=dict(name="aligned", visible=False))
 
+    def _retry_candidate_floor_probe(self):
+        if self._closed or self._closing or self._pending_context or self.session.busy:
+            return
+        state = self.runtime.snapshot()
+        if (state.get("s1FormalRoundLock") and not state.get("identityLocked")
+                and state.get("mapOpen") and self._bound and self._pointer_drag is None
+                and not self.resources.busy and not self.resources.pendingKind
+                and not state.get("resourceLocked")
+                and self._native_candidate_preview_ready(state)
+                and "observe_candidate_floor" in state.get("availableCommands", ())):
+            remaining = int(state.get("s1RemainingCandidateCount", 0))
+            if remaining == 1 or (remaining > 1 and not state.get("displayAuthorized")):
+                try:
+                    if self._native_windows.foreground_window() == int(self._bound):
+                        self._last_manual_floor_observation_at = time.monotonic()
+                        self.session.dispatch("observe_candidate_floor")
+                except OSError:
+                    pass
+
     def _notify_first_valid_output(self, public):
         if public.get("provisional") or public.get("identityPhase") in {"UNLOCKED", "GROUP_LOCKED"}:
             if (public.get("candidateDisplayOnly") and public.get("s1FormalRoundLock")
@@ -2536,17 +2555,22 @@ class ClientCoordinator(QObject):
                         self.notificationRequested.emit("正在核对地图", detail, "info")
                 should_probe = remaining == 1 or (remaining > 1 and not state.get("displayAuthorized"))
                 if (should_probe and state.get("mapOpen") and self._bound
-                        and not self.session.busy and self._pointer_drag is None
+                        and self._pointer_drag is None
                         and not self.resources.busy and not self.resources.pendingKind
                         and not state.get("resourceLocked")
                         and self._native_candidate_preview_ready(state)
                         and "observe_candidate_floor" in state.get("availableCommands", ())):
-                    try:
-                        if self._native_windows.foreground_window() == int(self._bound):
-                            self._last_manual_floor_observation_at = time.monotonic()
-                            self.session.dispatch("observe_candidate_floor")
-                    except OSError:
-                        pass
+                    if self.session.busy:
+                        # Don't drop the final 1-candidate or provisional display probe if
+                        # an earlier worker just finished; retry once after 150ms.
+                        QTimer.singleShot(150, self._retry_candidate_floor_probe)
+                    else:
+                        try:
+                            if self._native_windows.foreground_window() == int(self._bound):
+                                self._last_manual_floor_observation_at = time.monotonic()
+                                self.session.dispatch("observe_candidate_floor")
+                        except OSError:
+                            pass
         elif name == "private-pool-observed":
             return  # Runtime/trace diagnostics only; no notification or refresh.
         elif name == "sibling-material-pending":
