@@ -534,17 +534,7 @@ class ImportedStructureRouteLibrary:
                 stairs_rel = interfaces.get("stairs")
                 if stairs_rel:
                     try:
-                        stairs_doc = reader.json(stairs_rel)
-                        if isinstance(stairs_doc, dict):
-                            raw_maps = stairs_doc.get("maps")
-                            if isinstance(raw_maps, dict):
-                                for k, v in raw_maps.items():
-                                    if isinstance(v, list):
-                                        stairs_by_map[str(k)] = v
-                            elif isinstance(raw_maps, list):
-                                for item in raw_maps:
-                                    if isinstance(item, dict) and item.get("id") and isinstance(item.get("stairs"), list):
-                                        stairs_by_map[str(item["id"])] = item["stairs"]
+                        stairs_by_map = self._parse_stairs_doc(reader.json(stairs_rel))
                     except (OSError, ValueError, KeyError, TypeError):
                         stairs_by_map = {}
                 if not stairs_by_map:
@@ -612,6 +602,52 @@ class ImportedStructureRouteLibrary:
         except Exception as error:
             self._maps = {}
             self.error = f"结构包自定义画线初始化失败：{error}"
+
+    @classmethod
+    def _parse_stairs_doc(cls, doc) -> dict[str, list[dict]]:
+        """Parse season-agnostic cross-floor stairs (supports both {from,to} and crossFloorRooms schemas)."""
+        result: dict[str, list[dict]] = {}
+        if not isinstance(doc, dict):
+            return result
+        raw_maps = doc.get("maps")
+        if isinstance(raw_maps, dict):
+            for k, v in raw_maps.items():
+                if isinstance(v, list):
+                    result[str(k)] = v
+        elif isinstance(raw_maps, list):
+            for item in raw_maps:
+                if not isinstance(item, dict):
+                    continue
+                mid = str(item.get("mapId") or item.get("id") or "")
+                if not mid:
+                    continue
+                if isinstance(item.get("stairs"), list):
+                    result[mid] = item["stairs"]
+                elif isinstance(item.get("crossFloorRooms"), list):
+                    stairs = []
+                    for room in item["crossFloorRooms"]:
+                        ports = {
+                            p["id"]: p
+                            for p in room.get("ports", ())
+                            if isinstance(p, dict) and p.get("insideCanvas") and p.get("imageXY")
+                        }
+                        for assoc in room.get("floorAssociations", ()):
+                            ff = cls._normalize_imported_floor(assoc.get("fromFloor", ""))
+                            tf = cls._normalize_imported_floor(assoc.get("toFloor", ""))
+                            f_pts = [ports[pid]["imageXY"] for pid in assoc.get("fromPortIds", ()) if pid in ports]
+                            t_pts = [ports[pid]["imageXY"] for pid in assoc.get("toPortIds", ()) if pid in ports]
+                            if not f_pts or not t_pts:
+                                continue
+                            stairs.append(dict(
+                                **{"from": dict(floor=ff, x=round(sum(p[0] for p in f_pts) / len(f_pts), 1),
+                                                y=round(sum(p[1] for p in f_pts) / len(f_pts), 1)),
+                                   "to": dict(floor=tf, x=round(sum(p[0] for p in t_pts) / len(t_pts), 1),
+                                              y=round(sum(p[1] for p in t_pts) / len(t_pts), 1)),
+                                   "label": room.get("annotation") or ""}
+                            ))
+                    if stairs:
+                        result[mid] = stairs
+        return result
 
     @staticmethod
     def _materialize_display(

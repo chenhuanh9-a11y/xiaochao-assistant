@@ -549,15 +549,17 @@ class MapLocalEntryIdentity:
             return [], dict(reason='side-budget-incomplete', complete=False)
         context, nodes, qpairs = self._observe(frame)
         local_search = self.side_search if str(floor) == '2' and map_id is None else None
-        if str(floor) == '2' and map_id is None and self.side_doors and context is not None:
-            q_fast = np.array([n['point'] for n in nodes]) if nodes else np.empty((0, 2), float)
-            qr_fast = np.array([n['rays'] for n in nodes]) if nodes else np.empty((0, 2, 2), float)
-            fast_hit = self._rank_side_door_anchor_fast(
-                frame, context, q_fast, qr_fast, started, deadline,
-                candidate_map_ids=candidate_map_ids,
-            )
-            if fast_hit is not None:
-                return fast_hit
+        if floor is not None and map_id is None and self.side_doors and context is not None:
+            target_floor = str(floor)
+            if any(str(d.get('floor')) == target_floor for d in self.side_doors.values()):
+                q_fast = np.array([n['point'] for n in nodes]) if nodes else np.empty((0, 2), float)
+                qr_fast = np.array([n['rays'] for n in nodes]) if nodes else np.empty((0, 2, 2), float)
+                fast_hit = self._rank_side_door_anchor_fast(
+                    frame, target_floor, context, q_fast, qr_fast, started, deadline,
+                    candidate_map_ids=candidate_map_ids,
+                )
+                if fast_hit is not None:
+                    return fast_hit
         if len(nodes) < 4 or not len(qpairs):
             return [], dict(reason='side-visible-structure-insufficient', complete=True,
                             queryTurns=len(nodes), minimumQueryTurns=4, queryPairs=len(qpairs))
@@ -569,7 +571,7 @@ class MapLocalEntryIdentity:
         return rows, dict(result, sideDoorPath='door-local-index' if local_search else 'ordinary-structure',
                           sideDoorResourceError=self.side_door_error, sideLocalIndexError=self.side_search_error)
 
-    def _rank_side_door_anchor_fast(self, frame, context, q, qr, started, deadline, *, candidate_map_ids=None):
+    def _rank_side_door_anchor_fast(self, frame, target_floor, context, q, qr, started, deadline, *, candidate_map_ids=None):
         """Anchor-first side-door fast path: fixes translation from the door icon and scores circular fog IoU.
 
         Falls back to ordinary structure search (returns None) on any ambiguity, low margin,
@@ -620,13 +622,13 @@ class MapLocalEntryIdentity:
         scored = []
         base_scales = (0.18, 0.22, 0.27, 0.33, 0.40, 0.49, 0.60)
         for item, source, rays, _spairs in self.entries:
-            if str(item['floor']) != '2':
+            if str(item['floor']) != target_floor:
                 continue
             mid = item['mapId']
             if candidate_map_ids is not None and mid not in candidate_map_ids:
                 continue
             door = self.side_doors.get(mid)
-            if door is None or door.get('outwardDirection') != obs_dir:
+            if door is None or str(door.get('floor')) != target_floor or door.get('outwardDirection') != obs_dir:
                 continue
             if time.perf_counter() >= deadline:
                 return None
@@ -634,11 +636,11 @@ class MapLocalEntryIdentity:
             product = None
             if self.shared_reference_provider is not None:
                 try:
-                    product = self.shared_reference_provider(profile, mid, '2')
+                    product = self.shared_reference_provider(profile, mid, target_floor)
                 except (OSError, ValueError, KeyError, TypeError, RuntimeError):
                     product = None
             else:
-                product = self.structures.load(profile, mid, '2')
+                product = self.structures.load(profile, mid, target_floor)
             if product is None or product.clean_mask is None:
                 continue
             ref_u8 = (product.clean_mask > 0).astype(np.uint8)
@@ -707,7 +709,7 @@ class MapLocalEntryIdentity:
         unit = float(item['unit'])
         tx, ty = float(t_best[0]), float(t_best[1])
         row = dict(
-            mapId=mid, floor='2', region=item['region'], profileId=self.profile_for_map(mid),
+            mapId=mid, floor=target_floor, region=item['region'], profileId=self.profile_for_map(mid),
             entryKind='side-neighborhood', score=float(best_iou * 20.0),
             hypothesis=dict(scale=best_s, translation=[tx, ty], chainCount=max(6, len(q)),
                             extentGrid=[max(2.0, r_obs / max(1.0, best_s * unit))] * 2, pairs=[]),
