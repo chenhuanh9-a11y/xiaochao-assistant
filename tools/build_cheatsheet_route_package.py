@@ -169,6 +169,74 @@ def _extract_three_floors(bgr: np.ndarray) -> dict[str, dict]:
     return out
 
 
+def _extract_single_floor(bgr: np.ndarray) -> dict:
+    """Extract the main floor silhouette from a standalone single-floor cheat-sheet image."""
+    h, w = bgr.shape[:2]
+    scale = 0.25 if max(w, h) >= 1000 else 0.5
+    sw, sh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+    small = cv2.resize(bgr, (sw, sh), interpolation=cv2.INTER_AREA)
+
+    mx = small.max(axis=2)
+    fg = (mx > 26).astype(np.uint8) * 255
+    fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+    num, labels, stats, _ = cv2.connectedComponentsWithStats(fg, connectivity=8)
+    if num <= 1:
+        raise ValueError("单层图片中未找到有效地图主体")
+    best_lbl = max(range(1, num), key=lambda i: int(stats[i, cv2.CC_STAT_AREA]))
+    comp_small = (labels == best_lbl).astype(np.uint8)
+    comp_full = cv2.resize(comp_small, (w, h), interpolation=cv2.INTER_NEAREST) > 0
+    sil_region = cv2.dilate(
+        comp_full.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+    ) > 0
+    sil_full = (sil_region & (bgr.max(axis=2) > 24)).astype(np.uint8)
+    sil_full = cv2.morphologyEx(sil_full, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+    return dict(
+        bgr=bgr,
+        keep_mask=np.ones((h, w), dtype=bool),
+        silhouette=sil_full,
+        small_silhouette=_tight_crop(comp_small),
+        crop_origin=(0, 0),
+    )
+
+
+def _match_floor_file(files_in_dir: list[Path], floor_id: str) -> Path | None:
+    fid = str(floor_id).lower()
+    stems = {f"{fid}楼", f"{fid}层", f"{fid}f", fid, f"l{fid}", f"b{fid.lstrip('-')}" if fid.startswith("-") else fid}
+    for p in files_in_dir:
+        stem = p.stem.strip().lower()
+        if stem in stems:
+            return p
+    return None
+
+
+def _discover_sources(source_dir: Path, floors: tuple[str, ...], excludes: tuple[str, ...]):
+    """Auto-detect per-floor folder layout (e.g. -1楼/-2楼/-3楼) or composite image layout."""
+    by_dir: dict[Path, list[Path]] = {}
+    for p in sorted(source_dir.rglob("*")):
+        if (
+            p.is_file()
+            and p.suffix.lower() in (".jpg", ".jpeg", ".png")
+            and not any(ex in p.name for ex in excludes)
+        ):
+            by_dir.setdefault(p.parent, []).append(p)
+
+    per_floor_items = []
+    for folder, flist in sorted(by_dir.items()):
+        matched = {}
+        for fl in floors:
+            fp = _match_floor_file(flist, fl)
+            if fp is not None:
+                matched[fl] = fp
+        if len(matched) == len(floors):
+            per_floor_items.append((folder, matched))
+
+    if per_floor_items:
+        return "per-floor", per_floor_items
+
+    composite_items = [p for flist in by_dir.values() for p in flist]
+    return "composite", sorted(composite_items)
+
+
 def _cutout_with_structure_mask(
     crop_bgr: np.ndarray,
     keep_mask: np.ndarray,
@@ -444,14 +512,9 @@ def build_package(args) -> dict:
     output.parent.mkdir(parents=True, exist_ok=True)
 
     excludes = tuple(args.exclude or _DEFAULT_EXCLUDES)
-    source_images = sorted(
-        p
-        for p in source_dir.rglob("*")
-        if p.is_file()
-        and p.suffix.lower() in (".jpg", ".jpeg", ".png")
-        and not any(ex in p.name for ex in excludes)
-    )
-    if not source_images:
+    floors = tuple(args.floors)
+    layout_mode, discovered = _discover_sources(source_dir, floors, excludes)
+    if not discovered:
         raise ValueError(f"未在目录中找到小抄图片：{source_dir}")
 
     with tempfile.TemporaryDirectory(prefix="xingtu-cheatsheet-build-") as td:
@@ -466,7 +529,6 @@ def build_package(args) -> dict:
         base = decode_native_base(base_view, season=season, mode=mode)
         provider = exporter._runtime_reference_provider(base_view, base)
 
-        floors = tuple(args.floors)
         map_ids = list(base.pack.by_id.keys())
         ref_masks: dict[str, dict[str, np.ndarray]] = {}
         ref_tight: dict[str, dict[str, np.ndarray]] = {}
@@ -481,13 +543,17 @@ def build_package(args) -> dict:
                 ref_masks[mid][fl] = mask
                 ref_tight[mid][fl] = _tight_crop(mask)
 
-        # Segment all cheat-sheet images in parallel
-        def seg_one(path: Path):
-            bgr = _imread_unicode(path)
-            return path, _extract_three_floors(bgr)
+        # Segment or load all cheat-sheet sources in parallel
+        if layout_mode == "per-floor":
+            def load_one(item):
+                folder, fl_paths = item
+                return folder, {fl: _extract_single_floor(_imread_unicode(fl_paths[fl])) for fl in floors}
+        else:
+            def load_one(path):
+                return path, _extract_three_floors(_imread_unicode(path))
 
         with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as pool:
-            segmented = list(pool.map(seg_one, source_images))
+            segmented = list(pool.map(load_one, discovered))
 
         # Build score matrix (n_imgs x n_maps)
         scores = np.zeros((len(segmented), len(map_ids)), dtype=np.float64)
@@ -521,6 +587,7 @@ def build_package(args) -> dict:
                     fl_data["keep_mask"],
                     matrix_orig,
                     ref_masks[mid][fl],
+                    label_pad_px=args.label_pad,
                 )
                 rel_img = f"{mid}/{fl}.png"
                 out_png = image_root / rel_img
@@ -635,6 +702,7 @@ def main(argv=None) -> int:
     parser.add_argument("--floors", nargs="+", default=["-1", "-2", "-3"], help="Floor IDs in composite images")
     parser.add_argument("--max-dim", type=int, default=1024, help="Max floor PNG width/height in pixels (default: 1024)")
     parser.add_argument("--quantize-colors", type=int, default=256, help="Adaptive color count for PNG compression (0=off)")
+    parser.add_argument("--label-pad", type=int, default=60, help="Outer wall halo (px) to retain bright labels (0=strict structure clip)")
     parser.add_argument("--exclude", nargs="*", default=None, help="Filename substrings to ignore")
     parser.add_argument("--report-dir", default="", help="Optional directory to write build-report.json & overlay previews")
     parser.add_argument("--preview-count", type=int, default=3, help="Number of maps to render alignment overlay previews for")
