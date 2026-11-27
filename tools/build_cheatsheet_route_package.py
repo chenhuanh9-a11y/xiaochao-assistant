@@ -1,0 +1,602 @@
+"""Build a verified, compressed `.xingtu-route` author display package from multi-floor cheat-sheet images.
+
+Workflow (reusable for S1+ and future seasons):
+1. Extract & decode an official `.xingtu-map` native structure package.
+2. Segment each composite cheat-sheet image into individual floors (default: 3-floor
+   layout `-1` top-left, `-2` top-right, `-3` bottom-right), preserving adjacent
+   annotations while removing exterior black background to clean alpha=0.
+3. Match every cheat-sheet image 1-to-1 against the structure package's ground-truth
+   `shared_mask` silhouettes (reporting per-map IoU and second-best margin).
+4. Run multi-scale coarse-to-fine affine registration `(sx, sy, tx, ty)` per floor to
+   compute pixel-accurate `matrixDisplayToReference`.
+5. Downscale & palette-compress each floor as an 8-bit RGBA PNG (`max_dim`, adaptive
+   quantization) to keep package size compact while keeping routes/text sharp.
+6. Export & roundtrip-verify via `tools/export_author_display_component.py`.
+"""
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import io
+import json
+import math
+import os
+from pathlib import Path
+import sys
+import tempfile
+import zipfile
+
+import cv2
+import numpy as np
+from PIL import Image
+
+ROOT = Path(__file__).resolve().parents[1]
+for _p in (ROOT / "app", ROOT / "tools", ROOT / "experiments" / "qt_quick"):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+import export_author_display_component as exporter
+import imported_resource_archive as archives
+from imported_native_base import decode_native_base
+from imported_resource_packages import PackageView
+
+
+_DEFAULT_EXCLUDES = ("教学", "必看", "说明", "教程", "目录", "封面")
+
+
+def _imread_unicode(path: Path) -> np.ndarray:
+    raw = np.fromfile(str(path), dtype=np.uint8)
+    bgr = cv2.imdecode(raw, cv2.IMREAD_COLOR)
+    if bgr is None:
+        raise ValueError(f"无法读取图片：{path}")
+    return bgr
+
+
+def _tight_bbox(mask: np.ndarray) -> tuple[int, int, int, int]:
+    ys, xs = np.nonzero(mask > 0)
+    if len(xs) == 0:
+        raise ValueError("空结构掩膜，无法计算外接框")
+    x0, x1 = int(xs.min()), int(xs.max())
+    y0, y1 = int(ys.min()), int(ys.max())
+    return x0, y0, x1 - x0 + 1, y1 - y0 + 1
+
+
+def _tight_crop(mask: np.ndarray) -> np.ndarray:
+    x, y, w, h = _tight_bbox(mask)
+    return (mask[y : y + h, x : x + w] > 0).astype(np.uint8)
+
+
+def _extract_three_floors(bgr: np.ndarray) -> dict[str, dict]:
+    """Segment a 3-floor composite cheat sheet into `-1`, `-2`, `-3` crops + silhouettes."""
+    h, w = bgr.shape[:2]
+    scale = 0.25
+    sw, sh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+    small = cv2.resize(bgr, (sw, sh), interpolation=cv2.INTER_AREA)
+
+    mx = small.max(axis=2)
+    mn = small.min(axis=2)
+    sat = mx.astype(np.int16) - mn.astype(np.int16)
+    # Map body has colored rooms/corridors/routes; excludes black background & white title text.
+    fg = ((mx > 30) & (sat > 14)).astype(np.uint8) * 255
+    fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+    fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+
+    num, labels, stats, centroids = cv2.connectedComponentsWithStats(fg, connectivity=8)
+    comps = sorted(
+        [
+            (int(stats[i, cv2.CC_STAT_AREA]), i, float(centroids[i][0]), float(centroids[i][1]), stats[i])
+            for i in range(1, num)
+        ],
+        reverse=True,
+    )[:3]
+    if len(comps) < 3:
+        raise ValueError(f"未能从合图中分离出 3 个楼层区域（仅找到 {len(comps)} 个）")
+
+    # Bottom-most is -3; among top two, left-most is -1 and right-most is -2.
+    by_y = sorted(comps, key=lambda c: c[3])
+    f3 = by_y[2]
+    top_two = sorted(by_y[:2], key=lambda c: c[2])
+    f1, f2 = top_two[0], top_two[1]
+    assigned = [("-1", f1), ("-2", f2), ("-3", f3)]
+
+    # Build per-floor distance maps at 1/4 scale so adjacent annotations (矿车/正门/发令台)
+    # are assigned to their nearest floor without bleeding from other floors.
+    comp_masks_small = {}
+    dist_maps = {}
+    for fid, (_, lbl, _, _, _) in assigned:
+        cm = (labels == lbl).astype(np.uint8)
+        comp_masks_small[fid] = cm
+        dist_maps[fid] = cv2.distanceTransform(1 - cm, cv2.DIST_L2, 3)
+
+    # Label retention radius at 1/4 scale (~22 px => ~88 px at 4K)
+    keep_radius_small = 22.0
+    pad_full = 28
+    out: dict[str, dict] = {}
+    for fid, (_, lbl, _, _, st) in assigned:
+        other_fids = [f for f, _ in assigned if f != fid]
+        d_self = dist_maps[fid]
+        d_other = np.minimum(dist_maps[other_fids[0]], dist_maps[other_fids[1]])
+        # Keep region within keep_radius of this floor AND closer to this floor than others.
+        keep_small = ((d_self <= keep_radius_small) & (d_self < d_other - 2.0)).astype(np.uint8)
+
+        # Exclude distant white title text (only keep non-black pixels inside keep_small)
+        non_black_small = (mx > 24).astype(np.uint8)
+        content_small = keep_small & non_black_small
+        if content_small.sum() == 0:
+            content_small = comp_masks_small[fid]
+
+        sx0, sy0, sw0, sh0 = _tight_bbox(content_small)
+        x0 = max(0, int(math.floor(sx0 / scale)) - pad_full)
+        y0 = max(0, int(math.floor(sy0 / scale)) - pad_full)
+        x1 = min(w, int(math.ceil((sx0 + sw0) / scale)) + pad_full)
+        y1 = min(h, int(math.ceil((sy0 + sh0) / scale)) + pad_full)
+
+        crop_bgr = bgr[y0:y1, x0:x1].copy()
+        ch, cw = crop_bgr.shape[:2]
+
+        # Upsample keep_small & silhouette mask to crop coordinates
+        keep_crop_small = keep_small[
+            max(0, int(math.floor(y0 * scale))) : min(sh, int(math.ceil(y1 * scale))),
+            max(0, int(math.floor(x0 * scale))) : min(sw, int(math.ceil(x1 * scale))),
+        ]
+        keep_mask = cv2.resize(keep_crop_small, (cw, ch), interpolation=cv2.INTER_NEAREST) > 0
+
+        sil_crop_small = comp_masks_small[fid][
+            max(0, int(math.floor(y0 * scale))) : min(sh, int(math.ceil(y1 * scale))),
+            max(0, int(math.floor(x0 * scale))) : min(sw, int(math.ceil(x1 * scale))),
+        ]
+        sil_mask_approx = cv2.resize(sil_crop_small, (cw, ch), interpolation=cv2.INTER_NEAREST) > 0
+
+        # Refine full-res silhouette mask inside sil_mask_approx dilated slightly
+        sil_region = cv2.dilate(
+            sil_mask_approx.astype(np.uint8),
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)),
+        ) > 0
+        cmx = crop_bgr.max(axis=2)
+        cmn = crop_bgr.min(axis=2)
+        csat = cmx.astype(np.int16) - cmn.astype(np.int16)
+        # Clean structural body (rooms + corridors)
+        sil_full = (sil_region & (cmx > 26) & (csat > 12)).astype(np.uint8)
+        sil_full = cv2.morphologyEx(sil_full, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
+
+        # Compute transparent alpha: remove pixels outside keep_mask, plus exterior black via flood-fill.
+        dark = (cmx < 22) | (~keep_mask)
+        # Flood fill from 1-px border so interior dark borders/icons remain opaque!
+        padded = np.ones((ch + 2, cw + 2), dtype=np.uint8)
+        padded[1:-1, 1:-1] = dark.astype(np.uint8)
+        ff = padded.copy()
+        ff_mask = np.zeros((ch + 4, cw + 4), dtype=np.uint8)
+        cv2.floodFill(ff, ff_mask, (0, 0), 2)
+        exterior_bg = (ff[1:-1, 1:-1] == 2)
+
+        alpha = np.where(exterior_bg, np.uint8(0), np.uint8(255))
+        # Soft anti-alias 1px outer fringe on pure-black halo
+        rgba = np.empty((ch, cw, 4), dtype=np.uint8)
+        rgba[:, :, 0] = crop_bgr[:, :, 2]
+        rgba[:, :, 1] = crop_bgr[:, :, 1]
+        rgba[:, :, 2] = crop_bgr[:, :, 0]
+        rgba[:, :, 3] = alpha
+        rgba[alpha == 0] = 0
+
+        out[fid] = dict(
+            rgba=rgba,
+            silhouette=sil_full,
+            small_silhouette=_tight_crop(comp_masks_small[fid]),
+            crop_origin=(x0, y0),
+        )
+    return out
+
+
+def _coarse_mask_iou(m1: np.ndarray, m2: np.ndarray, size: tuple[int, int] = (160, 160)) -> float:
+    ar1 = m1.shape[1] / max(1, m1.shape[0])
+    ar2 = m2.shape[1] / max(1, m2.shape[0])
+    ar_pen = min(ar1 / ar2, ar2 / ar1)
+    a = cv2.resize(m1, size, interpolation=cv2.INTER_NEAREST) > 0
+    b = cv2.resize(m2, size, interpolation=cv2.INTER_NEAREST) > 0
+    inter = int((a & b).sum())
+    union = int((a | b).sum())
+    return (inter / max(1, union)) * (ar_pen ** 0.5)
+
+
+def _solve_assignment(score_matrix: np.ndarray) -> list[int]:
+    """Solve 1-to-1 maximum-weight assignment (uses scipy if present, else greedy + 2-opt)."""
+    n_rows, n_cols = score_matrix.shape
+    try:
+        from scipy.optimize import linear_sum_assignment  # type: ignore
+        r_ind, c_ind = linear_sum_assignment(-score_matrix)
+        mapping = [-1] * n_rows
+        for r, c in zip(r_ind, c_ind):
+            mapping[int(r)] = int(c)
+        return mapping
+    except ImportError:
+        pass
+    # Greedy by highest score + 2-opt swap refinement (exact for high-margin matrices)
+    used_cols: set[int] = set()
+    mapping = [-1] * n_rows
+    order = sorted(range(n_rows), key=lambda r: float(score_matrix[r].max()), reverse=True)
+    for r in order:
+        best_c = max((c for c in range(n_cols) if c not in used_cols), key=lambda c: float(score_matrix[r, c]))
+        mapping[r] = best_c
+        used_cols.add(best_c)
+    improved = True
+    while improved:
+        improved = False
+        for i in range(n_rows):
+            for j in range(i + 1, n_rows):
+                ci, cj = mapping[i], mapping[j]
+                if score_matrix[i, cj] + score_matrix[j, ci] > score_matrix[i, ci] + score_matrix[j, cj] + 1e-9:
+                    mapping[i], mapping[j] = cj, ci
+                    improved = True
+    return mapping
+
+
+def _register_floor_affine(src_mask: np.ndarray, ref_mask: np.ndarray) -> tuple[list[list[float]], float]:
+    """Find accurate axis-aligned affine (sx, sy, tx, ty) mapping src_mask -> ref_mask."""
+    sx0, sy0, sw0, sh0 = _tight_bbox(src_mask)
+    rx0, ry0, rw0, rh0 = _tight_bbox(ref_mask)
+
+    sx = rw0 / max(1.0, float(sw0))
+    sy = rh0 / max(1.0, float(sh0))
+    tx = rx0 - sx0 * sx
+    ty = ry0 - sy0 * sy
+
+    rh, rw = ref_mask.shape[:2]
+
+    def eval_iou(cur_sx: float, cur_sy: float, cur_tx: float, cur_ty: float, s_down: float,
+                 s_img: np.ndarray, r_img: np.ndarray) -> float:
+        drh, drw = r_img.shape[:2]
+        m = np.array(
+            [[cur_sx, 0.0, cur_tx * s_down], [0.0, cur_sy, cur_ty * s_down]],
+            dtype=np.float32,
+        )
+        warped = cv2.warpAffine(s_img, m, (drw, drh), flags=cv2.INTER_NEAREST) > 0
+        inter = int((warped & r_img).sum())
+        union = int((warped | r_img).sum())
+        return inter / max(1, union)
+
+    # Multi-scale coordinate ascent: 1/4 scale -> 1/2 scale
+    best_iou = 0.0
+    for down, t_steps, s_steps in (
+        (0.25, (16.0, 8.0, 4.0), (0.04, 0.02, 0.01)),
+        (0.50, (2.0, 1.0, 0.5), (0.005, 0.002)),
+    ):
+        s_small = cv2.resize(
+            src_mask,
+            (max(1, int(round(src_mask.shape[1] * down))), max(1, int(round(src_mask.shape[0] * down)))),
+            interpolation=cv2.INTER_NEAREST,
+        )
+        r_small = (
+            cv2.resize(
+                ref_mask,
+                (max(1, int(round(rw * down))), max(1, int(round(rh * down)))),
+                interpolation=cv2.INTER_NEAREST,
+            )
+            > 0
+        )
+        best_iou = eval_iou(sx, sy, tx, ty, down, s_small, r_small)
+        for step_t in t_steps:
+            improved = True
+            while improved:
+                improved = False
+                for dtx, dty in ((step_t, 0.0), (-step_t, 0.0), (0.0, step_t), (0.0, -step_t)):
+                    score = eval_iou(sx, sy, tx + dtx, ty + dty, down, s_small, r_small)
+                    if score > best_iou + 1e-6:
+                        tx, ty, best_iou = tx + dtx, ty + dty, score
+                        improved = True
+        for step_s in s_steps:
+            improved = True
+            while improved:
+                improved = False
+                # Scale around the center of the source bounding box so translation stays centered
+                cx = sx0 + sw0 * 0.5
+                cy = sy0 + sh0 * 0.5
+                for dsx, dsy in (
+                    (step_s, step_s),
+                    (-step_s, -step_s),
+                    (step_s, 0.0),
+                    (-step_s, 0.0),
+                    (0.0, step_s),
+                    (0.0, -step_s),
+                ):
+                    nsx = sx * (1.0 + dsx)
+                    nsy = sy * (1.0 + dsy)
+                    ntx = tx + cx * (sx - nsx)
+                    nty = ty + cy * (sy - nsy)
+                    score = eval_iou(nsx, nsy, ntx, nty, down, s_small, r_small)
+                    if score > best_iou + 1e-6:
+                        sx, sy, tx, ty, best_iou = nsx, nsy, ntx, nty, score
+                        improved = True
+        # Final micro-translation after scale tweak
+        step_t = t_steps[-1]
+        for dtx, dty in ((step_t, 0.0), (-step_t, 0.0), (0.0, step_t), (0.0, -step_t)):
+            score = eval_iou(sx, sy, tx + dtx, ty + dty, down, s_small, r_small)
+            if score > best_iou + 1e-6:
+                tx, ty, best_iou = tx + dtx, ty + dty, score
+
+    matrix = [
+        [round(float(sx), 6), 0.0, round(float(tx), 4)],
+        [0.0, round(float(sy), 6), round(float(ty), 4)],
+        [0, 0, 1],
+    ]
+    return matrix, float(best_iou)
+
+
+def _compress_rgba_png(
+    rgba: np.ndarray,
+    matrix_orig: list[list[float]],
+    out_path: Path,
+    *,
+    max_dim: int,
+    quantize_colors: int,
+) -> tuple[list[list[float]], int]:
+    """Resize & compress RGBA floor image to an 8-bit RGBA PNG and adjust affine matrix."""
+    h, w = rgba.shape[:2]
+    img = Image.fromarray(rgba, mode="RGBA")
+    scale_x = 1.0
+    scale_y = 1.0
+    if max_dim > 0 and max(w, h) > max_dim:
+        ratio = max_dim / float(max(w, h))
+        nw = max(1, int(round(w * ratio)))
+        nh = max(1, int(round(h * ratio)))
+        img = img.resize((nw, nh), Image.Resampling.LANCZOS)
+        scale_x = w / float(nw)
+        scale_y = h / float(nh)
+
+    if quantize_colors and quantize_colors > 0:
+        arr = np.asarray(img).copy()
+        alpha = arr[:, :, 3]
+        # Binarize near-zero alpha so transparent areas compress cleanly
+        alpha = np.where(alpha < 24, np.uint8(0), alpha)
+        rgb_img = Image.fromarray(arr[:, :, :3], mode="RGB")
+        quant_rgb = np.asarray(
+            rgb_img.quantize(colors=quantize_colors, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE).convert("RGB")
+        )
+        out_arr = np.empty_like(arr)
+        out_arr[:, :, :3] = quant_rgb
+        out_arr[:, :, 3] = alpha
+        out_arr[alpha == 0] = 0
+        img = Image.fromarray(out_arr, mode="RGBA")
+    else:
+        arr = np.asarray(img).copy()
+        arr[arr[:, :, 3] == 0] = 0
+        img = Image.fromarray(arr, mode="RGBA")
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    img.save(out_path, format="PNG", optimize=True, compress_level=9)
+
+    # Adjust matrixDisplayToReference for resize: M_new = M_orig @ diag(scale_x, scale_y, 1)
+    m = [
+        [round(matrix_orig[0][0] * scale_x, 6), 0.0, round(matrix_orig[0][2], 4)],
+        [0.0, round(matrix_orig[1][1] * scale_y, 6), round(matrix_orig[1][2], 4)],
+        [0, 0, 1],
+    ]
+    return m, out_path.stat().st_size
+
+
+def _save_overlay_preview(
+    rgba_path: Path,
+    matrix: list[list[float]],
+    ref_mask: np.ndarray,
+    preview_path: Path,
+) -> None:
+    """Save a half-scale visual verification overlay (red outline = reference mask)."""
+    rh, rw = ref_mask.shape[:2]
+    src = cv2.imdecode(np.fromfile(str(rgba_path), dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+    m = np.array(matrix[:2], dtype=np.float32)
+    warped = cv2.warpAffine(src, m, (rw, rh), flags=cv2.INTER_LINEAR)
+    bg = np.zeros((rh, rw, 3), dtype=np.uint8)
+    alpha = warped[:, :, 3:4].astype(np.float32) / 255.0
+    comp = (warped[:, :, :3].astype(np.float32) * alpha + bg * (1.0 - alpha)).astype(np.uint8)
+    edge = cv2.morphologyEx((ref_mask > 0).astype(np.uint8), cv2.MORPH_GRADIENT, np.ones((5, 5), np.uint8)) > 0
+    comp[edge] = (0, 255, 0)  # Bright green structure outline over warped cheat sheet
+    small = cv2.resize(comp, (rw // 2, rh // 2), interpolation=cv2.INTER_AREA)
+    preview_path.parent.mkdir(parents=True, exist_ok=True)
+    ok, buf = cv2.imencode(".png", small)
+    if ok:
+        preview_path.write_bytes(buf.tobytes())
+
+
+def build_package(args) -> dict:
+    base_pkg = Path(args.base_package).resolve()
+    source_dir = Path(args.source_dir).resolve()
+    output = Path(args.output).resolve()
+    if output.exists():
+        if args.overwrite:
+            output.unlink()
+        else:
+            raise FileExistsError(f"输出文件已存在：{output}（如需覆盖请加 --overwrite）")
+    output.parent.mkdir(parents=True, exist_ok=True)
+
+    excludes = tuple(args.exclude or _DEFAULT_EXCLUDES)
+    source_images = sorted(
+        p
+        for p in source_dir.rglob("*")
+        if p.is_file()
+        and p.suffix.lower() in (".jpg", ".jpeg", ".png")
+        and not any(ex in p.name for ex in excludes)
+    )
+    if not source_images:
+        raise ValueError(f"未在目录中找到小抄图片：{source_dir}")
+
+    with tempfile.TemporaryDirectory(prefix="xingtu-cheatsheet-build-") as td:
+        tmp = Path(td)
+        base_root = tmp / "base-resources"
+        inspected = archives.inspect_archive(base_pkg)
+        saved = archives.save_archive(base_pkg, base_root, expected_archive_sha256=inspected.archive_sha256)
+        base_ref = next(ref for ref in saved.component_refs if ref.component_id == "base")
+        base_view = PackageView(base_root, base_ref)
+        ctx = base_view.component["contexts"][0]
+        season, mode = ctx["season"], ctx["mode"]
+        base = decode_native_base(base_view, season=season, mode=mode)
+        provider = exporter._runtime_reference_provider(base_view, base)
+
+        floors = tuple(args.floors)
+        map_ids = list(base.pack.by_id.keys())
+        ref_masks: dict[str, dict[str, np.ndarray]] = {}
+        ref_tight: dict[str, dict[str, np.ndarray]] = {}
+        for mid in map_ids:
+            ref_masks[mid] = {}
+            ref_tight[mid] = {}
+            for fl in floors:
+                ref = provider("shared-structure", mid, fl)
+                if ref is None:
+                    raise ValueError(f"结构包缺少参考图层：{mid}/{fl}")
+                mask = (ref.clean_mask > 0).astype(np.uint8)
+                ref_masks[mid][fl] = mask
+                ref_tight[mid][fl] = _tight_crop(mask)
+
+        # Segment all cheat-sheet images in parallel
+        def seg_one(path: Path):
+            bgr = _imread_unicode(path)
+            return path, _extract_three_floors(bgr)
+
+        with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as pool:
+            segmented = list(pool.map(seg_one, source_images))
+
+        # Build score matrix (n_imgs x n_maps)
+        scores = np.zeros((len(segmented), len(map_ids)), dtype=np.float64)
+        for i, (_path, fl_dict) in enumerate(segmented):
+            for j, mid in enumerate(map_ids):
+                scores[i, j] = sum(
+                    _coarse_mask_iou(fl_dict[fl]["small_silhouette"], ref_tight[mid][fl]) for fl in floors
+                ) / len(floors)
+
+        assignment = _solve_assignment(scores)
+        image_root = tmp / "display-images"
+        image_root.mkdir(parents=True, exist_ok=True)
+        report_dir = Path(args.report_dir).resolve() if args.report_dir else None
+
+        def process_assigned(idx: int):
+            src_path, fl_dict = segmented[idx]
+            mid_idx = assignment[idx]
+            mid = map_ids[mid_idx]
+            best_score = float(scores[idx, mid_idx])
+            row_sorted = sorted(float(x) for x in scores[idx])
+            second_score = row_sorted[-2] if len(row_sorted) >= 2 else 0.0
+            margin = best_score - second_score
+
+            floor_layers = []
+            floor_stats = {}
+            for fl in floors:
+                fl_data = fl_dict[fl]
+                matrix_orig, align_iou = _register_floor_affine(fl_data["silhouette"], ref_masks[mid][fl])
+                rel_img = f"{mid}/{fl}.png"
+                out_png = image_root / rel_img
+                matrix_final, png_bytes = _compress_rgba_png(
+                    fl_data["rgba"],
+                    matrix_orig,
+                    out_png,
+                    max_dim=args.max_dim,
+                    quantize_colors=args.quantize_colors,
+                )
+                floor_layers.append(
+                    dict(
+                        mapId=mid,
+                        floor=fl,
+                        image=rel_img,
+                        matrixDisplayToReference=matrix_final,
+                    )
+                )
+                floor_stats[fl] = dict(alignIou=round(align_iou, 4), bytes=png_bytes)
+                if report_dir is not None and idx < args.preview_count:
+                    _save_overlay_preview(
+                        out_png, matrix_final, ref_masks[mid][fl], report_dir / f"overlay_{mid}_{fl}.png"
+                    )
+
+            return (
+                floor_layers,
+                dict(
+                    sourceFile=str(src_path.relative_to(source_dir)),
+                    mapId=mid,
+                    matchScore=round(best_score, 4),
+                    matchMargin=round(margin, 4),
+                    floors=floor_stats,
+                ),
+            )
+
+        with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as pool:
+            processed = list(pool.map(process_assigned, range(len(segmented))))
+
+        layers = []
+        match_rows = []
+        for fl_layers, row in processed:
+            layers.extend(fl_layers)
+            match_rows.append(row)
+
+        layers.sort(key=lambda r: (r["mapId"], r["floor"]))
+        reg_path = tmp / "registration.json"
+        reg_doc = dict(
+            schema=exporter.INPUT_SCHEMA,
+            profileId=args.profile_id,
+            authorName=args.author_name,
+            displayName=args.display_name,
+            layers=layers,
+        )
+        reg_path.write_text(json.dumps(reg_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        package_id = args.package_id or f"{args.profile_id}-package"
+        export_result = exporter.export_component(
+            base_root,
+            base_ref,
+            reg_path,
+            image_root,
+            output,
+            package_id=package_id,
+            resource_version=args.resource_version,
+        )
+
+        align_ious = [fl["alignIou"] for r in match_rows for fl in r["floors"].values()]
+        summary = dict(
+            output=str(output),
+            bytes=export_result["archiveBytes"],
+            sha256=export_result["archiveSha256"],
+            season=season,
+            mode=mode,
+            profileId=args.profile_id,
+            authorName=args.author_name,
+            displayName=args.display_name,
+            resourceVersion=args.resource_version,
+            mapsMatched=len(match_rows),
+            mapsInBase=len(map_ids),
+            layerCount=export_result["layerCount"],
+            maxDim=args.max_dim,
+            quantizeColors=args.quantize_colors,
+            minMatchScore=round(min(r["matchScore"] for r in match_rows), 4),
+            minMatchMargin=round(min(r["matchMargin"] for r in match_rows), 4),
+            minAlignIou=round(min(align_ious), 4),
+            avgAlignIou=round(sum(align_ious) / len(align_ious), 4),
+            matches=match_rows,
+        )
+        if report_dir is not None:
+            report_dir.mkdir(parents=True, exist_ok=True)
+            (report_dir / "build-report.json").write_text(
+                json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        return summary
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="Build a compressed .xingtu-route package from cheat-sheet images.")
+    parser.add_argument("--base-package", required=True, help="Path to official .xingtu-map structure package")
+    parser.add_argument("--source-dir", required=True, help="Directory containing cheat-sheet images")
+    parser.add_argument("--profile-id", required=True, help="Generic author profileId (e.g. author-zhan10-s1-difficult)")
+    parser.add_argument("--author-name", required=True, help="Author display name (e.g. 展十)")
+    parser.add_argument("--display-name", required=True, help="Route display name (e.g. 展十小抄)")
+    parser.add_argument("--package-id", default="", help="Optional packageId override")
+    parser.add_argument("--resource-version", required=True, help="Resource version string (e.g. 2026.10.14)")
+    parser.add_argument("--output", required=True, help="Output .xingtu-route path")
+    parser.add_argument("--floors", nargs="+", default=["-1", "-2", "-3"], help="Floor IDs in composite images")
+    parser.add_argument("--max-dim", type=int, default=1024, help="Max floor PNG width/height in pixels (default: 1024)")
+    parser.add_argument("--quantize-colors", type=int, default=256, help="Adaptive color count for PNG compression (0=off)")
+    parser.add_argument("--exclude", nargs="*", default=None, help="Filename substrings to ignore")
+    parser.add_argument("--report-dir", default="", help="Optional directory to write build-report.json & overlay previews")
+    parser.add_argument("--preview-count", type=int, default=3, help="Number of maps to render alignment overlay previews for")
+    parser.add_argument("--overwrite", action="store_true", help="Overwrite existing output file")
+    args = parser.parse_args(argv)
+    summary = build_package(args)
+    print(json.dumps({k: v for k, v in summary.items() if k != "matches"}, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
