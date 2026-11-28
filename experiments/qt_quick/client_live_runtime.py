@@ -97,6 +97,7 @@ class _PreparationHost:
         if not self._map_ready_current(token, context, cancelled):
             return None, True
         self.last_observation_diagnostic = None
+        self.last_stream_snapshot = None
         self.diagnostics.probes += 1
         self.last_capture = None
         capture_generation = self.runtime._capture_generation()
@@ -104,7 +105,15 @@ class _PreparationHost:
         self.diagnostics.emit("capture-start", "capture-requested", captureGeneration=capture_generation)
         try:
             captured = self.runtime._capture_frame(cancelled, attempt_id=self.payload.get("_diagnosticAttemptId"))
-            frame = self.runtime._full_frame(captured)
+            raw_frame = self.runtime._full_frame(captured)
+            if self.runtime._candidate_streaming_requested() and self.runtime._s1_provisional_enabled():
+                from priority_admission import FrameSnapshot
+                stream_snapshot = FrameSnapshot(raw_frame)
+                frame = stream_snapshot.pixels
+                _test_evidence("input-alias", raw_frame, frame)
+                self.last_stream_snapshot = (captured, stream_snapshot)
+            else:
+                frame = raw_frame
         except Exception as error:
             self.diagnostics.capture_errors += 1
             self.diagnostics.last_outcome = "capture-exception"
@@ -5988,16 +5997,19 @@ class LiveRuntime:
             self._retire_material_owner(self._refresh_render_owner(), "new-capture")
         obsolete = lambda: self._cancelled(cancelled) or epoch != self._epoch
         preparing = action == "map" or foreground_return
+        preparation_snapshot = None
         if prepared is not None:
             captured, observation, floor, capture_generation, floor_read = prepared
             opened = True
         elif preparing:
             from map_open_preparation import prepare_map_open_frame
             preparation = _PreparationHost(self, engine, obsolete, payload)
+            round_locked = bool(self._map_id or self._s1_round_map_id
+                or (self._s1_private_pool is not None and self._s1_private_pool.locked_id))
             try:
                 prepared = prepare_map_open_frame(preparation, None, self._cycle + 1,
                     time.perf_counter() + preparation.CAPTURE_VISUAL_DEADLINE_SECONDS,
-                    _Cancellation(obsolete), silent_hint=True, round_identity_locked=bool(self._map_id),
+                    _Cancellation(obsolete), silent_hint=True, round_identity_locked=round_locked,
                     capture_context_provider=lambda hwnd: None)
             except Exception:
                 preparation.diagnostics.finish("preparation-exception")
@@ -6032,6 +6044,9 @@ class LiveRuntime:
             else:
                 preparation.diagnostics.finish("prepared-current-frame")
             captured, observation, floor, capture_generation, floor_read = prepared
+            if (getattr(preparation, "last_stream_snapshot", None) is not None
+                    and preparation.last_stream_snapshot[0] is captured):
+                preparation_snapshot = preparation.last_stream_snapshot[1]
             opened = True
         else:
             capture_generation = self._capture_generation()
@@ -6085,16 +6100,21 @@ class LiveRuntime:
         width, height = captured.context.full_client_size
         stream_snapshot = None
         if self._candidate_streaming_requested() and self._s1_provisional_enabled():
-            from priority_admission import FrameSnapshot
-            stream_snapshot = FrameSnapshot(frame)
-            # pixels returns a new ndarray view each time. Observe the exact
-            # view actually consumed below, not an immediately discarded one.
-            stream_frame = stream_snapshot.pixels
-            _test_evidence("input-alias", frame, stream_frame)
-            frame = stream_frame
-            # Recheck floor against the exact immutable frame consumed by scan,
-            # not a mutable transport buffer observed during preparation.
-            observation, floor, floor_read = self._observe(engine, frame)
+            if preparation_snapshot is not None:
+                # Preparation already observed the exact immutable FrameSnapshot pixels.
+                stream_snapshot = preparation_snapshot
+                frame = stream_snapshot.pixels
+            else:
+                from priority_admission import FrameSnapshot
+                stream_snapshot = FrameSnapshot(frame)
+                # pixels returns a new ndarray view each time. Observe the exact
+                # view actually consumed below, not an immediately discarded one.
+                stream_frame = stream_snapshot.pixels
+                _test_evidence("input-alias", frame, stream_frame)
+                frame = stream_frame
+                # Recheck floor against the exact immutable frame consumed by scan,
+                # not a mutable transport buffer observed during preparation.
+                observation, floor, floor_read = self._observe(engine, frame)
             from session_state_machine import verified_map_hotkey_frame
             opened = (observation.get("mapOpen") if self._is_package_season()
                       else verified_map_hotkey_frame(observation, floor_read))
@@ -6404,7 +6424,8 @@ class LiveRuntime:
             pendingSiblingToken=token,renderToken=row["sourceToken"],projectionOnly=True,posePending=True)
 
     def _stage_round_group_commit(self, engine, group, map_id, floor, canonical, render_matrix,
-                                  display, frame, captured, cycle, frame_generation, residual, *, component_override=None):
+                                  display, frame, captured, cycle, frame_generation, residual, *,
+                                  component_override=None, skip_tracking_extract=False):
         """Reuse the original single-root relation and validation-pool writer."""
         from types import SimpleNamespace
         from round_layer_group_commit import (commit_alignment_v2_round_pose,
@@ -6437,6 +6458,7 @@ class LiveRuntime:
             context.client_screen_bounds, render_matrix=render_matrix, canonical_matrix=canonical,
             route_profile_id=display.get("effectiveProfileId", "shared-structure"), source="initial-structure-v2", residual=residual,
             component_override=component_override,
+            skip_tracking_extract=skip_tracking_extract,
             normalize_route_profile_id=lambda profile: profile,
             display_environment_signature=lambda _: signature, map_anchor_focus_point=map_anchor_focus_point)
         return owner.round_layer_group if accepted else None
@@ -6478,8 +6500,7 @@ class LiveRuntime:
         # Static reference follows the independently confirmed map and floor;
         # a failed pose solve must not also remove the player's reference map.
         display = self._display_layer(engine, map_id, floor, self._profile, variant_id=variant_id)
-        reference_pixels = np.ascontiguousarray(display["pixels"][:, :, [2, 1, 0, 3]])
-        reference_pixels.setflags(write=False)
+        reference_pixels = self._rgba_pixels_for_display(display)
         with self._lock:
             if display_generation != self._display_generation:
                 return self._receipt(action, payload, success=False, reason="stale-display-settings", stale=True)
@@ -6630,7 +6651,8 @@ class LiveRuntime:
             previous_group = copy.deepcopy(group) if group is not None else None
         target_group = self._stage_round_group_commit(engine, previous_group, map_id, floor, canonical,
             render_matrix, display, frame, captured, cycle, frame_generation, residual,
-            component_override=fit.get("observationComponent") if (self._is_package_season() or provisional_operation) else None)
+            component_override=fit.get("observationComponent") if (self._is_package_season() or provisional_operation) else None,
+            skip_tracking_extract=bool(provisional_operation and identity_stage is None))
         if target_group is None:
             reason = "round-group-pose-commit-rejected"
             self._set_pose_phase("rejected", reason, map_id, floor, frame_id, frame_generation,
@@ -6670,8 +6692,7 @@ class LiveRuntime:
             if token is None or not core.commit(token):
                 return self._receipt(action, payload, success=False, reason="core-commit-rejected")
             self._seed_group_core(core,target_group)
-            rgba = np.ascontiguousarray(display["pixels"][:, :, [2, 1, 0, 3]])
-            rgba.setflags(write=False)
+            rgba = reference_pixels
             live = self._evidence_kind == "live-client-capture"
             target_render = dict(token=uuid4().hex, epoch=epoch, authorizationId=token.authorization_id,
                 season=self._season, mode=self._mode, profileId=self._profile, mapId=map_id, floor=floor,
@@ -6847,6 +6868,22 @@ class LiveRuntime:
         self._recognition_diagnostic("map-floor-observation", result.get("reason", "reason-not-provided"),
             observation=result, floorRead=floor_read, elapsedMs=(time.monotonic()-started)*1000)
         return result, floor, floor_read
+
+    @staticmethod
+    def _rgba_pixels_for_display(display):
+        import cv2
+        import numpy as np
+        pixels = display["pixels"]
+        cached = display.get("_cachedRgbaPixels")
+        if cached is not None and cached[0] is pixels:
+            return cached[1]
+        if pixels.ndim == 3 and pixels.shape[2] == 4 and pixels.dtype == np.uint8:
+            rgba = cv2.cvtColor(np.ascontiguousarray(pixels), cv2.COLOR_BGRA2RGBA)
+        else:
+            rgba = np.ascontiguousarray(pixels[:, :, [2, 1, 0, 3]])
+        rgba.setflags(write=False)
+        display["_cachedRgbaPixels"] = (pixels, rgba)
+        return rgba
 
     @staticmethod
     def _display_layer(engine, map_id, floor, profile, *, variant_id="variant-01"):

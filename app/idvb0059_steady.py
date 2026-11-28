@@ -66,6 +66,7 @@ class PreparedReference:
     reference_points: np.ndarray | None = None
     pitch: float = 0.
     pitch_ratio: float = 0.
+    k3_planes: tuple | None = None
 
 
 @dataclass(frozen=True)
@@ -112,13 +113,21 @@ def prepare(reference) -> PreparedReference:
     distance = cv2.distanceTransform(1-edge, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
     reference_points = cv2.findNonZero(edge).reshape(-1, 2)
     pitch, pitch_ratio = _dominant_pitch(np.count_nonzero(edge, axis=0), interpolate=False)
+    k3_planes = tuple(
+        tuple(np.ascontiguousarray(k3[oy::COARSE_STRIDE, ox::COARSE_STRIDE]) for ox in range(COARSE_STRIDE))
+        for oy in range(COARSE_STRIDE)
+    )
+    for row in k3_planes:
+        for plane in row:
+            plane.setflags(write=False)
     for array in (edge, k3, k5, distance, reference_points):
         array.setflags(write=False)
     metadata = getattr(reference, 'metadata', {})
     binding = metadata.get('binding', {})
     prepared = PreparedReference(edge, k3, k5, edge.shape,
         tuple((str(k), str(v)) for k, v in sorted(binding.items())),
-        'shared-renderer-footprint-boundary; numpy-byte-index', distance, reference_points, pitch, pitch_ratio)
+        'shared-renderer-footprint-boundary; numpy-byte-index', distance, reference_points, pitch, pitch_ratio,
+        k3_planes=k3_planes)
     with _cache_lock:
         _cache[key] = (reference, prepared)
         _cache.move_to_end(key)
@@ -156,11 +165,13 @@ def extract(frame) -> Observation:
                (.18*cw, 0., .155*cw, .235*cw), (.75*cw, 0., .14*cw, .07*cw),
                (.91*cw, 0., .09*cw, ch), (.52*cw, ch-.09*cw, .23*cw, .09*cw),
                (.80*cw, ch-.12*cw, .20*cw, .12*cw)]
+    excluded = np.zeros((h, w), np.uint8)
     for x, y, width, height in regions:
         x0, y0 = max(0, math.floor(x-vx)), max(0, math.floor(y-vy))
         x1, y1 = min(w, math.ceil(x+width-vx)), min(h, math.ceil(y+height-vy))
         if x1 > x0 and y1 > y0:
             exclusion[y0:y1, x0:x1] = 255
+            excluded[max(0, y0-2):min(h, y1+2), max(0, x0-2):min(w, x1+2)] = 255
     room = cv2.bitwise_or(cv2.inRange(hsv, (0, 18, 82), (25, 165, 200)),
                           cv2.inRange(hsv, (170, 18, 82), (179, 165, 200)))
     corridor = cv2.inRange(hsv, (95, 14, 82), (130, 105, 200))
@@ -168,9 +179,15 @@ def extract(frame) -> Observation:
     batch = []
     for mask in (room, corridor):
         mask[exclusion > 0] = 0
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, _K5)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, _K3)
-        contours, hierarchy = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+        mx, my, mw, mh = cv2.boundingRect(mask)
+        if not mw or not mh:
+            continue
+        mx0, my0 = max(0, mx-6), max(0, my-6)
+        mx1, my1 = min(w, mx+mw+6), min(h, my+mh+6)
+        sub_mask = mask[my0:my1, mx0:mx1]
+        sub_mask = cv2.morphologyEx(sub_mask, cv2.MORPH_OPEN, _K5)
+        sub_mask = cv2.morphologyEx(sub_mask, cv2.MORPH_CLOSE, _K3)
+        contours, hierarchy = cv2.findContours(sub_mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE, offset=(mx0, my0))
         if hierarchy is None:
             continue
         for contour, relation in zip(contours, hierarchy[0]):
@@ -181,7 +198,6 @@ def extract(frame) -> Observation:
             batch.append(cv2.approxPolyDP(contour, .55, True))
     if batch:
         cv2.drawContours(candidates, batch, -1, 255, 2, cv2.LINE_8)
-    excluded = cv2.dilate(exclusion, _K5)
     candidates[excluded > 0] = 0
     # Photometric work only needs the envelope of *all* semantic candidates.
     # A client-width 3% halo exceeds the finite blur/dilation dependencies and
@@ -254,8 +270,9 @@ def _coarse_grid(points, prepared, scale, cancelled, origin=(0, 0)):
         return [], dict(gridCells=0)
     xs = np.arange(lo[0], hi[0]+1, COARSE_STRIDE, dtype=np.int32)
     ys = np.arange(lo[1], hi[1]+1, COARSE_STRIDE, dtype=np.int32)
-    scores = np.zeros((len(ys), len(xs)), np.uint16)
+    scores = np.zeros((len(ys), len(xs)), np.uint8 if n <= 255 else np.uint16)
     h, w = prepared.shape
+    planes = prepared.k3_planes
     for index, (px, py) in enumerate(scaled):
         if index % 16 == 0 and _cancelled(cancelled):
             return [], dict(cancelled=True, gridCells=scores.size)
@@ -266,9 +283,14 @@ def _coarse_grid(points, prepared, scale, cancelled, origin=(0, 0)):
         if x0 >= x1 or y0 >= y1:
             continue
         rx, ry = int(xs[x0]+px), int(ys[y0]+py)
-        scores[y0:y1, x0:x1] += prepared.k3[
-            ry:ry+(y1-y0)*COARSE_STRIDE:COARSE_STRIDE,
-            rx:rx+(x1-x0)*COARSE_STRIDE:COARSE_STRIDE]
+        if planes is not None:
+            plane = planes[ry % COARSE_STRIDE][rx % COARSE_STRIDE]
+            px0, py0 = rx // COARSE_STRIDE, ry // COARSE_STRIDE
+            scores[y0:y1, x0:x1] += plane[py0:py0+(y1-y0), px0:px0+(x1-x0)]
+        else:
+            scores[y0:y1, x0:x1] += prepared.k3[
+                ry:ry+(y1-y0)*COARSE_STRIDE:COARSE_STRIDE,
+                rx:rx+(x1-x0)*COARSE_STRIDE:COARSE_STRIDE]
     flat = scores.ravel()
     count = min(32, flat.size)
     threshold = max(5, int(np.partition(flat, flat.size-count)[flat.size-count]))

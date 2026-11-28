@@ -25,6 +25,7 @@ def commit_alignment_v2_round_pose(
         source: str,
         residual: dict | None,
         component_override: dict | None = None,
+        skip_tracking_extract: bool = False,
         normalize_route_profile_id, display_environment_signature, map_anchor_focus_point,
     ) -> bool:
         """Commit V2's authorized root without entering a legacy writer."""
@@ -89,27 +90,33 @@ def commit_alignment_v2_round_pose(
         evidence.setdefault("poseVerifiedAgainstCanonicalGeometry", not source_structure_verified)
         evidence.setdefault("verificationSource", "alignment-v2")
         evidence.setdefault("singlePoseOwner", True)
-        visible = None
-        if isinstance(component_override, dict):
-            component_bounds = component_override.get('bounds')
-            if isinstance(component_bounds, (tuple, list)) and len(component_bounds) == 4:
-                x0, y0, x1, y1 = map(int, component_bounds)
-                if 0 <= x0 < x1 <= frame.shape[1] and 0 <= y0 < y1 <= frame.shape[0]:
-                    visible = (frame[y0:y1, x0:x1], component_bounds, component_override)
-        if visible is None:
-            visible = visible_map_component(frame)
-        extracted = map_reuse_evidence(frame, visible_override=visible)
-        player_author = None
-        if visible is not None:
-            marker_component = dict(visible[2], bounds=visible[1])
-            marker_point, marker_detected = map_anchor_focus_point(
-                frame, marker_component, return_detection=True)
-            if marker_detected:
-                try:
-                    player_author = (np.linalg.inv(render) @ np.asarray(
-                        [marker_point[0], marker_point[1], 1.0], dtype=np.float64))[:2]
-                except np.linalg.LinAlgError:
-                    pass
+        if skip_tracking_extract:
+            extracted = {}
+            player_author = None
+            stair_candidates = []
+        else:
+            visible = None
+            if isinstance(component_override, dict):
+                component_bounds = component_override.get('bounds')
+                if isinstance(component_bounds, (tuple, list)) and len(component_bounds) == 4:
+                    x0, y0, x1, y1 = map(int, component_bounds)
+                    if 0 <= x0 < x1 <= frame.shape[1] and 0 <= y0 < y1 <= frame.shape[0]:
+                        visible = (frame[y0:y1, x0:x1], component_bounds, component_override)
+            if visible is None:
+                visible = visible_map_component(frame)
+            extracted = map_reuse_evidence(frame, visible_override=visible)
+            player_author = None
+            if visible is not None:
+                marker_component = dict(visible[2], bounds=visible[1])
+                marker_point, marker_detected = map_anchor_focus_point(
+                    frame, marker_component, return_detection=True)
+                if marker_detected:
+                    try:
+                        player_author = (np.linalg.inv(render) @ np.asarray(
+                            [marker_point[0], marker_point[1], 1.0], dtype=np.float64))[:2]
+                    except np.linalg.LinAlgError:
+                        pass
+            stair_candidates = live_stair_screen_candidates(frame, visible_override=visible)
         tracking = {
             "component": extracted.get("component"),
             "componentShape": extracted.get("componentShape"),
@@ -127,7 +134,7 @@ def commit_alignment_v2_round_pose(
             "poseVerifiedAgainstLiveGeometry": bool(source_structure_verified or evidence.get('poseVerifiedAgainstCanonicalGeometry')),
             "renderedProfileResidual": evidence,
             "poseOrigin": str(group.pose_origin),
-            "liveStairCandidates": live_stair_screen_candidates(frame, visible_override=visible),
+            "liveStairCandidates": stair_candidates,
             "verifiedPlayerAuthorPoint": (
                 player_author.tolist() if player_author is not None else None
             ),
