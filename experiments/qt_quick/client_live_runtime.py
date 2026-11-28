@@ -1851,6 +1851,7 @@ class LiveRuntime:
     def _clear_private_pool(self):
         self._s1_private_pool = None
         self._s1_private_jobs.discard_pending()
+        self._rgba_display_cache = []
         self._clear_s1_filter_cache()
         try:
             import gc
@@ -6869,20 +6870,25 @@ class LiveRuntime:
             observation=result, floorRead=floor_read, elapsedMs=(time.monotonic()-started)*1000)
         return result, floor, floor_read
 
-    @staticmethod
-    def _rgba_pixels_for_display(display):
+    def _rgba_pixels_for_display(self, display):
         import cv2
         import numpy as np
         pixels = display["pixels"]
-        cached = display.get("_cachedRgbaPixels")
-        if cached is not None and cached[0] is pixels:
-            return cached[1]
+        key = id(pixels)
+        cache = getattr(self, "_rgba_display_cache", None)
+        if cache is None:
+            cache = self._rgba_display_cache = []
+        for cached_key, cached_src, cached_rgba in cache:
+            if cached_key == key and cached_src is pixels:
+                return cached_rgba
         if pixels.ndim == 3 and pixels.shape[2] == 4 and pixels.dtype == np.uint8:
             rgba = cv2.cvtColor(np.ascontiguousarray(pixels), cv2.COLOR_BGRA2RGBA)
         else:
             rgba = np.ascontiguousarray(pixels[:, :, [2, 1, 0, 3]])
         rgba.setflags(write=False)
-        display["_cachedRgbaPixels"] = (pixels, rgba)
+        cache.append((key, pixels, rgba))
+        if len(cache) > 2:
+            del cache[:-2]
         return rgba
 
     @staticmethod

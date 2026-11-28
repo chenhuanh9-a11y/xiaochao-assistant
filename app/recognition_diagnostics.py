@@ -68,26 +68,27 @@ def bounded_recognition(value, limit=2048):
         result = {'value': result}
     def size():
         return len(json.dumps(result, ensure_ascii=False, allow_nan=False).encode('utf-8'))
-    # Prune largest leaves first, keeping scalar stage/verdict/threshold evidence.
-    while size() > limit - 40:
-        choices = []
-        def leaves(node):
-            if isinstance(node, dict):
-                for key, child in node.items():
-                    if isinstance(child, dict):
-                        leaves(child)
-                    elif child is not None:
-                        choices.append((len(json.dumps(child)), node, key))
-            elif isinstance(node, list):
-                for child in node:
-                    if isinstance(child, dict): leaves(child)
-        leaves(result)
-        if not choices:
+    # Prune largest nested containers/leaves first in O(N log N), preserving top-level stage/reason.
+    protected = {'stage', 'reason'}
+    cur_size = size()
+    if cur_size > limit - 40:
+        excess = cur_size - (limit - 40)
+        candidates = []
+        for key, child in result.items():
+            if key in protected or child is None:
+                continue
+            item_bytes = len(json.dumps(child, ensure_ascii=False, allow_nan=False).encode('utf-8'))
+            candidates.append((item_bytes, key))
+        candidates.sort(reverse=True)
+        for item_bytes, key in candidates:
+            if excess <= 0:
+                break
+            result[key] = None
+            excess -= max(1, item_bytes - 4)
+            truncated[0] = True
+        if size() > limit - 40:
             result = {'stage': result.get('stage'), 'reason': result.get('reason')}
-            break
-        _, parent, key = max(choices, key=lambda row: row[0])
-        parent[key] = None
-        truncated[0] = True
+            truncated[0] = True
     if truncated[0]:
         result['truncated'] = True
     return result

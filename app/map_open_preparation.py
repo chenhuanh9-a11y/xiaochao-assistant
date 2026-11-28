@@ -28,7 +28,12 @@ def prepare_map_open_frame(self, hwnd, token, deadline_at, cancelled,
     max_full_probes = max(1, math.ceil(float(self.CAPTURE_VISUAL_DEADLINE_SECONDS) / full_probe_period))
     immediate = bool(round_identity_locked
         and os.environ.get('IDENTITYV_REOPEN_FAST_CAPTURE', '1') != '0')
-    next_full_probe_at = now if immediate else now + full_probe_period
+    # Game map fade-in typically finishes ~160-180ms after hotkey press (~100ms
+    # after map-open-preparation begins). Waiting ~100ms on locked reopens avoids
+    # burning a full ~90ms capture + ~40ms observe on a half-faded frame.
+    remaining_budget = max(0., deadline_at - now)
+    first_delay = (min(0.10, remaining_budget * 0.25) if remaining_budget < 0.5 else 0.10) if immediate else full_probe_period
+    next_full_probe_at = now + first_delay
     self._log('map-ready-begin', cycleId=token, deadlineAt=deadline_at,
         fullProbePeriodSeconds=full_probe_period, maxFullProbes=max_full_probes,
         firstProbeImmediate=immediate, policy='bounded-full-frame-start-cadence')
