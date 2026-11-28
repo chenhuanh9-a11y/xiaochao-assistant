@@ -183,7 +183,11 @@ class _Win32RegionBackend:
             bgra = np.ctypeslib.as_array(storage.from_address(bits.value)).reshape(height, width, 4)
             # Own the pixels before deleting the DIB. All-black/small/uniform
             # ROIs are valid captures; readiness is the caller's decision.
-            return np.array(bgra[:, :, :3], copy=True, order='C')
+            try:
+                import cv2
+                return cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR)
+            except Exception:
+                return np.array(bgra[:, :, :3], copy=True, order='C')
         finally:
             if old:
                 self.gdi32.SelectObject(memory, old)
@@ -211,6 +215,7 @@ def capture_client_region(
     full_capture: Callable[[int], tuple[np.ndarray, Rect]] | None = None,
     expected_context: ClientCaptureContext | None = None,
     reject_blank_full_client: bool = False,
+    prefer_fallback: bool = False,
     _backend=None,
 ) -> RegionCapture:
     """Capture one ROI; native errors may use the caller's existing fallback.
@@ -229,6 +234,8 @@ def capture_client_region(
         raise CaptureContextChanged('client changed before ROI capture')
     roi = clip_client_rectangle(requested, context.full_client_size)
     try:
+        if prefer_fallback and full_capture is not None:
+            raise OSError('game-client-dc-previously-blank')
         pixels = backend.capture(hwnd, roi)
         if reject_blank_full_client and roi == (0, 0, *context.full_client_size):
             # Preserve the production full-client DC failure criterion. An
@@ -248,7 +255,10 @@ def capture_client_region(
         if frame.dtype != np.uint8 or frame.shape != (height, width, 3):
             raise ValueError('fallback must return a full-client uint8 BGR frame')
         x, y, right, bottom = roi
-        pixels = np.array(frame[y:bottom, x:right], copy=True, order='C')
+        if (x, y, right, bottom) == (0, 0, width, height) and frame.flags['C_CONTIGUOUS']:
+            pixels = frame
+        else:
+            pixels = np.array(frame[y:bottom, x:right], copy=True, order='C')
         return RegionCapture(pixels, roi, requested, context,
                              'full-frame-fallback-crop', type(error).__name__ + ': ' + str(error))
     if backend.context(hwnd) != context:

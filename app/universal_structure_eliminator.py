@@ -129,7 +129,7 @@ class UniversalStructureEliminator:
         edge = context["observed"]
         if scale_hint is not None and 0.03 <= float(scale_hint) <= 6.0:
             rows.extend(_grid(coarse, prepared, float(scale_hint), None, cancelled))
-        else:
+        if not rows and not cancelled():
             seeds = _chain_seeds(frame, context, prepared, cancelled)
             if seeds:
                 scales = np.asarray([r[0] for r in seeds], np.float32)
@@ -171,6 +171,22 @@ class UniversalStructureEliminator:
             )
             if cancelled():
                 return None
+            if not poses:
+                # No candidate pose could be seeded on this frame/floor (e.g. tiny
+                # newly revealed room on Floor 2). Lack of a pose seed is UNKNOWN,
+                # never an explicit structural contradiction that resets the pool.
+                compatible.append(mid)
+                checks.append(dict(
+                    mapId=mid,
+                    unavoidableMissCount=0,
+                    sampleCount=len(wall_points),
+                    unavoidableSpanPx=[0.0, 0.0],
+                    interiorViolationCount=0,
+                    interiorSampleCount=len(interior_points),
+                    contradictionKind="no-pose-unknown",
+                    explicitContradiction=False,
+                ))
+                continue
             best_ok = False
             best_stats = (len(wall_points), np.zeros(2), len(interior_points), "wall")
             for _, s, t in poses:

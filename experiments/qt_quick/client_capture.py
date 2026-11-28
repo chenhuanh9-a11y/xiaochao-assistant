@@ -224,9 +224,17 @@ class ClientCaptureProvider:
                         raise CaptureUnavailable("Capture preflight was superseded or cancelled")
                 return
             trace["phase"] = "acquisition"
+            with self._lock:
+                use_fallback = bool(
+                    self._full_capture is not None
+                    and self._capture_capability.get("fallbackRequired") is True
+                    and self._capture_capability.get("clientDc") == "failed"
+                    and self._capture_capability.get("safeFallback") == "verified-for-capture"
+                )
             frame = capture_client_region(hwnd, region, expected_context=expected or context,
                                           full_capture=self._full_capture, _backend=self._backend,
-                                          reject_blank_full_client=full_client)
+                                          reject_blank_full_client=full_client,
+                                          prefer_fallback=use_fallback)
             with self._lock:
                 if (generation != self._generation or not self._enabled or self._closed
                         or self._cancelled(cancelled)):

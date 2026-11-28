@@ -117,9 +117,11 @@ Window {
         return {mapId: id, groupId: snapshot.groupId, groupGeneration: snapshot.groupGeneration,
             cycleId: snapshot.cycleId, floor: String(snapshot.floor || "")}
     }
+    readonly property bool backgroundPolling: snapshot.pendingAction === "observe_candidate_floor"
+        || snapshot.pendingAction === "observe_manual_floor"
     function available(action) {
         return !!snapshot.commands && !!snapshot.commands[action] && snapshot.commands[action].available
-               && !snapshot.resourceLocked && (!session.busy || action === "end_round")
+               && !snapshot.resourceLocked && (!session.busy || backgroundPolling || action === "end_round")
     }
     function modeAvailable() {
         return !!snapshot.commands && !!snapshot.commands.set_game_mode && snapshot.commands.set_game_mode.available
@@ -403,7 +405,10 @@ Window {
                 }
                 ControlButton {
                     objectName: "controlS1AssistedUnlockButton"
-                    visible: panel.snapshot.s1ManualRoundLocked === true && panel.available("unlock_s1_candidate") && !panel.editing
+                    visible: panel.snapshot.s1ManualRoundLocked === true
+                             && !!panel.snapshot.commands && !!panel.snapshot.commands.unlock_s1_candidate
+                             && panel.snapshot.commands.unlock_s1_candidate.available && !panel.editing
+                    enabled: panel.available("unlock_s1_candidate")
                     text: "锁错了？重新选候选"
                     Layout.fillWidth: true; Layout.bottomMargin: visible ? 6 : 0; implicitHeight: 30
                     hint: "取消刚才的手动锁定，回到剩余候选重新比对"

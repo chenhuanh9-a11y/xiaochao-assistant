@@ -2625,9 +2625,16 @@ class ClientCoordinator(QObject):
             if (not state.get("mapOpen")
                     or "observe_candidate_floor" not in state.get("availableCommands", ())):
                 return
+            pending_floor = bool(
+                state.get("floorRequired")
+                or getattr(self.runtime, "has_pending_floor_intent", lambda: False)()
+            )
+            if not pending_floor and state.get("displayAuthorized"):
+                # Event-driven once displayed: keyboard hotkeys and mouse clicks
+                # drive close/floor/drag transitions; no idle 0.5s background polling.
+                return
             now = time.monotonic()
-            interval = (.15 if (state.get("floorRequired") or getattr(self.runtime, "has_pending_floor_intent", lambda: False)())
-                        else .25 if not state.get("displayAuthorized") else .5)
+            interval = .15 if pending_floor else .25
             if now - self._last_manual_floor_observation_at < interval:
                 return
             try:

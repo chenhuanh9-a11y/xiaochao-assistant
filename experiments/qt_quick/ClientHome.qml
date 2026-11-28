@@ -27,8 +27,10 @@ Item {
         return text
     }
     function canRun(action) {
+        const bgPoll = session.snapshot.pendingAction === "observe_candidate_floor"
+            || session.snapshot.pendingAction === "observe_manual_floor"
         return session.snapshot.commands && session.snapshot.commands[action]
-            && session.snapshot.commands[action].available && !session.busy && !resourceService.busy
+            && session.snapshot.commands[action].available && (!session.busy || bgPoll) && !resourceService.busy
     }
     readonly property string roundAction: session.snapshot.roundActive ? "end_round"
         : session.snapshot.roundPreparing ? "toggle_round" : "start_round"

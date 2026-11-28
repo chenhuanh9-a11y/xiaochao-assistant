@@ -163,16 +163,58 @@ def _observe_s0_map_geometry(frame, mode, read, observation):
     x, _, tile_width, _ = read["tileBounds"]
     left = max(0, math.floor((x - tile_width * .25) * width))
     right = min(width, math.ceil((x + tile_width * 1.25) * width))
-    independent = frame.copy()
-    independent[:, left:right] = 0
     anchors = ("closeButton", "zoomControl", "bottomControls")
+    from map_interface_observation import BACKDROP
+
+    def _masked_roi(src, region, *, stride=1):
+        rx0 = max(0, min(width, int(width * region[0])))
+        ry0 = max(0, min(height, int(height * region[1])))
+        rx1 = max(rx0 + 1, min(width, int(width * region[2])))
+        ry1 = max(ry0 + 1, min(height, int(height * region[3])))
+        roi = src[ry0:ry1:stride, rx0:rx1:stride]
+        if left < rx1 and right > rx0:
+            roi = roi.copy()
+            cl = max(0, (left - rx0 + stride - 1) // stride)
+            cr = min(roi.shape[1], (right - rx0 + stride - 1) // stride)
+            if cr > cl:
+                roi[:, cl:cr] = 0
+        return roi
+
+    def _ratio_on_roi(roi, *, tinted_mode):
+        if not roi.size:
+            return 0.0
+        b, g, r = roi[:, :, 0].astype(np.int16), roi[:, :, 1].astype(np.int16), roi[:, :, 2].astype(np.int16)
+        hi = np.maximum(np.maximum(b, g), r)
+        lo = np.minimum(np.minimum(b, g), r)
+        if tinted_mode:
+            mean = (b + g + r) / 3.0
+            return float(((mean >= 50) & (mean <= 245) & ((hi - lo) <= 95)).mean())
+        return float(((hi >= 120) & ((hi - lo) <= 45)).mean())
+
+    def _backdrop_on_roi(roi):
+        if not roi.size:
+            return 0.0
+        b, g, r = roi[:, :, 0].astype(np.int16), roi[:, :, 1].astype(np.int16), roi[:, :, 2].astype(np.int16)
+        s = b + g + r
+        return float(((s >= 42) & (s <= 264) & (b >= r - 4) & (b >= g - 8)).mean())
+
+    import numpy as np
+    anchor_rois = {name: _masked_roi(frame, MAP_REGIONS[name]) for name in anchors}
+    backdrop_roi = _masked_roi(frame, BACKDROP, stride=4)
     # Color ranges are calibrated at a nominal gain. Try each bounded gain
     # as a complete independent-anchor/backdrop proof, never mixing anchors
     # between exposures. The geometric templates below still see raw pixels.
     for map_exposure in (1., 2. / 3., 1.5):
-        probe = independent if map_exposure == 1. else cv2.convertScaleAbs(independent, alpha=map_exposure)
-        ratios = {name: neutral_ratio(probe, MAP_REGIONS[name], tinted=tinted) for name in anchors}
-        backdrop = backdrop_ratio(probe)
+        ratios = {
+            name: _ratio_on_roi(
+                roi if map_exposure == 1. else cv2.convertScaleAbs(roi, alpha=map_exposure),
+                tinted_mode=tinted,
+            )
+            for name, roi in anchor_rois.items()
+        }
+        backdrop = _backdrop_on_roi(
+            backdrop_roi if map_exposure == 1. else cv2.convertScaleAbs(backdrop_roi, alpha=map_exposure)
+        )
         if (all(ratios[name] >= MAP_REGIONS[name][4] for name in anchors)
                 and backdrop >= observation["requiredBackdropRatio"]):
             break
