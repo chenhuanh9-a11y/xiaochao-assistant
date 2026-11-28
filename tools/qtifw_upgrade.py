@@ -23,7 +23,24 @@ from resource_locations import installed_resource_root
 PENDING = "work/pending-installer-upgrade.json"
 PACKAGE = "org.xingtu.qtifw.realtrial"
 DATA_PACKAGE = "org.xingtu.qtifw.trialdata"
-PREVIOUS_VERSIONS = frozenset({"1.1.2", "1.1.3", "1.1.4", "1.1.5", "1.1.6", "1.1.7", "1.1.8"})
+PREVIOUS_VERSIONS = frozenset({"1.1.2", "1.1.3", "1.1.4", "1.1.5", "1.1.6", "1.1.7", "1.1.8", "1.1.9", "1.1.10"})
+
+
+def _parse_semver(value):
+    if not isinstance(value, str):
+        return None
+    parts = value.strip().split(".")
+    if len(parts) != 3 or not all(p.isdigit() for p in parts):
+        return None
+    return tuple(int(p) for p in parts)
+
+
+def _admitted_upgrade_version(installed_version, target_version):
+    if installed_version in PREVIOUS_VERSIONS or installed_version == target_version:
+        return True
+    inst = _parse_semver(installed_version)
+    tgt = _parse_semver(target_version)
+    return inst is not None and tgt is not None and (1, 1, 2) <= inst <= tgt
 BRAND_MIGRATIONS = frozenset({"_internal/assets/brand/xingtu.ico", "_internal/assets/brand/xingtu-round.png"})
 SAME_VERSION_REPAIR_VERSION = "1.1.8"
 SAME_VERSION_REPAIR_SOURCE = "d8f195861f950ac809c3f4465493f3f42da671b1"
@@ -272,7 +289,7 @@ def _old_install(policy, target, *, verify_files=True):
             or profile["installerInstance"].get("appId") != "D04394A0-DACE-4FF9-874D-3DCB43EE53D1"
             or profile.get("sourceCommit") != old.get("payloadSource")
             or report.get("sourceCommit") != old.get("payloadSource")
-            or report.get("displayVersion") not in PREVIOUS_VERSIONS | {policy["targetVersion"]["displayVersion"]}):
+            or not _admitted_upgrade_version(report.get("displayVersion"), policy["targetVersion"]["displayVersion"])):
         raise ValueError("unsupported-upgrade-source")
     if report["displayVersion"] == policy["targetVersion"]["displayVersion"] and (old["payloadSource"] != policy["payloadSource"]
             or old["instance"] != policy["instance"]):

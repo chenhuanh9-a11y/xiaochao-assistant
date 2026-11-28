@@ -931,7 +931,16 @@ class ImportedResourceService(QObject):
     def _set_rows(self, rows):
         decorated = []
         for row in rows:
-            contexts = [f'{season}:{mode}' for season, mode in _ACTIVATION_CONTEXTS
+            candidate_pairs = list(_ACTIVATION_CONTEXTS)
+            for item in row.get('components') or ():
+                if not isinstance(item, dict):
+                    continue
+                for ctx in item.get('contexts') or ():
+                    if isinstance(ctx, str) and ':' in ctx:
+                        pair = tuple(ctx.split(':', 1))
+                        if pair not in candidate_pairs:
+                            candidate_pairs.append(pair)
+            contexts = [f'{season}:{mode}' for season, mode in candidate_pairs
                        if _activation_refs(row, season, mode) is not None]
             selected_labels = [_friendly_context_label(ctx) for ctx in row.get('selectedContexts') or ()]
             decorated.append(dict(

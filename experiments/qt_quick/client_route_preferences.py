@@ -358,7 +358,7 @@ def prepare_display_layer(engine, map_id, floor, preferred, *, variant_id="varia
         status = "load-error" if available else "registration-failed"
     native = getattr(engine, "qt_native_context", None)
     rendered = getattr(native, "rendered_display_layer", None)
-    if getattr(engine, "qt_season", "s0") == "s1" and callable(rendered):
+    if getattr(engine, "qt_season", "s0") != "s0" and callable(rendered):
         result = rendered(map_id, str(floor), reference)
         if result.layer is not None:
             return metadata(result.layer, author_status=status, fallback_reason=failure)
