@@ -1,0 +1,108 @@
+"""Tests for true game room polygons, room highlight contours, and base map recoloring."""
+import gzip
+import json
+from pathlib import Path
+import unittest
+
+import numpy as np
+from PIL import Image
+
+from custom_maps import recolor_base_image
+from imported_structure_route_library import ImportedStructureRouteLibrary, _WalkableFloor
+
+
+class TrueRoomPolygonsTests(unittest.TestCase):
+    def _load_s1_107001_b1(self):
+        gz_path = Path(__file__).resolve().parents[1] / "app" / "s1_room_polygons.json.gz"
+        self.assertTrue(gz_path.is_file(), "bundled s1_room_polygons.json.gz must exist")
+        with gzip.open(gz_path, "rt", encoding="utf-8") as fh:
+            doc = json.load(fh)
+        parsed = ImportedStructureRouteLibrary._parse_room_polygons_doc(
+            doc, season="s1", mode="nightmare"
+        )
+        self.assertIn(("107001", "-1"), parsed)
+        return parsed[("107001", "-1")]
+
+    def test_true_rooms_pick_contour_and_mask(self):
+        floor_data = self._load_s1_107001_b1()
+        wf = _WalkableFloor((floor_data["width"], floor_data["height"]), None, true_rooms=floor_data)
+        self.assertTrue(wf.has_true_rooms)
+
+        # Pick inside a real room (r-47 矿工工作间 center [599, 629])
+        picked = wf.pick_target(599.0, 629.0)
+        self.assertIsNotNone(picked)
+        kind, rid, _center = picked
+        self.assertEqual(kind, "room")
+        self.assertEqual(rid, "r-47")
+
+        contour = wf.room_contour_at(599.0, 629.0, room=rid)
+        self.assertGreaterEqual(len(contour), 4)
+
+        # Pick in a corridor / outside any room -> via point and empty contour (no fake diamond)
+        corridor_pick = wf.pick_target(10.0, 10.0)
+        self.assertIsNotNone(corridor_pick)
+        self.assertEqual(corridor_pick[0], "via")
+        self.assertIsNone(corridor_pick[1])
+        self.assertEqual(wf.room_contour_at(10.0, 10.0), [])
+
+        # Room mask marks true room interiors as 255 and outside/corridors as 0
+        rmask = wf.room_mask_canvas((floor_data["height"], floor_data["width"]))
+        self.assertIsNotNone(rmask)
+        self.assertEqual(int(rmask[629, 599]), 255)
+        self.assertEqual(int(rmask[10, 10]), 0)
+
+    def test_missing_true_rooms_never_guesses(self):
+        wf = _WalkableFloor((400, 400), None, true_rooms=None)
+        self.assertFalse(wf.has_true_rooms)
+        picked = wf.pick_target(100.0, 100.0)
+        self.assertIsNotNone(picked)
+        self.assertEqual(picked[0], "via")
+        self.assertEqual(wf.room_contour_at(100.0, 100.0), [])
+        self.assertIsNone(wf.room_mask_canvas((400, 400)))
+
+    def test_recolor_requires_true_room_mask_and_preserves_vivid_icons(self):
+        # Synthetic 60x60 RGBA base map: warm-brown room on left, grey corridor on right,
+        # vivid green exit icon at (5, 5), dark wall at (55, 55).
+        rgba = np.zeros((60, 60, 4), dtype=np.uint8)
+        rgba[:, :30] = (175, 130, 115, 255)   # warm brown room (sat ~0.34)
+        rgba[:, 30:] = (110, 120, 135, 255)   # cool grey corridor
+        rgba[2:8, 2:8] = (20, 220, 60, 255)   # vivid green door icon
+        rgba[52:58, 52:58] = (20, 20, 25, 255)  # dark wall outline
+        img = Image.fromarray(rgba, "RGBA")
+
+        # Without room_mask -> returns unchanged original
+        unchanged = recolor_base_image(img, None, "cool-blue")
+        self.assertTrue(np.array_equal(np.asarray(unchanged), rgba))
+
+        # With true room_mask -> recolors room & corridor distinctly while keeping green icon & dark wall
+        rmask = np.zeros((60, 60), dtype=np.uint8)
+        rmask[:, :30] = 255
+        recolored = np.asarray(recolor_base_image(img, rmask, "cool-blue"))
+        # Vivid green icon preserved
+        self.assertEqual(tuple(recolored[5, 5]), (20, 220, 60, 255))
+        # Dark wall preserved
+        self.assertEqual(tuple(recolored[55, 55]), (20, 20, 25, 255))
+        # Room is now bluish (B > R) and brighter than corridor
+        self.assertGreater(int(recolored[30, 15, 2]), int(recolored[30, 15, 0]))
+        self.assertGreater(int(recolored[30, 15, 2]), int(recolored[30, 45, 2]))
+
+    def test_parse_single_package_maps_schema(self):
+        doc = {
+            "schema": "xingtu-room-polygons-v1",
+            "maps": {
+                "m1": {
+                    "1": {
+                        "width": 200,
+                        "height": 200,
+                        "rooms": [{"id": "r-0", "center": [50, 50], "polygon": [[20, 20], [80, 20], [80, 80], [20, 80]]}],
+                    }
+                }
+            },
+        }
+        parsed = ImportedStructureRouteLibrary._parse_room_polygons_doc(doc, season="s2", mode="nightmare")
+        self.assertIn(("m1", "1"), parsed)
+        self.assertEqual(len(parsed[("m1", "1")]["rooms"]), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

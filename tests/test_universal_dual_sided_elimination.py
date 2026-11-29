@@ -125,7 +125,8 @@ class UniversalStructureEliminatorTests(unittest.TestCase):
              patch("structure_observation.observed_wall_fragment_edges", return_value=edge), \
              patch("fast_structure_alignment.load_prepared",
                    side_effect=lambda ref, **kw: prepare_fast(ref.clean_mask)), \
-             patch.object(eliminator, "_candidate_poses", return_value=[]):
+             patch.object(eliminator, "_candidate_poses",
+                          return_value=[(0.2, 1.0, np.array([500.0, 500.0], dtype=np.float64))]):
             # Full pool with 0 compatible must stay unknown (never wipe out all candidates).
             full_report = eliminator.prepare(frame, ("map_a", "map_b"), "1", cancelled=lambda: False)
             self.assertFalse(full_report["coordinateVerified"])
@@ -134,6 +135,173 @@ class UniversalStructureEliminatorTests(unittest.TestCase):
             narrow_report = eliminator.prepare(frame, ("map_b",), "1", cancelled=lambda: False)
             self.assertFalse(narrow_report["coordinateVerified"])
             self.assertEqual(narrow_report["reason"], "coordinate-or-catalogue-conflict")
+
+    def test_door_anchor_eliminates_identical_wall_rival_and_falls_back_when_no_door_or_noisy(self):
+        from fast_structure_alignment import prepare as prepare_fast
+
+        # Two maps with IDENTICAL walls, differing ONLY by F2 side-door position/direction.
+        shared_mask = _make_rect_map((260, 260), [(40, 40, 200, 180)])
+        refs = {
+            "map_east": SimpleNamespace(clean_mask=shared_mask, metadata={}),
+            "map_west": SimpleNamespace(clean_mask=shared_mask, metadata={}),
+        }
+        pack = SimpleNamespace(
+            mode="nightmare",
+            floors=("2",),
+            by_id={"map_east": SimpleNamespace(name="East"), "map_west": SimpleNamespace(name="West")},
+        )
+        live_obs = [
+            dict(
+                icon=dict(center=[215.0, 130.0], size=[24, 24], score=0.92),
+                reliable=True,
+                direction=dict(
+                    reliable=True,
+                    localRectangleAccepted=True,
+                    direction="右",
+                    rectangleBounds=(60, 60, 220, 200),
+                ),
+            )
+        ]
+        side_identity = SimpleNamespace(
+            entries=[({"mapId": "map_east", "floor": "2", "unit": 60.0}, None, None, None),
+                     ({"mapId": "map_west", "floor": "2", "unit": 60.0}, None, None, None)],
+            side_doors={
+                "map_east": {"floor": "2", "boundaryCenter": [200.0, 110.0], "outwardDirection": "E"},
+                "map_west": {"floor": "2", "boundaryCenter": [40.0, 110.0], "outwardDirection": "W"},
+            },
+            passports=[],
+            _entry_observations=lambda frame, context=None: list(live_obs),
+        )
+        engine = SimpleNamespace(
+            pack=pack,
+            qt_season="s0",
+            qt_shared_provider=lambda profile, mid, floor: refs.get(mid),
+            qt_fast_structure_source=None,
+            qt_resource_read_scope=None,
+            _qt_grid_runtime=None,
+            side_entry_identity=side_identity,
+        )
+        catalog = StructureCatalog("s0", "nightmare", "test-door-key", ("map_east", "map_west"), ("2",))
+        eliminator = UniversalStructureEliminator(engine, catalog)
+
+        frame = np.zeros((320, 320, 3), dtype=np.uint8)
+        query = np.zeros((320, 320), dtype=np.uint8)
+        query[20:280, 20:280] = (shared_mask > 0).astype(np.uint8)
+        edge = (cv2.morphologyEx(query, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8)) > 0)
+        ctx = {"query": query, "observationBounds": (60, 60, 220, 200), "observed": edge}
+
+        def fake_poses(frame_in, context_in, prepared_in, coarse, points, *, scale_hint, cancelled):
+            # scale=1.0, tx=20, ty=20 maps [200, 110] -> [220, 130], matching rectangleBounds right edge [220, 130].
+            return [(0.95, 1.0, np.array([20.0, 20.0], dtype=np.float64))]
+
+        with patch("single_map_structure.current_geometry", return_value=ctx), \
+             patch("single_map_structure.current_part", return_value=edge), \
+             patch("structure_observation.observed_wall_fragment_edges", return_value=edge), \
+             patch("fast_structure_alignment.load_prepared",
+                   side_effect=lambda ref, **kw: prepare_fast(ref.clean_mask)), \
+             patch.object(eliminator, "_candidate_poses", side_effect=fake_poses):
+            # 1) Reliable East door eliminates map_west and keeps map_east.
+            report = eliminator.prepare(frame, ("map_east", "map_west"), "2", cancelled=lambda: False, scale_hint=1.0)
+            self.assertTrue(report["coordinateVerified"], report)
+            self.assertEqual(report["unknownMapIds"], ["map_east"])
+            self.assertEqual(report["contradictedMapIds"], ["map_west"])
+            self.assertTrue(report["coordinateEvidence"]["doorCheckUsed"])
+            self.assertEqual(report["coordinateEvidence"]["doorObservedDirection"], "E")
+            self.assertEqual(report["coordinateEvidence"]["doorEliminatedCount"], 1)
+            checks_by_id = {c["mapId"]: c for c in report["candidateChecks"]}
+            self.assertEqual(checks_by_id["map_west"]["contradictionKind"], "door")
+
+            # 2) No detected door -> gracefully falls back to pure wall check (both stay compatible).
+            live_obs.clear()
+            no_door_report = eliminator.prepare(frame, ("map_east", "map_west"), "2", cancelled=lambda: False, scale_hint=1.0)
+            self.assertTrue(no_door_report["coordinateVerified"])
+            self.assertEqual(set(no_door_report["unknownMapIds"]), {"map_east", "map_west"})
+            self.assertFalse(no_door_report["coordinateEvidence"]["doorCheckUsed"])
+
+            # 3) Noisy/impossible North door that kills every structurally valid map -> safe fallback to structure.
+            live_obs.append(dict(
+                icon=dict(center=[140.0, 65.0], size=[24, 24], score=0.90),
+                reliable=True,
+                direction=dict(
+                    reliable=True,
+                    localRectangleAccepted=True,
+                    direction="上",
+                    rectangleBounds=(60, 60, 220, 200),
+                ),
+            ))
+            noisy_report = eliminator.prepare(frame, ("map_east", "map_west"), "2", cancelled=lambda: False, scale_hint=1.0)
+            self.assertTrue(noisy_report["coordinateVerified"])
+            self.assertEqual(set(noisy_report["unknownMapIds"]), {"map_east", "map_west"})
+            self.assertTrue(noisy_report["coordinateEvidence"]["doorFallback"])
+            self.assertFalse(noisy_report["coordinateEvidence"]["doorCheckUsed"])
+
+    def test_door_passport_eliminates_mismatched_candidate(self):
+        from fast_structure_alignment import prepare as prepare_fast
+
+        shared_mask = _make_rect_map((260, 260), [(40, 40, 200, 180)])
+        refs = {
+            "map_s": SimpleNamespace(clean_mask=shared_mask, metadata={}),
+            "map_n": SimpleNamespace(clean_mask=shared_mask, metadata={}),
+        }
+        pack = SimpleNamespace(
+            mode="difficult",
+            floors=("1",),
+            by_id={"map_s": SimpleNamespace(name="S"), "map_n": SimpleNamespace(name="N")},
+        )
+        live_obs = [
+            dict(
+                icon=dict(center=[140.0, 195.0], size=[24, 24], score=0.91),
+                reliable=True,
+                direction=dict(
+                    reliable=True,
+                    localRectangleAccepted=True,
+                    direction="下",
+                    rectangleBounds=(60, 60, 220, 200),
+                ),
+            )
+        ]
+        side_identity = SimpleNamespace(
+            entries=[],
+            side_doors={},
+            passports=[
+                {"mapId": "map_s", "floor": "1", "center": [120.0, 175.0], "unit": 60.0,
+                 "outwardDirections": ["S"], "directionKnown": True, "family": "side"},
+                {"mapId": "map_n", "floor": "1", "center": [120.0, 45.0], "unit": 60.0,
+                 "outwardDirections": ["N"], "directionKnown": True, "family": "side"},
+            ],
+            _entry_observations=lambda frame, context=None: list(live_obs),
+        )
+        engine = SimpleNamespace(
+            pack=pack,
+            qt_season="s0",
+            qt_shared_provider=lambda profile, mid, floor: refs.get(mid),
+            qt_fast_structure_source=None,
+            qt_resource_read_scope=None,
+            _qt_grid_runtime=None,
+            side_entry_identity=side_identity,
+        )
+        catalog = StructureCatalog("s0", "difficult", "test-passport-key", ("map_s", "map_n"), ("1",))
+        eliminator = UniversalStructureEliminator(engine, catalog)
+
+        frame = np.zeros((320, 320, 3), dtype=np.uint8)
+        query = np.zeros((320, 320), dtype=np.uint8)
+        query[20:280, 20:280] = (shared_mask > 0).astype(np.uint8)
+        edge = (cv2.morphologyEx(query, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8)) > 0)
+        ctx = {"query": query, "observationBounds": (60, 60, 220, 200), "observed": edge}
+
+        with patch("single_map_structure.current_geometry", return_value=ctx), \
+             patch("single_map_structure.current_part", return_value=edge), \
+             patch("structure_observation.observed_wall_fragment_edges", return_value=edge), \
+             patch("fast_structure_alignment.load_prepared",
+                   side_effect=lambda ref, **kw: prepare_fast(ref.clean_mask)), \
+             patch.object(eliminator, "_candidate_poses",
+                          return_value=[(0.95, 1.0, np.array([20.0, 20.0], dtype=np.float64))]):
+            report = eliminator.prepare(frame, ("map_s", "map_n"), "1", cancelled=lambda: False, scale_hint=1.0)
+            self.assertTrue(report["coordinateVerified"], report)
+            self.assertEqual(report["unknownMapIds"], ["map_s"])
+            self.assertEqual(report["contradictedMapIds"], ["map_n"])
+            self.assertTrue(report["coordinateEvidence"]["doorCheckUsed"])
+            self.assertEqual(report["coordinateEvidence"]["doorObservedDirection"], "S")
 
 
 class S0UniversalRuntimeActivationTests(unittest.TestCase):

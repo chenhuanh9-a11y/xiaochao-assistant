@@ -350,6 +350,7 @@ class CustomGalleryService(QObject):
         state = dict(galleries=galleries, maps=maps, selectedGallery=self._gallery, selectedMap=self._map,
             galleryName=store.name(self._gallery), mapName=self.library.name(self._map),
             theme=store.theme(self._gallery),
+            supportsTrueRooms=bool(getattr(self.library, "has_true_rooms", False)),
             drawnCount=len(drawn), mapCount=len(maps),
             selectedFloor=self._floor, floors=[], points=[], lines=[], markers=[], readonly=bool(self._data_error) or store.readonly(self._gallery),
             source=store.source(self._gallery), canDelete=not self._data_error and self._gallery != "default",
@@ -428,6 +429,8 @@ class CustomGalleryService(QObject):
                         rmask = cv2.warpPerspective(
                             native_rmask, to_img, (img.width, img.height), flags=cv2.INTER_NEAREST
                         )
+            if rmask is None:
+                return src
             recolored = recolor_base_image(img, rmask, theme)
             tmp_path = out_path.with_suffix(".tmp.png")
             recolored.save(tmp_path)

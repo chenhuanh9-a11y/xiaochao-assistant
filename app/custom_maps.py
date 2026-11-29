@@ -181,6 +181,10 @@ class CustomMapLibrary:
     def available(self) -> bool:
         return not self.error and bool(self._maps)
 
+    @property
+    def has_true_rooms(self) -> bool:
+        return self.available
+
     def maps(self) -> list[tuple[str, str]]:
         from map_display_names import format_map_display_name
         return [
@@ -605,9 +609,9 @@ ROUTE_OUTLINE = (15, 27, 40, 255)
 
 
 def recolor_base_image(image: Image.Image, room_mask: np.ndarray | None, theme_id: str) -> Image.Image:
-    """Apply a unified base map color theme while preserving transparency, walls, and colored door icons."""
+    """Apply a unified base map color theme using a true room mask while preserving walls and vivid icons."""
     theme = BASE_THEME_MAP.get(str(theme_id or DEFAULT_THEME))
-    if not theme or theme[0] is None:
+    if not theme or theme[0] is None or room_mask is None:
         return image
     room_rgb, hall_rgb = theme
     rgba = np.asarray(image.convert("RGBA")).copy()
@@ -622,21 +626,18 @@ def recolor_base_image(image: Image.Image, room_mask: np.ndarray | None, theme_i
     cmin = np.minimum(np.minimum(r, g), b)
     sat = (cmax - cmin) / np.maximum(cmax, 1.0)
     lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
-    # Preserve vivid icons (e.g. green exit door, bright markers) and very dark crisp outlines.
-    recolorable = visible & (sat < 0.35) & (lum > 0.14)
+    # Preserve vivid icons (e.g. green exit door, bright markers) and dark crisp wall outlines,
+    # while allowing warm-brown rendered room interiors (sat ~0.28-0.38) to recolor cleanly.
+    recolorable = visible & (sat < 0.48) & (lum > 0.16)
     if not np.any(recolorable):
         return image
     # Modulate target color gently by original luminance so subtle wall shading stays readable.
     shade = np.clip(0.68 + 0.42 * lum, 0.55, 1.12)
-    if room_mask is not None:
-        rm = room_mask
-        if rm.shape[:2] != rgba.shape[:2]:
-            rm = cv2.resize(rm, (rgba.shape[1], rgba.shape[0]), interpolation=cv2.INTER_NEAREST)
-        in_room = recolorable & (rm > 0)
-        in_hall = recolorable & (rm == 0)
-    else:
-        in_room = np.zeros_like(recolorable)
-        in_hall = recolorable
+    rm = room_mask
+    if rm.shape[:2] != rgba.shape[:2]:
+        rm = cv2.resize(rm, (rgba.shape[1], rgba.shape[0]), interpolation=cv2.INTER_NEAREST)
+    in_room = recolorable & (rm > 0)
+    in_hall = recolorable & (rm == 0)
     for ch in range(3):
         if np.any(in_room):
             rgba[:, :, ch][in_room] = np.clip(room_rgb[ch] * shade[in_room], 0, 255).astype(np.uint8)

@@ -69,14 +69,23 @@ def _simplify_polyline(points: list[tuple[float, float]], eps: float = 1.5) -> l
 
 
 class _WalkableFloor:
-    """Lazy 8-connected walkable grid built from a floor's binary clean_mask."""
+    """Lazy 8-connected walkable grid built from a floor's binary clean_mask,
+    optionally enriched with true game room polygons."""
 
-    def __init__(self, image_size: tuple[int, int], mask_path: Path | None):
+    def __init__(self, image_size: tuple[int, int], mask_path: Path | None, *, true_rooms: dict | None = None):
         self.image_size = image_size
         self._mask_path = mask_path
         self._grid: np.ndarray | None = None
         self._penalty: np.ndarray | None = None
         self._step = _GRID_STEP
+        self._true_rooms_raw = true_rooms if isinstance(true_rooms, dict) and true_rooms.get("rooms") else None
+        self._rooms: dict[str, dict] = {}
+        self._room_polygons_np: list[tuple[str, np.ndarray]] = []
+        self._rooms_ready = False
+
+    @property
+    def has_true_rooms(self) -> bool:
+        return self._true_rooms_raw is not None
 
     def _ensure_grid(self):
         if self._grid is not None:
@@ -203,110 +212,104 @@ class _WalkableFloor:
         return [start, goal]
 
     def _ensure_rooms(self):
-        """Segment rooms from narrow corridors once per floor for snapping, contours, and recoloring."""
-        if getattr(self, "_rooms_ready", False):
-            return
-        self._ensure_grid()
-        grid = self._grid
-        u8 = (grid.astype(np.uint8) * 255)
-        dist = cv2.distanceTransform(u8, cv2.DIST_L2, 3)
-        vals = dist[u8 > 0]
-        if vals.size == 0:
-            self._room_labels = np.zeros_like(u8, dtype=np.int32)
-            self._label_to_room = {}
-            self._rooms = {}
-            self._room_mask = np.zeros_like(u8)
-            self._rooms_ready = True
-            return
-        thr = max(4.5, float(np.percentile(vals, 55)))
-        opened = (dist > thr).astype(np.uint8) * 255
-        num, labels, stats, centroids = cv2.connectedComponentsWithStats(opened, connectivity=4)
-        k_back_sz = max(3, int(round(thr * 1.6)) | 1)
-        k_back = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_back_sz, k_back_sz))
-        rooms = {}
-        label_to_room = {}
-        room_mask = np.zeros_like(u8)
-        expanded_labels = np.zeros_like(labels, dtype=np.int32)
-        candidates = []
-        for lbl in range(1, num):
-            bx, by, bw, bh, area = stats[lbl]
-            if area < 4:
-                continue
-            if bw * self._step > self.image_size[0] * 0.58 or bh * self._step > self.image_size[1] * 0.58:
-                continue
-            cx = float(centroids[lbl][0]) * self._step + self._step * 0.5
-            cy = float(centroids[lbl][1]) * self._step + self._step * 0.5
-            candidates.append((round(cy / 20.0), round(cx / 20.0), lbl, cx, cy))
-        candidates.sort()
-        for idx, (_ry, _rx, lbl, cx, cy) in enumerate(candidates):
-            rid = f"r-{idx}"
-            comp_mask = np.where(labels == lbl, np.uint8(255), np.uint8(0))
-            comp_mask = cv2.bitwise_and(cv2.dilate(comp_mask, k_back, iterations=1), u8)
-            room_mask = cv2.bitwise_or(room_mask, comp_mask)
-            expanded_labels[comp_mask > 0] = lbl
-            contours, _ = cv2.findContours(comp_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            poly = []
-            if contours:
-                largest = max(contours, key=cv2.contourArea)
-                peri = cv2.arcLength(largest, True)
-                approx = cv2.approxPolyDP(largest, max(1.0, 0.012 * peri), True)
-                poly = [
-                    (
-                        max(0.0, min(float(self.image_size[0] - 1), float(pt[0][0]) * self._step + self._step * 0.5)),
-                        max(0.0, min(float(self.image_size[1] - 1), float(pt[0][1]) * self._step + self._step * 0.5)),
-                    )
-                    for pt in approx
-                ]
-            snapped_center = self.snap(cx, cy) or (cx, cy)
-            rooms[rid] = dict(center=snapped_center, contour=poly)
-            label_to_room[lbl] = rid
-        self._room_labels = expanded_labels
-        self._label_to_room = label_to_room
-        self._rooms = rooms
-        self._room_mask = room_mask
-        self._rooms_ready = True
+        """Parse true game room polygons scaled to ``self.image_size``.
 
-    def room_mask_canvas(self, shape_hw: tuple[int, int]) -> np.ndarray:
+        When no true room data is available, rooms remain empty instead of
+        guessing via morphological heuristics.
+        """
+        if self._rooms_ready:
+            return
+        self._rooms_ready = True
+        self._rooms = {}
+        self._room_polygons_np = []
+        raw = self._true_rooms_raw
+        if not raw:
+            return
+        src_w = float(raw.get("width") or self.image_size[0] or 1.0)
+        src_h = float(raw.get("height") or self.image_size[1] or 1.0)
+        sx = float(self.image_size[0]) / max(1.0, src_w)
+        sy = float(self.image_size[1]) / max(1.0, src_h)
+        w_lim = float(max(1, self.image_size[0] - 1))
+        h_lim = float(max(1, self.image_size[1] - 1))
+        for idx, item in enumerate(raw.get("rooms") or ()):
+            if not isinstance(item, dict):
+                continue
+            pts = item.get("polygon")
+            if not isinstance(pts, (list, tuple)) or len(pts) < 3:
+                continue
+            rid = str(item.get("id") or f"r-{idx}")
+            poly = [
+                (
+                    max(0.0, min(w_lim, float(p[0]) * sx)),
+                    max(0.0, min(h_lim, float(p[1]) * sy)),
+                )
+                for p in pts
+                if isinstance(p, (list, tuple)) and len(p) >= 2
+            ]
+            if len(poly) < 3:
+                continue
+            center_raw = item.get("center")
+            if isinstance(center_raw, (list, tuple)) and len(center_raw) >= 2:
+                cx = max(0.0, min(w_lim, float(center_raw[0]) * sx))
+                cy = max(0.0, min(h_lim, float(center_raw[1]) * sy))
+            else:
+                cx = sum(p[0] for p in poly) / len(poly)
+                cy = sum(p[1] for p in poly) / len(poly)
+            snapped = self.snap(cx, cy) or (cx, cy)
+            self._rooms[rid] = dict(
+                center=snapped,
+                contour=poly,
+                name=str(item.get("name") or ""),
+                roomType=item.get("roomType"),
+            )
+            arr = np.asarray(poly, dtype=np.float32).reshape((-1, 1, 2))
+            self._room_polygons_np.append((rid, arr))
+
+    def _room_at(self, x: float, y: float) -> str | None:
         self._ensure_rooms()
+        pt = (float(x), float(y))
+        for rid, arr in self._room_polygons_np:
+            if cv2.pointPolygonTest(arr, pt, False) >= 0:
+                return rid
+        return None
+
+    def room_mask_canvas(self, shape_hw: tuple[int, int]) -> np.ndarray | None:
+        self._ensure_rooms()
+        if not self._room_polygons_np:
+            return None
         h, w = int(shape_hw[0]), int(shape_hw[1])
-        if self._room_mask.shape[:2] == (h, w):
-            return self._room_mask
-        return cv2.resize(self._room_mask, (w, h), interpolation=cv2.INTER_NEAREST)
+        sx = float(w) / max(1.0, float(self.image_size[0]))
+        sy = float(h) / max(1.0, float(self.image_size[1]))
+        mask = np.zeros((h, w), dtype=np.uint8)
+        for _rid, arr in self._room_polygons_np:
+            if abs(sx - 1.0) > 1e-4 or abs(sy - 1.0) > 1e-4:
+                scaled = arr.copy()
+                scaled[:, 0, 0] *= sx
+                scaled[:, 0, 1] *= sy
+                pts = np.round(scaled).astype(np.int32)
+            else:
+                pts = np.round(arr).astype(np.int32)
+            cv2.fillPoly(mask, [pts], 255)
+        return mask
 
     def pick_target(self, x: float, y: float) -> tuple[str, str | None, tuple[float, float]] | None:
         snapped = self.snap(x, y)
         if snapped is None:
             return None
-        self._ensure_rooms()
-        sx, sy = snapped
-        gh, gw = self._room_labels.shape
-        gx = min(gw - 1, max(0, int(round(sx / self._step))))
-        gy = min(gh - 1, max(0, int(round(sy / self._step))))
-        lbl = int(self._room_labels[gy, gx])
-        rid = self._label_to_room.get(lbl)
+        rid = self._room_at(snapped[0], snapped[1])
         if rid is not None:
             return ("room", rid, self._rooms[rid]["center"])
         return ("via", None, snapped)
 
     def room_contour_at(self, x: float, y: float, room: str | None = None) -> list[tuple[float, float]]:
-        """Trace the actual room contour polygon for ``room`` or containing ``(x, y)``."""
+        """Return the true game room contour polygon for ``room`` or containing ``(x, y)``."""
         self._ensure_rooms()
         if room and room in self._rooms and len(self._rooms[room]["contour"]) >= 3:
             return list(self._rooms[room]["contour"])
-        gh, gw = self._room_labels.shape
-        gx = min(gw - 1, max(0, int(round(x / self._step))))
-        gy = min(gh - 1, max(0, int(round(y / self._step))))
-        rid = self._label_to_room.get(int(self._room_labels[gy, gx]))
+        rid = self._room_at(x, y)
         if rid and len(self._rooms[rid]["contour"]) >= 3:
             return list(self._rooms[rid]["contour"])
-        # Fallback for narrow corridors: compact diamond around the point.
-        r = 30.0
-        return [
-            (max(0.0, x - r), y),
-            (x, max(0.0, y - r)),
-            (min(float(self.image_size[0] - 1), x + r), y),
-            (x, min(float(self.image_size[1] - 1), y + r)),
-        ]
+        return []
 
 
 class _ImportedStructureGraph:
@@ -319,7 +322,11 @@ class _ImportedStructureGraph:
         self.floors: dict[str, _WalkableFloor] = {}
         for fid in self.floor_order:
             row = library._maps[map_id]["floors"][fid]
-            self.floors[fid] = _WalkableFloor(row["size"], row.get("mask_cache"))
+            self.floors[fid] = _WalkableFloor(
+                row["size"],
+                row.get("mask_cache"),
+                true_rooms=row.get("true_rooms"),
+            )
         # Optional cross-floor stair transitions declared by the structure package.
         self.stairs: list[dict] = list(library._maps[map_id].get("stairs") or ())
         self.template_id = map_id
@@ -481,6 +488,7 @@ class ImportedStructureRouteLibrary:
         self.error = ""
         self._maps = {}
         self._graphs = {}
+        self._has_true_rooms = False
         self._load_from_resolver()
 
     def manifest_digest(self) -> str:
@@ -562,6 +570,36 @@ class ImportedStructureRouteLibrary:
                                         stairs_by_map[str(k)] = v
                     except (OSError, ValueError, KeyError, TypeError):
                         stairs_by_map = {}
+
+                rooms_by_map_floor: dict[tuple[str, str], dict] = {}
+                rooms_rel = interfaces.get("roomPolygons")
+                for candidate_rel in ([rooms_rel] if rooms_rel else []) + ["references/room-polygons.json"]:
+                    if rooms_by_map_floor or not candidate_rel:
+                        break
+                    try:
+                        rooms_by_map_floor = self._parse_room_polygons_doc(
+                            reader.json(candidate_rel),
+                            season=self.scope.season,
+                            mode=self.scope.runtime_mode,
+                        )
+                    except (OSError, ValueError, KeyError, TypeError):
+                        rooms_by_map_floor = {}
+                if not rooms_by_map_floor:
+                    try:
+                        import gzip as _gzip, json as _json, sys as _sys
+                        bundled_rooms = Path(getattr(_sys, "_MEIPASS", Path(__file__).resolve().parent)) / "s1_room_polygons.json.gz"
+                        if bundled_rooms.is_file():
+                            with _gzip.open(bundled_rooms, "rt", encoding="utf-8") as fh:
+                                rdoc = _json.load(fh)
+                            rooms_by_map_floor = self._parse_room_polygons_doc(
+                                rdoc,
+                                season=self.scope.season,
+                                mode=self.scope.runtime_mode,
+                            )
+                    except (OSError, ValueError, KeyError, TypeError):
+                        rooms_by_map_floor = {}
+                self._has_true_rooms = bool(rooms_by_map_floor)
+
                 version_dir = self.cache_root / f"{self.scope.season}_{self.scope.runtime_mode}_{comp_ref.manifest_sha256[:12]}"
                 version_dir.mkdir(parents=True, exist_ok=True)
                 self.root = version_dir
@@ -606,6 +644,7 @@ class ImportedStructureRouteLibrary:
                                 mask_rel=mask_rel,
                                 mask_cache=mask_cache,
                                 display_rel=display_rel,
+                                true_rooms=rooms_by_map_floor.get((mid, fid)),
                             )
                     if floor_entries:
                         self._maps[mid] = dict(name=name, floors=floor_entries, stairs=stairs_by_map.get(mid, []))
@@ -749,6 +788,31 @@ class ImportedStructureRouteLibrary:
         Image.fromarray(canvas, mode="RGBA").save(out_path)
         return out_path, (int(w), int(h)), (mask_cache if mask_cache.is_file() else None)
 
+    @staticmethod
+    def _parse_room_polygons_doc(doc, *, season: str, mode: str) -> dict[tuple[str, str], dict]:
+        """Parse ``xingtu-room-polygons-v1`` into {(map_id, floor): {width, height, rooms}}."""
+        if not isinstance(doc, dict):
+            return {}
+        maps_dict = None
+        if isinstance(doc.get("maps"), dict):
+            maps_dict = doc["maps"]
+        elif isinstance(doc.get("seasons"), dict):
+            maps_dict = (doc["seasons"].get(str(season)) or {}).get(str(mode))
+        if not isinstance(maps_dict, dict):
+            return {}
+        result: dict[tuple[str, str], dict] = {}
+        for mid, floors in maps_dict.items():
+            if not isinstance(floors, dict):
+                continue
+            for fid, fdata in floors.items():
+                if isinstance(fdata, dict) and isinstance(fdata.get("rooms"), list) and fdata["rooms"]:
+                    result[(str(mid), str(fid))] = fdata
+        return result
+
+    @property
+    def has_true_rooms(self) -> bool:
+        return bool(self._has_true_rooms)
+
     @property
     def available(self):
         return bool(self._maps)
@@ -815,7 +879,8 @@ class ImportedStructureRouteLibrary:
         if theme and theme != DEFAULT_THEME and theme in BASE_THEME_MAP:
             wf = graph.floors.get(str(floor))
             rmask = wf.room_mask_canvas((canvas.height, canvas.width)) if wf is not None else None
-            canvas = recolor_base_image(canvas, rmask, theme)
+            if rmask is not None:
+                canvas = recolor_base_image(canvas, rmask, theme)
         segments = graph.plan(points)
         markers = marker_groups(points, str(floor), per_floor=True) if point_numbers else []
         draw_route(

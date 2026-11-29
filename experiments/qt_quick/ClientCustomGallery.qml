@@ -122,6 +122,19 @@ Item {
             visible: root.editing; Layout.fillWidth: true; spacing: 10
             RoutePointNumbersSwitch {}
             Label { text: "每层从 1 开始 · 重复选点合并显示"; color: "#526785"; Layout.fillWidth: true; wrapMode: Text.WordWrap }
+            Label { visible: !!root.state.supportsTrueRooms; text: "底图配色"; color: "#526785" }
+            ComboBox {
+                objectName: "customThemeChoice"
+                visible: !!root.state.supportsTrueRooms
+                Layout.preferredWidth: 120
+                model: root.state.themes || []
+                textRole: "name"; valueRole: "id"
+                currentIndex: root.selectedIndex(root.state.themes || [], root.state.theme || "original")
+                enabled: !root.state.busy && !root.state.pendingKind && !root.state.readonly
+                ToolTip.visible: hovered; ToolTip.delay: 300
+                ToolTip.text: root.state.readonly ? "默认图库只读，复制后可切换底图配色" : "基于真实房间轮廓切换底图配色（同步到游戏浮层）"
+                onActivated: customGalleryService.setTheme(currentValue)
+            }
         }
         Label { visible: settingsService && (settingsService.loadFailed || settingsService.message.indexOf("失败") >= 0); text: settingsService ? settingsService.message : ""; color: "#b91c1c"; Layout.fillWidth: true; wrapMode: Text.WordWrap }
         RowLayout {
@@ -383,6 +396,27 @@ Item {
                                 AppButton { variant: "outline"; text: "上移"; implicitWidth: 48; implicitHeight: 28; enabled: parent.parent.index>0 && !root.state.readonly && !root.state.busy; onClicked: { root.savedPointsScrollY = points.contentY; customGalleryService.movePoint(parent.parent.index,-1) } }
                                 AppButton { variant: "outline"; text: "下移"; implicitWidth: 48; implicitHeight: 28; enabled: parent.parent.index<root.state.points.length-1 && !root.state.readonly && !root.state.busy; onClicked: { root.savedPointsScrollY = points.contentY; customGalleryService.movePoint(parent.parent.index,1) } }
                                 AppButton { variant: "danger"; text: "移除"; implicitWidth: 48; implicitHeight: 28; enabled: !root.state.readonly && !root.state.busy; onClicked: { root.savedPointsScrollY = points.contentY; customGalleryService.removePoint(parent.parent.index) } }
+                            }
+                            RowLayout {
+                                visible: !!root.state.supportsTrueRooms && !root.state.readonly && parent.modelData.kind === "room"
+                                spacing: 4
+                                Label { text: "框色"; color: "#526785"; font.pixelSize: 11 }
+                                Repeater {
+                                    model: (root.state.highlightColors || []).filter(function(item) { return !!item.value })
+                                    delegate: Button {
+                                        id: hlBtn
+                                        required property var modelData
+                                        readonly property int pointIndex: parent.parent.index
+                                        readonly property bool activeColor: (parent.parent.modelData.highlight || "") === modelData.value
+                                        implicitWidth: 22; implicitHeight: 22
+                                        hoverEnabled: true
+                                        ToolTip.visible: hovered; ToolTip.text: activeColor ? "取消房间高亮框" : ("高亮房间：" + modelData.name)
+                                        enabled: !root.state.busy && !root.state.pendingKind
+                                        contentItem: Item { Rectangle { anchors.centerIn: parent; width: 14; height: 14; radius: 4; color: hlBtn.modelData.value; border.color: "#354f75"; border.width: 1 } }
+                                        background: Rectangle { radius: 5; color: hlBtn.hovered ? "#e7effc" : "transparent"; border.color: hlBtn.activeColor ? "#2f66eb" : "transparent"; border.width: 2 }
+                                        onClicked: { root.savedPointsScrollY = points.contentY; customGalleryService.setPointHighlight(hlBtn.pointIndex, hlBtn.activeColor ? "" : hlBtn.modelData.value) }
+                                    }
+                                }
                             }
                         }
                     }

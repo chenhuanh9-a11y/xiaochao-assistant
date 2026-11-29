@@ -28,6 +28,138 @@ class UniversalStructureEliminator:
         self.catalog = catalog
         self._void_cache = OrderedDict()
         self._prep_cache = OrderedDict()
+        self._door_inventory_key = None
+        self._door_inventory = {}
+
+    def _get_door_inventory(self):
+        """Lazily index optional door anchors & passports from the package by (map_id, floor)."""
+        if self._door_inventory_key == self.catalog.resource_key:
+            return self._door_inventory
+        inventory = {}
+        side_identity = getattr(self.engine, "side_entry_identity", None)
+        if side_identity is not None:
+            # Extract per-(map_id, floor) unit scale from side_entry_identity entries when available.
+            units = {}
+            for row in getattr(side_identity, "entries", ()) or ():
+                item = row[0] if isinstance(row, (tuple, list)) and row else row
+                if isinstance(item, dict) and item.get("mapId") is not None and item.get("floor") is not None:
+                    try:
+                        unit_val = float(item.get("unit", 0.0))
+                    except (TypeError, ValueError):
+                        unit_val = 0.0
+                    if unit_val > 0:
+                        units[(str(item["mapId"]), str(item["floor"]))] = unit_val
+
+            side_doors = getattr(side_identity, "side_doors", None)
+            if isinstance(side_doors, dict):
+                for mid, door in side_doors.items():
+                    if not isinstance(door, dict):
+                        continue
+                    fl = str(door.get("floor", ""))
+                    if not fl or "boundaryCenter" not in door or door.get("outwardDirection") not in ("N", "S", "W", "E"):
+                        continue
+                    key = (str(mid), fl)
+                    entry = inventory.setdefault(key, {})
+                    entry["side_door"] = door
+                    entry["unit"] = units.get(key, float(door.get("unit", 60.0) or 60.0))
+
+            passports = getattr(side_identity, "passports", None)
+            if isinstance(passports, (list, tuple)):
+                for passport in passports:
+                    if not isinstance(passport, dict):
+                        continue
+                    mid = passport.get("mapId")
+                    fl = passport.get("floor")
+                    center = passport.get("center")
+                    if mid is None or fl is None or not isinstance(center, (list, tuple)) or len(center) != 2:
+                        continue
+                    key = (str(mid), str(fl))
+                    entry = inventory.setdefault(key, {})
+                    entry.setdefault("passports", []).append(passport)
+                    if "unit" not in entry:
+                        try:
+                            p_unit = float(passport.get("unit", 0.0))
+                        except (TypeError, ValueError):
+                            p_unit = 0.0
+                        entry["unit"] = p_unit if p_unit > 0 else units.get(key, 60.0)
+
+        self._door_inventory_key = self.catalog.resource_key
+        self._door_inventory = inventory
+        return inventory
+
+    def _observe_live_door(self, frame, context, ids, floor):
+        """Optionally detect a single reliable door icon on the current frame.
+
+        Returns None (graceful fallback to pure wall+interior check) whenever:
+        - The package provides no door metadata for any candidate on this floor,
+        - No door icon detector is available, or
+        - No single reliable door icon + local wall direction is observed.
+        """
+        inventory = self._get_door_inventory()
+        fl = str(floor)
+        if not any((str(mid), fl) in inventory for mid in ids):
+            return None
+        side_identity = getattr(self.engine, "side_entry_identity", None)
+        observe_fn = getattr(side_identity, "_entry_observations", None)
+        if not callable(observe_fn):
+            return None
+        try:
+            observations = observe_fn(frame, context=context)
+        except Exception:
+            return None
+        if not observations:
+            return None
+        from side_entry_geometry import observed_side_boundary
+        observed = observed_side_boundary(observations)
+        if observed is None:
+            return None
+        # Attach icon center from the matching reliable observation for passport checks.
+        icon_center = None
+        for obs in observations:
+            direction = obs.get("direction") or {}
+            if obs.get("reliable") and direction.get("reliable") and direction.get("localRectangleAccepted"):
+                icon = obs.get("icon") or {}
+                if isinstance(icon.get("center"), (list, tuple)) and len(icon["center"]) == 2:
+                    icon_center = [float(icon["center"][0]), float(icon["center"][1])]
+                    break
+        result = dict(observed)
+        if icon_center is not None:
+            result["iconCenter"] = icon_center
+        else:
+            result["iconCenter"] = list(observed["center"])
+        return result
+
+    @staticmethod
+    def _door_matches(door_spec, observed_door, scale, translation):
+        """Return True if pose is compatible with optional package door metadata."""
+        if not door_spec or not observed_door:
+            return True
+        from side_entry_geometry import boundary_matches
+
+        s = float(scale)
+        t = np.asarray(translation, dtype=np.float64)
+        unit = float(door_spec.get("unit", 60.0) or 60.0)
+
+        side_door = door_spec.get("side_door")
+        if side_door is not None:
+            return bool(boundary_matches(side_door, observed_door, s, t, unit))
+
+        passports = door_spec.get("passports")
+        if passports:
+            obs_dir = observed_door.get("direction")
+            obs_center = np.asarray(observed_door.get("iconCenter", observed_door["center"]), dtype=np.float64)
+            for p in passports:
+                p_unit = float(p.get("unit", unit) or unit)
+                if p.get("directionKnown") and p.get("outwardDirections"):
+                    if obs_dir not in p["outwardDirections"]:
+                        continue
+                p_center = np.asarray(p["center"], dtype=np.float64)
+                dist = float(np.linalg.norm(s * p_center + t - obs_center))
+                if dist <= max(10.0, s * p_unit * 0.35):
+                    return True
+            return False
+
+        return True
 
     def _prepared(self, map_id, floor, ref):
         """Compact per-eliminator cache avoiding 4-slot global cache thrashing."""
@@ -73,7 +205,8 @@ class UniversalStructureEliminator:
         return entry
 
     @staticmethod
-    def _evaluate_pose(prepared, void_entry, wall_points, interior_points, scale, translation):
+    def _evaluate_pose(prepared, void_entry, wall_points, interior_points, scale, translation, *,
+                       door_spec=None, observed_door=None):
         """Return (compatible, wall_bad_count, wall_span, interior_bad_count, kind)."""
         from s1_common_coordinate_filter import CommonCoordinateFilter
         from structure_observation import has_interior_contradiction
@@ -112,12 +245,20 @@ class UniversalStructureEliminator:
             interior_bad = interior_points[vdist > 16.0]
             interior_contradicted = has_interior_contradiction(interior_bad, min_points=16, min_span_px=28)
 
-        compatible = (not wall_contradicted) and (not interior_contradicted)
+        # 3. Optional door-anchor / passport check: only when package provides door
+        # metadata for this (map, floor) and a single reliable live door was observed.
+        door_contradicted = False
+        if (not wall_contradicted) and (not interior_contradicted) and door_spec is not None and observed_door is not None:
+            if not UniversalStructureEliminator._door_matches(door_spec, observed_door, s, (tx, ty)):
+                door_contradicted = True
+
+        compatible = (not wall_contradicted) and (not interior_contradicted) and (not door_contradicted)
         kind = (
             "none" if compatible
             else "wall+interior" if (wall_contradicted and interior_contradicted)
             else "wall" if wall_contradicted
-            else "interior"
+            else "interior" if interior_contradicted
+            else "door"
         )
         return compatible, int(len(wall_bad)), wall_span, int(len(interior_bad)), kind
 
@@ -153,8 +294,11 @@ class UniversalStructureEliminator:
         return _distinct(refined, minimum=10.0, maximum=3)
 
     def _evaluate_pool(self, frame, context, ids, floor, wall_points, interior_points,
-                       coarse, points, *, scale_hint, cancelled):
+                       coarse, points, *, scale_hint, cancelled, observed_door=None):
         compatible, contradicted, checks = [], [], []
+        struct_compatible, struct_contradicted, struct_checks = [], [], []
+        door_inventory = self._get_door_inventory() if observed_door is not None else {}
+        fl = str(floor)
         for mid in ids:
             if cancelled():
                 return None
@@ -175,8 +319,7 @@ class UniversalStructureEliminator:
                 # No candidate pose could be seeded on this frame/floor (e.g. tiny
                 # newly revealed room on Floor 2). Lack of a pose seed is UNKNOWN,
                 # never an explicit structural contradiction that resets the pool.
-                compatible.append(mid)
-                checks.append(dict(
+                entry_check = dict(
                     mapId=mid,
                     unavoidableMissCount=0,
                     sampleCount=len(wall_points),
@@ -185,19 +328,37 @@ class UniversalStructureEliminator:
                     interiorSampleCount=len(interior_points),
                     contradictionKind="no-pose-unknown",
                     explicitContradiction=False,
-                ))
+                )
+                compatible.append(mid)
+                checks.append(entry_check)
+                struct_compatible.append(mid)
+                struct_checks.append(dict(entry_check))
                 continue
+            door_spec = door_inventory.get((str(mid), fl)) if observed_door is not None else None
             best_ok = False
             best_stats = (len(wall_points), np.zeros(2), len(interior_points), "wall")
+            struct_ok = False
+            struct_stats = (len(wall_points), np.zeros(2), len(interior_points), "wall")
             for _, s, t in poses:
                 ok, wb, wspan, ib, kind = self._evaluate_pose(
-                    prepared, void_entry, wall_points, interior_points, s, t
+                    prepared, void_entry, wall_points, interior_points, s, t,
+                    door_spec=door_spec, observed_door=observed_door,
                 )
+                # Track structure-only compatibility for safe fallback if live door icon is noisy.
+                if ok or kind == "door":
+                    if not struct_ok:
+                        struct_ok = True
+                        struct_stats = (wb, wspan, ib, "none")
+                elif not struct_ok and (wb + ib) < (struct_stats[0] + struct_stats[2]):
+                    struct_stats = (wb, wspan, ib, kind)
+
                 if ok:
                     best_ok = True
                     best_stats = (wb, wspan, ib, "none")
                     break
-                if (wb + ib) < (best_stats[0] + best_stats[2]):
+                if kind == "door" and best_stats[3] != "door":
+                    best_stats = (wb, wspan, ib, "door")
+                elif best_stats[3] != "door" and (wb + ib) < (best_stats[0] + best_stats[2]):
                     best_stats = (wb, wspan, ib, kind)
             if best_ok:
                 compatible.append(mid)
@@ -213,7 +374,26 @@ class UniversalStructureEliminator:
                 contradictionKind=best_stats[3],
                 explicitContradiction=not best_ok,
             ))
-        return compatible, contradicted, checks
+            if struct_ok:
+                struct_compatible.append(mid)
+            else:
+                struct_contradicted.append(mid)
+            struct_checks.append(dict(
+                mapId=mid,
+                unavoidableMissCount=int(struct_stats[0]),
+                sampleCount=len(wall_points),
+                unavoidableSpanPx=struct_stats[1].tolist(),
+                interiorViolationCount=int(struct_stats[2]),
+                interiorSampleCount=len(interior_points),
+                contradictionKind=struct_stats[3],
+                explicitContradiction=not struct_ok,
+            ))
+
+        # Safety witness fallback: if door check eliminated every structurally compatible
+        # candidate (e.g. noisy/false door icon detection), fall back to pure wall+interior.
+        if observed_door is not None and not compatible and struct_compatible:
+            return struct_compatible, struct_contradicted, struct_checks, True
+        return compatible, contradicted, checks, False
 
     def prepare(self, frame, pool_ids, floor, *, cancelled, stage=None, scale_hint=None):
         """Evaluate every remaining pool map via dual-sided wall + interior checks."""
@@ -291,27 +471,34 @@ class UniversalStructureEliminator:
 
             cmp_started = time.perf_counter()
             stage("compare", "started", 0.0)
+            observed_door = self._observe_live_door(frame, ctx, ids, str(floor))
+            if cancelled():
+                stage("compare", "cancelled", (time.perf_counter() - cmp_started) * 1000)
+                return fail("coordinate-work-obsolete", observationMs=obs_ms)
+
             use_hint = scale_hint if (isinstance(scale_hint, (int, float)) and 0.03 <= float(scale_hint) <= 6.0) else None
             outcome = self._evaluate_pool(
                 frame, ctx, ids, str(floor), wall_points, interior_points,
                 coarse, points, scale_hint=use_hint, cancelled=cancelled,
+                observed_door=observed_door,
             )
             if outcome is None or cancelled():
                 stage("compare", "cancelled", (time.perf_counter() - cmp_started) * 1000)
                 return fail("coordinate-work-obsolete", observationMs=obs_ms)
 
-            compatible, contradicted, checks = outcome
+            compatible, contradicted, checks, door_fallback = outcome
             # Zoom-safety fallback: if a hinted scale produced zero compatible maps,
             # retry across the full scale range before deciding anything.
             if not compatible and use_hint is not None:
                 outcome = self._evaluate_pool(
                     frame, ctx, ids, str(floor), wall_points, interior_points,
                     coarse, points, scale_hint=None, cancelled=cancelled,
+                    observed_door=observed_door,
                 )
                 if outcome is None or cancelled():
                     stage("compare", "cancelled", (time.perf_counter() - cmp_started) * 1000)
                     return fail("coordinate-work-obsolete", observationMs=obs_ms)
-                compatible, contradicted, checks = outcome
+                compatible, contradicted, checks, door_fallback = outcome
 
             cmp_ms = (time.perf_counter() - cmp_started) * 1000
             stage("compare", "finished", cmp_ms)
@@ -331,6 +518,7 @@ class UniversalStructureEliminator:
                     elapsedMs=cmp_ms,
                 )
 
+            door_eliminated = sum(1 for c in checks if c.get("contradictionKind") == "door")
             return dict(
                 schemaVersion=1,
                 mode=self.catalog.mode,
@@ -353,6 +541,10 @@ class UniversalStructureEliminator:
                     basis="universal-dual-sided-structure",
                     scaleHintUsed=use_hint is not None,
                     perCandidateFreeFit=True,
+                    doorCheckUsed=bool(observed_door is not None and not door_fallback),
+                    doorObservedDirection=observed_door.get("direction") if observed_door else None,
+                    doorEliminatedCount=int(door_eliminated),
+                    doorFallback=bool(door_fallback),
                 ),
                 candidateChecks=checks,
                 reason="universal-dual-sided-structure-elimination",

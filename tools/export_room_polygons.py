@@ -1,0 +1,266 @@
+"""Export true game room polygons from source map configs & floor geometry.
+
+Reads a season's source directory (``source/map-configs.json`` + per-map
+``maps/<mode>/<mapId>/<floor>/geometry.json`` & ``structure.png``) and extracts
+exact walkable room polygons for every non-corridor room (``room_type != 0``).
+
+Output schema: ``xingtu-room-polygons-v1`` (optionally gzip-compressed).
+"""
+from __future__ import annotations
+
+import argparse
+import gzip
+import json
+from pathlib import Path
+
+import cv2
+import numpy as np
+from PIL import Image
+
+
+SCHEMA = "xingtu-room-polygons-v1"
+
+
+def _rotate_xz(vx: int, vz: int, steps: int) -> tuple[int, int]:
+    """Rotate local voxel offset (vx, vz) by ``steps * 90`` degrees around Y."""
+    s = int(steps) % 4
+    if s == 0:
+        return vx, vz
+    if s == 1:
+        return vz, -vx
+    if s == 2:
+        return -vx, -vz
+    return -vz, vx
+
+
+def _voxel_mask_for_placement(
+    placement: dict,
+    layout_entry: list | None,
+    rdef: dict,
+    geo: dict,
+    structure_mask: np.ndarray,
+) -> np.ndarray:
+    """Build a uint8 binary mask (255 inside room) on the floor image canvas."""
+    h, w = structure_mask.shape[:2]
+    b = geo["boundsNativeArt"]
+    scale = float(geo["pixelsPerVoxel"]) / float(geo["nativeArtPixelsPerVoxel"])
+
+    # Placement bounding box in floor image pixel coordinates.
+    px0 = max(0, int(round((placement["x"] - b["minX"]) * scale)))
+    py0 = max(0, int(round((placement["y"] - b["minY"]) * scale)))
+    px1 = min(w, int(round((placement["x"] + placement["W"] - b["minX"]) * scale)))
+    py1 = min(h, int(round((placement["y"] + placement["H"] - b["minY"]) * scale)))
+    if px1 <= px0 or py1 <= py0:
+        return np.zeros((h, w), dtype=np.uint8)
+
+    roi_mask = np.zeros((h, w), dtype=np.uint8)
+    # Try exact per-voxel footprint first so L-shaped / concave rooms never bleed into neighbors.
+    voxels = rdef.get("room_voxels") or ()
+    used_voxels = False
+    if layout_entry and len(layout_entry) >= 3 and voxels:
+        ppv = float(geo["pixelsPerVoxel"])
+        M = geo.get("imageToMapPlaneXZ")
+        source_height = geo.get("sourceHeight")
+        origin = layout_entry[1]
+        steps = int(layout_entry[2])
+        if isinstance(M, list) and len(M) >= 2 and isinstance(origin, list) and len(origin) == 3:
+            ox, oy, oz = int(origin[0]), int(origin[1]), int(origin[2])
+            mx = float(M[0][2])
+            mz = float(M[1][2])
+            # Determine which rotation convention aligns with placement rect (px0..px1, py0..py1).
+            best_boxes = []
+            best_iou = -1.0
+            for sign in (1, -1):
+                boxes = []
+                for lv in voxels:
+                    rx, rz = _rotate_xz(int(lv[0]), int(lv[2]), steps * sign)
+                    wy = oy + int(lv[1])
+                    if source_height is not None and wy != int(source_height):
+                        continue
+                    wx = ox + rx
+                    wz = oz + rz
+                    # World voxel [wx, wx+1] x [wz, wz+1] -> image px
+                    vx0 = int(round(wx * ppv - mx))
+                    vx1 = int(round((wx + 1) * ppv - mx))
+                    vy0 = int(round(mz - (wz + 1) * ppv))
+                    vy1 = int(round(mz - wz * ppv))
+                    if vx0 > vx1:
+                        vx0, vx1 = vx1, vx0
+                    if vy0 > vy1:
+                        vy0, vy1 = vy1, vy0
+                    boxes.append((max(0, vx0), max(0, vy0), min(w, vx1), min(h, vy1)))
+                if not boxes:
+                    continue
+                bx0 = min(t[0] for t in boxes)
+                by0 = min(t[1] for t in boxes)
+                bx1 = max(t[2] for t in boxes)
+                by1 = max(t[3] for t in boxes)
+                ix0, iy0 = max(bx0, px0), max(by0, py0)
+                ix1, iy1 = min(bx1, px1), min(by1, py1)
+                inter = max(0, ix1 - ix0) * max(0, iy1 - iy0)
+                union = max(1, (bx1 - bx0) * (by1 - by0) + (px1 - px0) * (py1 - py0) - inter)
+                iou = inter / float(union)
+                if iou > best_iou:
+                    best_iou = iou
+                    best_boxes = boxes
+            if best_iou >= 0.85 and best_boxes:
+                for vx0, vy0, vx1, vy1 in best_boxes:
+                    roi_mask[vy0:vy1, vx0:vx1] = 255
+                used_voxels = True
+
+    if not used_voxels:
+        roi_mask[py0:py1, px0:px1] = 255
+
+    # Intersect with actual walkable structure mask so polygons hug real walls.
+    return cv2.bitwise_and(roi_mask, structure_mask)
+
+
+def _extract_floor_rooms(
+    floor_dir: Path,
+    layout_rooms: list | None,
+    room_defs: dict,
+) -> dict | None:
+    geo_path = floor_dir / "geometry.json"
+    struct_path = floor_dir / "structure.png"
+    if not geo_path.is_file() or not struct_path.is_file():
+        return None
+    geo = json.loads(geo_path.read_text(encoding="utf-8"))
+    structure_mask = (np.asarray(Image.open(struct_path).convert("L")) > 127).astype(np.uint8) * 255
+    h, w = structure_mask.shape[:2]
+
+    rooms = []
+    for p in geo.get("placements", ()):
+        cfg_id = str(p.get("roomConfigId", ""))
+        rdef = room_defs.get(cfg_id)
+        if not isinstance(rdef, dict):
+            continue
+        room_type = int(rdef.get("room_type", 0))
+        # room_type == 0 are corridors; skip them so only real rooms are highlighted/recolored.
+        if room_type == 0:
+            continue
+        ridx = int(p.get("roomIndex", len(rooms)))
+        layout_entry = (
+            layout_rooms[ridx]
+            if isinstance(layout_rooms, list) and 0 <= ridx < len(layout_rooms)
+            else None
+        )
+        rmask = _voxel_mask_for_placement(p, layout_entry, rdef, geo, structure_mask)
+        # Clean tiny 1-2px door-lip slivers while keeping room footprint intact.
+        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+        cleaned = cv2.morphologyEx(rmask, cv2.MORPH_OPEN, kernel)
+        contours, _ = cv2.findContours(cleaned, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not contours:
+            contours, _ = cv2.findContours(rmask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not contours:
+            continue
+        largest = max(contours, key=cv2.contourArea)
+        area = float(cv2.contourArea(largest))
+        if area < 400.0:
+            continue
+        peri = cv2.arcLength(largest, True)
+        approx = cv2.approxPolyDP(largest, max(2.0, 0.008 * peri), True)
+        poly = [[int(pt[0][0]), int(pt[0][1])] for pt in approx]
+        if len(poly) < 3:
+            continue
+        moments = cv2.moments(largest)
+        if moments["m00"] > 0:
+            cx = int(round(moments["m10"] / moments["m00"]))
+            cy = int(round(moments["m01"] / moments["m00"]))
+        else:
+            xs = [pt[0] for pt in poly]
+            ys = [pt[1] for pt in poly]
+            cx = int(round(sum(xs) / len(xs)))
+            cy = int(round(sum(ys) / len(ys)))
+        rooms.append(
+            dict(
+                id=f"r-{ridx}",
+                roomConfigId=int(cfg_id) if cfg_id.isdigit() else cfg_id,
+                roomType=room_type,
+                name=str(rdef.get("annotation") or ""),
+                center=[cx, cy],
+                polygon=poly,
+            )
+        )
+    return dict(
+        floor=str(geo.get("gameFloor", "")),
+        width=int(w),
+        height=int(h),
+        rooms=rooms,
+    )
+
+
+def build_season_room_polygons(source_root: Path, *, season: str = "s1", modes=("nightmare", "difficult")) -> dict:
+    cfg = json.loads((source_root / "source" / "map-configs.json").read_text(encoding="utf-8"))
+    layouts = cfg.get("layouts", {})
+    room_defs = cfg.get("roomDefinitions", {})
+    seasons_out: dict[str, dict] = {season: {}}
+
+    for mode in modes:
+        mode_dir = source_root / "maps" / mode
+        if not mode_dir.is_dir():
+            continue
+        mode_maps: dict[str, dict] = {}
+        for map_dir in sorted(mode_dir.iterdir()):
+            if not map_dir.is_dir():
+                continue
+            mid = map_dir.name
+            layout_rooms = (layouts.get(mid) or {}).get("room_data")
+            floors_out: dict[str, dict] = {}
+            for floor_dir in sorted(map_dir.iterdir()):
+                if not floor_dir.is_dir():
+                    continue
+                floor_data = _extract_floor_rooms(floor_dir, layout_rooms, room_defs)
+                if floor_data and floor_data["floor"]:
+                    floors_out[floor_data["floor"]] = dict(
+                        width=floor_data["width"],
+                        height=floor_data["height"],
+                        rooms=floor_data["rooms"],
+                    )
+            if floors_out:
+                mode_maps[mid] = floors_out
+        seasons_out[season][mode] = mode_maps
+
+    return dict(
+        schema=SCHEMA,
+        sourceVersion=str(cfg.get("sourceVersion") or ""),
+        seasons=seasons_out,
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Export true game room polygons.")
+    parser.add_argument("--source", required=True, help="Path to season source directory (e.g. 星图-S1地图资料-*)")
+    parser.add_argument("--season", default="s1")
+    parser.add_argument("--output", required=True, help="Output .json or .json.gz path")
+    args = parser.parse_args()
+
+    doc = build_season_room_polygons(Path(args.source), season=args.season)
+    raw = json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    out_path = Path(args.output)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if out_path.suffix == ".gz":
+        with gzip.open(out_path, "wb", compresslevel=9) as fh:
+            fh.write(raw)
+    else:
+        out_path.write_bytes(raw)
+
+    total_maps = sum(len(m) for m in doc["seasons"][args.season].values())
+    total_floors = sum(
+        len(fls)
+        for m in doc["seasons"][args.season].values()
+        for fls in m.values()
+    )
+    total_rooms = sum(
+        len(fd["rooms"])
+        for m in doc["seasons"][args.season].values()
+        for fls in m.values()
+        for fd in fls.values()
+    )
+    print(
+        f"Exported {args.season}: {total_maps} maps, {total_floors} floors, {total_rooms} true rooms -> "
+        f"{out_path} ({out_path.stat().st_size:,} bytes, raw {len(raw):,} bytes)"
+    )
+
+
+if __name__ == "__main__":
+    main()
