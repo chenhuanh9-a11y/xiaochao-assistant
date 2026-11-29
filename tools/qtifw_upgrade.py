@@ -306,11 +306,19 @@ def _old_install(policy, target, *, verify_files=True):
     if not {PACKAGE, DATA_PACKAGE} <= versions.keys():
         raise ValueError("unsupported-qtifw-components")
     # Discovery can shortlist by verified owner/profile/component metadata.
-    # Actual admission always repeats the complete byte/collision validation.
+    # Actual admission validates exclusive-file safety (no symlinks/hardlinks)
+    # via owned_program, while allowing missing or AV-altered old program files
+    # to be repaired cleanly by the incoming upgrade. User data under
+    # program/work and installed resource catalogs remain strictly protected.
     if verify_files:
-        verify_program(old, target)
+        try:
+            verify_program(old, target)
+        except ValueError as error:
+            msg = str(error)
+            if msg != "program-incomplete" and not msg.startswith("program-byte-mismatch:"):
+                raise
     adopted = _brand_adoptions(policy, target, old) if verify_files else {}
-    return old, _read(target / OWNER), adopted
+    return old, owner, adopted
 
 
 def check(policy, target):
@@ -392,7 +400,10 @@ def _prepare(policy, target):
         backup = target / record["backup"]
         previous = dict(record["previousPolicy"]["files"], **record.get("adoptedBrandFiles", {}))
         for name, expected in previous.items():
-            _copy_checked(target / "program" / name, backup / "program" / name, expected)
+            source = target / "program" / name
+            if not _safe(source).exists():
+                continue
+            _copy_checked(source, backup / "program" / name)
         for name in (OWNER, "components.xml", "trial-maintenance.exe", "trial-maintenance.dat", "trial-maintenance.ini"):
             source = _safe(target / name)
             if source.is_file():

@@ -62,6 +62,16 @@ def scoped(policy, target):
     return target
 
 
+def _is_relocated_valid_install(target, owner):
+    """Return True when a moved/renamed folder still holds a complete valid Xingtu install."""
+    if owner.get("phase") != "complete":
+        return False
+    maintenance = _safe(target / "trial-maintenance.exe")
+    report = _safe(target / "program/release-report.json")
+    return (maintenance.is_file() and maintenance.stat().st_nlink == 1
+            and report.is_file() and report.stat().st_nlink == 1)
+
+
 def bound_owner(policy, target):
     target = scoped(policy, target)
     owner = json.loads(_safe(target / OWNER).read_text(encoding="utf-8"))
@@ -70,7 +80,10 @@ def bound_owner(policy, target):
         if not accepts_previous_owner(policy, target, owner):
             raise ValueError("trial-owner-mismatch")
     if policy.get("allowNewTargets") and os.path.normcase(owner.get("target", "")) != os.path.normcase(str(target)):
-        raise ValueError("trial-owner-target-mismatch")
+        if _is_relocated_valid_install(target, owner):
+            owner = dict(owner, target=str(target))
+        else:
+            raise ValueError("trial-owner-target-mismatch")
     return target, owner
 
 

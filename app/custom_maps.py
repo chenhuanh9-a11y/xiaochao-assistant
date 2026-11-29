@@ -643,6 +643,25 @@ def recolor_base_image(image: Image.Image, room_mask: np.ndarray | None, theme_i
             rgba[:, :, ch][in_room] = np.clip(room_rgb[ch] * shade[in_room], 0, 255).astype(np.uint8)
         if np.any(in_hall):
             rgba[:, :, ch][in_hall] = np.clip(hall_rgb[ch] * shade[in_hall], 0, 255).astype(np.uint8)
+
+    # Subtle crisp 2px outline around rooms and walkable corridors so room/hall
+    # boundaries read cleanly without looking like thick route highlights.
+    k3 = np.ones((3, 3), dtype=np.uint8)
+    vis_u8 = visible.astype(np.uint8)
+    outer_edge = (vis_u8 - cv2.erode(vis_u8, k3, iterations=1)) > 0
+    rm_u8 = ((rm > 0) & visible).astype(np.uint8)
+    room_edge = (rm_u8 - cv2.erode(rm_u8, k3, iterations=1)) > 0
+    stroke_mask = (outer_edge | room_edge) & recolorable
+    if np.any(stroke_mask):
+        # Light outline on dark themes, dark charcoal outline on bright themes.
+        avg_hall_lum = (0.299 * hall_rgb[0] + 0.587 * hall_rgb[1] + 0.114 * hall_rgb[2]) / 255.0
+        stroke_rgb = (224, 234, 248) if avg_hall_lum < 0.36 else (26, 36, 50)
+        blend = 0.72
+        for ch in range(3):
+            base_vals = rgba[:, :, ch][stroke_mask].astype(np.float32)
+            rgba[:, :, ch][stroke_mask] = np.clip(
+                base_vals * (1.0 - blend) + stroke_rgb[ch] * blend, 0, 255
+            ).astype(np.uint8)
     return Image.fromarray(rgba, "RGBA")
 
 

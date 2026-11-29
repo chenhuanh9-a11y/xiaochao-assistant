@@ -85,6 +85,12 @@ class TrueRoomPolygonsTests(unittest.TestCase):
         # Room is now bluish (B > R) and brighter than corridor
         self.assertGreater(int(recolored[30, 15, 2]), int(recolored[30, 15, 0]))
         self.assertGreater(int(recolored[30, 15, 2]), int(recolored[30, 45, 2]))
+        # Room boundary pixel (x=29) gets a subtle dark outline on bright theme
+        self.assertLess(int(recolored[30, 29, 2]), int(recolored[30, 15, 2]) - 30)
+
+        # Dark theme gets a subtle light outline along the room boundary
+        dark = np.asarray(recolor_base_image(img, rmask, "dark-slate"))
+        self.assertGreater(int(dark[30, 29, 2]), int(dark[30, 15, 2]) + 30)
 
     def test_parse_single_package_maps_schema(self):
         doc = {

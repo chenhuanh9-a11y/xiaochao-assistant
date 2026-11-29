@@ -1588,16 +1588,37 @@ class LiveRuntime:
                 steady_key = (str(map_id), str(floor_in), tuple(frame_in.shape[:2]), steady_sig)
                 with self._lock:
                     entry = self._s1_steady_scales.get(steady_key)
-                    if (entry is None or entry.get("scope") != preference_scope
-                            or entry.get("resource_key") != catalog.resource_key):
-                        return None
-                    scale_val = entry["scale"]
-                    offset_val = entry.get("offset")
-                    if offset_val is None:
+                    if (entry is not None and entry.get("scope") == preference_scope
+                            and entry.get("resource_key") == catalog.resource_key):
+                        scale_val = entry["scale"]
+                        offset_val = entry.get("offset")
+                        if offset_val is None:
+                            prior_mat = pose_priors.get((str(map_id), str(floor_in)))
+                            if prior_mat is not None:
+                                offset_val = (float(prior_mat[0, 2]), float(prior_mat[1, 2]))
+                        coverage_val = copy.deepcopy(entry.get("coverage"))
+                    else:
+                        # Cross-floor entry (e.g. descending to S1 Floor -3 where only a tiny
+                        # stairwell room is visible): inherit verified scale from the cross-floor
+                        # pose prior or another verified floor of the same map & window, while
+                        # requiring full current-frame translation search & strict verification.
+                        scale_val = None
+                        offset_val = None
+                        coverage_val = None
                         prior_mat = pose_priors.get((str(map_id), str(floor_in)))
                         if prior_mat is not None:
+                            scale_val = float(prior_mat[0, 0])
                             offset_val = (float(prior_mat[0, 2]), float(prior_mat[1, 2]))
-                    coverage_val = copy.deepcopy(entry.get("coverage"))
+                        else:
+                            for (k_mid, _k_fl, k_shape, k_sig), k_entry in self._s1_steady_scales.items():
+                                if (k_mid == str(map_id) and k_shape == tuple(frame_in.shape[:2])
+                                        and k_sig == steady_sig
+                                        and k_entry.get("scope") == preference_scope
+                                        and k_entry.get("resource_key") == catalog.resource_key):
+                                    scale_val = k_entry["scale"]
+                                    break
+                        if scale_val is None or not (0.2 <= float(scale_val) <= 4.0):
+                            return None
                 reference = host._shared_structure_reference("shared-structure", map_id, floor_in)
                 if reference is None:
                     return None

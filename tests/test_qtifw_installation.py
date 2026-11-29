@@ -62,12 +62,11 @@ class InstallationDiscoveryTests(unittest.TestCase):
             self.assertEqual(result["target"], second["InstallLocation"])
             self.assertEqual(result["selection"], "running-production-installation")
 
-    def test_changed_program_bytes_are_reported_instead_of_adopted(self):
-        (self.target / "program/星图.exe").write_bytes(b"user replacement")
+    def test_changed_program_bytes_are_admitted_for_repair_upgrade(self):
+        (self.target / "program/星图.exe").write_bytes(b"av modified")
         result = discovery.discover(self.policy, rows=[self.row])
-        self.assertEqual(result["mode"], "select")
-        self.assertIn("program-byte-mismatch", result["rejected"][0]["reason"])
-        self.assertEqual((self.target / "program/星图.exe").read_bytes(), b"user replacement")
+        self.assertEqual(result["mode"], "update")
+        self.assertEqual(result["target"], str(self.target))
 
     def test_registry_location_and_maintenance_command_must_agree(self):
         result = discovery.discover(self.policy, rows=[dict(self.row, UninstallString='"C:/download/Setup.exe" --start-uninstaller')])

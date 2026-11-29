@@ -740,15 +740,22 @@ class UpgradeTests(unittest.TestCase):
             upgrade.check(self.policy, self.target)
         self.assertFalse((self.program/upgrade.PENDING).exists())
 
-    def test_modified_owned_program_rejects_before_pending_or_backup(self):
-        write(self.program/"星图.exe", b"changed")
-        with self.assertRaisesRegex(ValueError, "program-byte-mismatch"):
-            upgrade.check(self.policy, self.target)
-        self.assertFalse((self.target/"recovery-files").exists())
+    def test_modified_owned_program_allows_repair_upgrade_and_preserves_user_data(self):
+        write(self.program/"星图.exe", b"changed-by-av")
+        result = upgrade.check(self.policy, self.target)
+        self.assertEqual(result["mode"], "update")
+        record = self.prepare()
+        self.assertEqual(record["stage"], "prepared")
+        self.assertEqual((self.program/"assets/custom-maps/route.json").read_bytes(), b"user-route")
 
-    def test_copied_owner_cannot_adopt_another_root(self):
+    def test_relocated_valid_install_allows_upgrade_while_incomplete_copy_rejects(self):
         self.owner["target"] = str(Path(self.temporary.name)/"elsewhere")
         helper.write_owner(self.target, self.owner)
+        # Complete valid Xingtu install moved/renamed by user is admitted for upgrade.
+        result = upgrade.check(self.policy, self.target)
+        self.assertEqual(result["mode"], "update")
+        # Incomplete/forged directory missing trial-maintenance.exe is still rejected.
+        (self.target/"trial-maintenance.exe").unlink()
         with self.assertRaisesRegex(ValueError, "owner-target-mismatch"):
             upgrade.check(self.policy, self.target)
 
@@ -834,15 +841,15 @@ class UpgradeTests(unittest.TestCase):
                     native.assert_not_called()
                 self.assertEqual(collision.read_bytes(), b"arrived-after-backup-user-file")
 
-    def test_pre_native_retry_revalidates_old_owned_bytes(self):
+    def test_pre_native_retry_allows_av_modified_old_owned_bytes_to_repair(self):
         record = self.prepare()
         write(self.program/"星图.exe", b"changed-after-backup")
         for stage in ("backing-up", "prepared"):
             with self.subTest(stage=stage):
                 record["stage"] = stage
                 upgrade._write(self.program/upgrade.PENDING, record)
-                with self.assertRaisesRegex(ValueError, "program-byte-mismatch"):
-                    upgrade.check(self.policy, self.target)
+                result = upgrade.check(self.policy, self.target)
+                self.assertEqual(result["mode"], "update")
 
     def test_pending_blocks_actual_resource_ready_and_startup_base_repair(self):
         self.prepare()

@@ -19,14 +19,22 @@ Component.prototype.beginInstallation = function() {
 function locationProblem(result) {
     var reason = "";
     try { reason = JSON.parse(result[0]).reason || ""; } catch (error) {}
-    if (reason === "use-existing-maintenance-tool")
-        return "这里已经安装了本试用版，请使用其维护工具，或选择另一个新文件夹。";
-    if (reason.indexOf("owner") >= 0 || reason.indexOf("collision") >= 0 ||
-            reason === "install-directory-not-empty" || reason.indexOf("existing-installation") >= 0 ||
-            reason.indexOf("legacy-inno") >= 0)
-        return "这个位置已有安装或其他文件，请选择一个新的空文件夹。原有文件不会被覆盖。";
+    if (reason === "legacy-inno-migration-required")
+        return "这里安装的是旧版安装器版本的星图，请先在系统「应用和功能」中卸载旧版后再安装，或换一个新的空文件夹。";
+    if (reason === "use-existing-maintenance-tool" || reason === "different-same-version-installation")
+        return "这里已经安装了相同版本或更新版本的星图；如需修复请运行该目录下的维护工具，或换一个新的空文件夹。";
+    if (reason === "unsupported-upgrade-source")
+        return "这里的星图版本高于当前安装包，或来源不兼容，无法直接覆盖升级；请选择一个新的空文件夹。";
+    if (reason === "inside-existing-installation")
+        return "不能安装到已有星图目录的子文件夹内，请选择原星图根目录（覆盖升级）或换一个新的空文件夹。";
+    if (reason === "install-directory-not-empty" || reason.indexOf("collision") >= 0)
+        return "这个文件夹里已有其他非星图文件，为避免误删原有数据，请选择星图安装根目录或新建一个空文件夹。";
+    if (reason.indexOf("owner") >= 0 || reason.indexOf("existing-installation") >= 0)
+        return "这里的星图安装记录不完整或已损坏，无法直接覆盖，请选择一个新的空文件夹重新安装。";
     if (reason.indexOf("linked") >= 0)
         return "这个位置包含文件夹链接，请选择本机磁盘上的普通文件夹。";
+    if (reason === "system-or-network-directory-not-supported")
+        return "不支持安装到系统目录或网络共享目录，请选择本机磁盘上的普通文件夹。";
     return "这个位置暂时无法用于安装。请选一个本机磁盘上的新文件夹，并确认有写入权限。";
 }
 
