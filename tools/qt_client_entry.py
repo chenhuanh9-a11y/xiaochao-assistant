@@ -1,6 +1,13 @@
 """Qt-free failure boundary, active before loading client or native dependencies."""
+import os
 from pathlib import Path
 import sys
+
+# Cap OpenBLAS/OMP thread pools before NumPy loads; on high-core Windows CPUs
+# the default reserves ~32 MiB private commit + 1 thread per core (~600+ MiB).
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "2")
+os.environ.setdefault("OMP_NUM_THREADS", "2")
+os.environ.setdefault("MKL_NUM_THREADS", "2")
 
 # Source invocation uses the same entry boundary as the packaged app. Frozen
 # imports come from PyInstaller's archive, never from adjacent root metadata.

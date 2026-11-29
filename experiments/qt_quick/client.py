@@ -5,6 +5,11 @@ import json
 import os
 from pathlib import Path
 import sys
+
+# Cap OpenBLAS/OMP thread pools before NumPy loads to avoid ~600+ MiB commit overhead.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "2")
+os.environ.setdefault("OMP_NUM_THREADS", "2")
+os.environ.setdefault("MKL_NUM_THREADS", "2")
 import traceback
 from uuid import uuid4
 from PySide6.QtCore import QTimer, QUrl, QThreadPool, Qt

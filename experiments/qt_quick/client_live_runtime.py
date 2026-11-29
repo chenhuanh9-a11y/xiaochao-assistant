@@ -1858,16 +1858,35 @@ class LiveRuntime:
         with self._lock:
             self._clear_private_pool()
 
-    def _clear_s1_filter_cache(self):
-        engine = self._engine
-        if engine is None:
+    def _clear_s1_filter_cache(self, engine=None):
+        target = self._engine if engine is None else engine
+        if target is None:
             return
         for attr in ("qt_s1_private_observer", "qt_s1_private_coordinate_prepare"):
-            obj = getattr(engine, attr, None)
+            obj = getattr(target, attr, None)
+            if obj is None:
+                continue
+            clear_fn = getattr(obj, "clear_cache", None)
+            if callable(clear_fn):
+                clear_fn()
             owner = getattr(obj, "__self__", obj)
             flt = getattr(owner, "filter", None)
             if flt is not None and hasattr(flt, "clear_cache"):
                 flt.clear_cache()
+
+    def _release_inactive_engine_caches(self, old_engine=None, *, keep_key=None):
+        from client_providers import EngineFactories
+        seen = set()
+        if old_engine is not None:
+            seen.add(id(old_engine))
+            EngineFactories._release_engine_caches(old_engine)
+        engines = getattr(self._factories, "_engines", None)
+        if isinstance(engines, dict):
+            for key, eng in list(engines.items()):
+                if key == keep_key or eng is None or id(eng) in seen:
+                    continue
+                seen.add(id(eng))
+                EngineFactories._release_engine_caches(eng)
 
     def _clear_private_pool(self):
         self._s1_private_pool = None
@@ -3149,6 +3168,7 @@ class LiveRuntime:
             )
             if already_rendered:
                 self._render.update(self._identity_fields())
+                self._clear_s1_filter_cache()
                 self._notify("private-experimental-locked", reason="manual-assisted-round-lock", **pool_snap)
                 return self._receipt(action, payload, success=True, reason="manual-assisted-round-lock", mapId=mid)
             can_render = bool(
@@ -5104,11 +5124,13 @@ class LiveRuntime:
                     self._active = self._map_open = self._round_preparing = False
                     self._prepared_round_ready = False
                     self._core.reset_round(reason="mode-changed")
+                    old_engine = self._engine
                     self._group = self._engine = None
                     self._clear_candidates()
                     self._map_id, self._floor = "", ""
                     if self._capture is not None:
                         self._capture.disable()
+                    self._release_inactive_engine_caches(old_engine, keep_key=f"{season}:{mode}")
                 self._season = season
                 self._mode, self._profile = mode, profile
                 self._publish_game_pointer_context_locked()

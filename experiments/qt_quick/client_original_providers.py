@@ -259,6 +259,12 @@ def attach_original_s1_scanner(engine, native, bundle):
                 return private_observer.prepare(
                     frame, pool_ids, floor, cancelled=cancelled, stage=stage, scale_hint=scale_hint)
         private_coordinate_prepare._accepts_scale_hint = True
+        def _clear_private_cache():
+            if private_observer is not None:
+                flt = getattr(private_observer, "filter", None)
+                if flt is not None and hasattr(flt, "clear_cache"):
+                    flt.clear_cache()
+        private_coordinate_prepare.clear_cache = _clear_private_cache
         engine.qt_s1_private_coordinate_prepare = private_coordinate_prepare
         pose_index = None
         def pose_prior(source, floor, owner_scope):
@@ -286,6 +292,10 @@ def attach_original_s1_scanner(engine, native, bundle):
             return universal_eliminator.prepare(
                 frame, pool_ids, floor, cancelled=cancelled, stage=stage, scale_hint=scale_hint)
         universal_coordinate_prepare._accepts_scale_hint = True
+        def _clear_universal_cache():
+            if universal_eliminator is not None:
+                universal_eliminator.clear_cache()
+        universal_coordinate_prepare.clear_cache = _clear_universal_cache
         engine.qt_s1_private_coordinate_prepare = universal_coordinate_prepare
         def same_floor_pose_prior(source, floor, owner_scope):
             from s1_pose_prior import AcknowledgedPose, PosePrior, isotropic_matrix

@@ -187,6 +187,12 @@ class SharedReferenceProvider:
         self._display_materials = NativeStructureDisplayMaterials()
         self._managed_display_context = None
 
+    def clear_cache(self):
+        with self._lock:
+            self._cache.clear()
+            self._display_materials.entries.clear()
+            self._display_materials.retained_bytes = 0
+
     def _assert_current(self):
         if self._check_current is not None:
             self._check_current()
@@ -654,6 +660,38 @@ class EngineFactories(dict):
                 pass
         return self.capabilities(season)
 
+    @staticmethod
+    def _release_engine_caches(engine):
+        if engine is None:
+            return
+        for attr in ("qt_s1_private_observer", "qt_s1_private_coordinate_prepare"):
+            obj = getattr(engine, attr, None)
+            if obj is None:
+                continue
+            clear_fn = getattr(obj, "clear_cache", None)
+            if callable(clear_fn):
+                try:
+                    clear_fn()
+                except Exception:
+                    pass
+            owner = getattr(obj, "__self__", obj)
+            flt = getattr(owner, "filter", None)
+            if flt is not None and hasattr(flt, "clear_cache"):
+                try:
+                    flt.clear_cache()
+                except Exception:
+                    pass
+        provider = getattr(engine, "qt_shared_provider", None)
+        if provider is not None and hasattr(provider, "clear_cache"):
+            try:
+                provider.clear_cache()
+            except Exception:
+                pass
+        for cache_attr in ("_route_image_cache", "_fast_reference_masks", "_partial_reference_masks"):
+            cache = getattr(engine, cache_attr, None)
+            if isinstance(cache, dict):
+                cache.clear()
+
     def invalidate(self):
         """Nonblocking resource-lifetime boundary; old worker builds cannot publish."""
         with self._lock:
@@ -662,8 +700,16 @@ class EngineFactories(dict):
                 cache = getattr(engine, 'qt_pose_input_cache', None)
                 if cache is not None:
                     cache.invalidate()
+                self._release_engine_caches(engine)
             self._engines.clear()
             self._reports = self._initial_reports()
+        try:
+            import fast_structure_alignment as _fsa
+            import idvb0059_steady as _steady
+            _fsa.clear_prepared_cache()
+            _steady.clear_prepared_cache()
+        except Exception:
+            pass
 
     def _resource_binding(self, mode, season="s0"):
         """Resolve one declared context, never discover or combine season roots.

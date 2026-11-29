@@ -20,8 +20,9 @@ import numpy as np
 class UniversalStructureEliminator:
     """Candidate-pool eliminator using dual-sided wall & explored-interior checks."""
 
-    MAX_VOID_CACHE = 32
-    MAX_PREP_CACHE = 32
+    MAX_VOID_CACHE = 16
+    MAX_PREP_CACHE = 16
+    MAX_PREP_BYTES = 128 * 1024 * 1024
 
     def __init__(self, engine, catalog):
         self.engine = engine
@@ -30,6 +31,10 @@ class UniversalStructureEliminator:
         self._prep_cache = OrderedDict()
         self._door_inventory_key = None
         self._door_inventory = {}
+
+    def clear_cache(self):
+        self._void_cache.clear()
+        self._prep_cache.clear()
 
     def _get_door_inventory(self):
         """Lazily index optional door anchors & passports from the package by (map_id, floor)."""
@@ -178,10 +183,15 @@ class UniversalStructureEliminator:
             self._prep_cache[key] = prepared
             while len(self._prep_cache) > self.MAX_PREP_CACHE:
                 self._prep_cache.popitem(last=False)
+            while len(self._prep_cache) > 1 and sum(
+                p.distance.nbytes + p.chains.nbytes + p.rays.nbytes
+                for p in self._prep_cache.values()
+            ) > self.MAX_PREP_BYTES:
+                self._prep_cache.popitem(last=False)
         return prepared
 
     def _void_field(self, map_id, floor, clean_mask):
-        """Half-resolution outside distance field (4x faster, <1px error, uint16-compact)."""
+        """Half-resolution outside distance field (uint8 0..255px, 4x smaller than float32)."""
         key = (self.catalog.resource_key, str(map_id), str(floor), tuple(clean_mask.shape[:2]))
         cached = self._void_cache.get(key)
         if cached is not None:
@@ -198,7 +208,7 @@ class UniversalStructureEliminator:
         else:
             dist = cv2.distanceTransform(1 - binary, cv2.DIST_L2, 3)
             scale_xy = (1.0, 1.0)
-        entry = (dist.astype(np.float32), scale_xy)
+        entry = (np.minimum(np.rint(dist), 255).astype(np.uint8), scale_xy)
         self._void_cache[key] = entry
         while len(self._void_cache) > self.MAX_VOID_CACHE:
             self._void_cache.popitem(last=False)
