@@ -261,7 +261,7 @@ class GalleryLayoutTests(unittest.TestCase):
 
     def test_compact_keyboard_focus_reveals_detail_actions(self):
         self.resize(514, 386)
-        self.click('galleryViewAuthor_author-a')
+        self.click('galleryAuthor_author-a')
         action = self.item('galleryShowReference')
         scroll = self.item('galleryDetailScroll')
         self.window.requestActivate()
@@ -308,7 +308,7 @@ class GalleryLayoutTests(unittest.TestCase):
         self.state.changed.emit()
         APP.processEvents()
         self.assertTrue(self.item("galleryUseAuthor").isEnabled())
-        self.click("galleryViewAuthor_author-b")
+        self.click("galleryAuthor_author-b")
         self.click("galleryShowReference")
         self.assertEqual(self.coordinator.calls, [])
         self.click("galleryUseAuthor")
@@ -347,7 +347,7 @@ class GalleryLayoutTests(unittest.TestCase):
         self.assertGreater(self.item("galleryManagePackages").mapToScene(QPointF()).y(), self.item("galleryRefresh").mapToScene(QPointF()).y())
         self.assertTrue(self.item("galleryListPane").isVisible())
         self.assertTrue(self.item("galleryPreviewPane").isVisible())
-        self.click("galleryViewAuthor_author-a")
+        self.click("galleryAuthor_author-a")
         self.click("galleryLayerPicker")
         self.click("galleryLayerOption_2")
         key = self.backend.rows[2]["key"]
@@ -368,7 +368,7 @@ class GalleryLayoutTests(unittest.TestCase):
         self.assertTrue(self.page.property("compact"))
         self.assertTrue(self.item("galleryListPane").isVisible())
         self.assertFalse(self.item("galleryPreviewPane").isVisible())
-        self.click("galleryViewAuthor_author-a")
+        self.click("galleryAuthor_author-a")
         self.assertTrue(self.item("galleryPreviewPane").isVisible())
         self.assertFalse(self.item("galleryListPane").isVisible())
         self.click("galleryUseAuthor")
