@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 import tempfile
 import textwrap
+import threading
 from types import SimpleNamespace
 import unittest
 
@@ -100,6 +101,10 @@ class RetentionTests(unittest.TestCase):
         status = diagnostic_export.diagnostic_log_retention_status()
         self.assertEqual(status['legacyHistory'], 'preserved-unowned-not-pruned')
         self.assertEqual(status['budgetScope'], 'new-managed-logs-only-not-all-historical-files')
+        self.assertEqual(status['boundaryJournal'], 'events-qt-lifecycle-ring.jsonl')
+        self.assertEqual(status['boundaryPrevious'], 'events-qt-lifecycle-ring-previous.jsonl')
+        self.assertEqual(status['boundaryFileBytes'], 1024 * 1024)
+        self.assertEqual(status['boundaryHistoricalPidFiles'], 'retained-not-adopted')
 
     def test_failure_budget_evicts_oldest_images_not_the_journal(self):
         failures = self.root / 'memory' / 'failures' / 'm' / '1'
@@ -165,21 +170,21 @@ class StartupWiringTests(unittest.TestCase):
     def test_qt_client_prunes_before_opening_their_logs(self):
         from unittest.mock import patch
         import diagnostic_export
-        import client_lifecycle
+        import diagnostic_storage
         from client_paths import RuntimePaths
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder).resolve()
             paths = RuntimePaths(root, production=False)
             live = paths.work_root / 'nightmare-live'
             events = []
-            open_log = client_lifecycle.RotatingFileHandler
+            write_log = diagnostic_storage.append_record
             def observe_prune(*args):
                 self.assertEqual(list(live.glob('events-qt-lifecycle-*.jsonl')), [])
                 events.append('prune')
                 return prune_diagnostic_logs(*args)
-            def observe_open(*args, **kwargs):
+            def observe_write(*args, **kwargs):
                 events.append('log-open')
-                return open_log(*args, **kwargs)
+                return write_log(*args, **kwargs)
             owner = SimpleNamespace(sandbox=root, paths=paths)
             # Only opt-in tracing is substituted; the startup statements and
             # lifecycle file open/write/flush are the production implementation.
@@ -187,13 +192,125 @@ class StartupWiringTests(unittest.TestCase):
                  patch('star_map_download.prune_installed_downloads', wraps=prune_installed_downloads) as downloads, \
                  patch('client_lifecycle_trace.create_lifecycle_trace', return_value=None), \
                  patch('s1_candidate_purpose.packaged_native_candidate_purpose', return_value=None), \
-                 patch.object(client_lifecycle, 'RotatingFileHandler', side_effect=observe_open):
+                 patch.object(diagnostic_storage, 'append_record', side_effect=observe_write):
                 exec(qt_startup_statements(include_lifecycle=True), dict(self=owner))
                 prune.assert_called_once_with(live, 7)
                 downloads.assert_not_called()
             self.assertEqual(events, ['prune', 'log-open'])
+            self.assertEqual(owner.lifecycle.path.name, 'events-qt-lifecycle-ring.jsonl')
             rows = [json.loads(row) for row in owner.lifecycle.path.read_text(encoding='utf-8').splitlines()]
             self.assertEqual([row['stage'] for row in rows], ['client-created'])
+
+
+class LifecycleJournalRetentionTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.root = Path(self.folder.name).resolve()
+        self.live = self.root / 'nightmare-live'
+        self.live.mkdir()
+        from client_lifecycle import LifecycleJournal
+        self.journal = LifecycleJournal(self.root)
+
+    def tearDown(self):
+        self.folder.cleanup()
+
+    def test_boundary_record_keeps_schema_fields_and_drops_free_text(self):
+        started, release = threading.Event(), threading.Event()
+        def hold():
+            started.set()
+            release.wait(5)
+        worker = threading.Thread(target=hold, name='AliceSecret')
+        worker.start()
+        started.wait(5)
+        try:
+            self.journal.record_event(dict(
+                stage='client-created', exitCode=7, sourceCommit='a' * 40, buildFingerprint='ABCD1234',
+                closing=True, closeReady=False, hookRunning=False, pendingWrites=True,
+                reason='not-a-real-code-with-secret',
+                pools={'session': 1, 'resources': 0, 'settings': 2, 'privateEvidence': 1,
+                       'AliceSecret': 3, 'C:\\Users\\alice\\secret': 4}))
+        finally:
+            release.set()
+            worker.join(5)
+        text = self.journal.path.read_text(encoding='utf-8')
+        row = json.loads(text.splitlines()[-1])
+        self.assertEqual(row['event'], 'qt-lifecycle')
+        self.assertEqual(row['stage'], 'client-created')
+        self.assertEqual(row['exitCode'], 7)
+        self.assertEqual(row['sourceCommit'], 'a' * 40)
+        self.assertEqual(row['buildFingerprint'], 'ABCD1234')
+        self.assertEqual(row['pools'], dict(session=1, resources=0, settings=2, privateEvidence=1))
+        self.assertEqual(row['writerActiveThreads'], [3, 4])
+        self.assertEqual(row['closing'], True)
+        self.assertEqual(row['pendingWrites'], True)
+        self.assertNotIn('AliceSecret', text)
+        self.assertNotIn('not-a-real-code-with-secret', text)
+        self.assertNotIn('Users', text)
+        self.assertTrue(any(item.get('thread_name_prefix') == 'MainThread' for item in row['pythonThreads']))
+        self.assertTrue(all('name' not in item for item in row['pythonThreads']))
+        self.assertEqual(self.journal.path.name, 'events-qt-lifecycle-ring.jsonl')
+
+    def test_shutdown_stages_round_trip(self):
+        stages = ('close-requested', 'close-draining', 'close-ready', 'about-to-quit',
+                  'app-loop-return', 'shutdown-entered', 'resource-workers-drained', 'shutdown-completed')
+        for stage in stages:
+            self.journal.record_event(dict(stage=stage, exitCode=0))
+        rows = [json.loads(line) for line in self.journal.path.read_text(encoding='utf-8').splitlines()]
+        self.assertEqual([row['stage'] for row in rows], list(stages))
+        self.assertTrue(all(row['exitCode'] == 0 for row in rows))
+
+    def test_boundary_slot_names_do_not_collide(self):
+        from diagnostic_storage import SLOT_NAMES
+        names = list(SLOT_NAMES.values())
+        previous = [Path(name).stem + '-previous' + Path(name).suffix for name in names]
+        self.assertEqual(len(names), len(set(names)))
+        self.assertEqual(len(set(names + previous)), len(names) + len(previous))
+        self.assertEqual(SLOT_NAMES['boundary'], 'events-qt-lifecycle-ring.jsonl')
+
+    def test_historical_pid_files_stay_and_new_writes_use_two_slots(self):
+        from unittest.mock import patch
+        from client_lifecycle import FILE_LIMIT
+        historical = self.live / 'events-qt-lifecycle-99.jsonl'
+        backup = self.live / 'events-qt-lifecycle-99.jsonl.1'
+        historical.write_bytes(b'historical-journal')
+        backup.write_bytes(b'historical-backup')
+        with patch('client_lifecycle.FILE_LIMIT', 4096):
+            for index in range(40):
+                self.journal.record_event(dict(stage='close-ready', exitCode=index))
+        self.assertEqual(historical.read_bytes(), b'historical-journal')
+        self.assertEqual(backup.read_bytes(), b'historical-backup')
+        rings = list(self.live.glob('events-qt-lifecycle-ring*.jsonl'))
+        self.assertTrue(rings)
+        self.assertLessEqual(len(rings), 2)
+        self.assertLessEqual(sum(path.stat().st_size for path in rings), 2 * 4096)
+        for path in rings:
+            self.assertLessEqual(path.stat().st_size, 4096)
+            self.assertIn('qt-lifecycle', path.read_text(encoding='utf-8'))
+        self.assertEqual(FILE_LIMIT, 1024 * 1024)
+        names = {path.name for path in self.live.iterdir()}
+        self.assertIn('events-qt-lifecycle-99.jsonl', names)
+        self.assertIn('events-qt-lifecycle-99.jsonl.1', names)
+        self.assertFalse(any(name.startswith('events-qt-lifecycle-') and name.endswith('.jsonl')
+                             and 'ring' not in name and name != 'events-qt-lifecycle-99.jsonl'
+                             for name in names))
+
+    def test_linked_ring_does_not_replace_its_target(self):
+        outside = self.root / 'outside.jsonl'
+        outside.write_text('outside', encoding='utf-8')
+        link = self.live / 'events-qt-lifecycle-ring.jsonl'
+        link.symlink_to(outside)
+        self.journal.record_event(dict(stage='client-created', exitCode=1))
+        self.assertEqual(outside.read_text(encoding='utf-8'), 'outside')
+        self.assertTrue(link.is_symlink())
+
+    def test_unowned_ring_file_is_left_unchanged(self):
+        foreign = self.live / 'events-qt-lifecycle-ring.jsonl'
+        foreign.write_text('USER FILE', encoding='utf-8')
+        before = {path: path.read_bytes() for path in self.live.iterdir()}
+        self.journal.record_event(dict(stage='client-created', exitCode=1))
+        self.assertEqual(foreign.read_text(encoding='utf-8'), 'USER FILE')
+        self.assertEqual(before[foreign], foreign.read_bytes())
+        self.assertFalse((self.live / 'events-qt-lifecycle-ring-previous.jsonl').exists())
 
 
 if __name__ == '__main__':
