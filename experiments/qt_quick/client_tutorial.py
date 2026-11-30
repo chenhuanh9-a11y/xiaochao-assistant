@@ -10,7 +10,7 @@ from client_settings import ACTION_ORDER
 TUTORIAL_ROOT = Path(__file__).resolve().with_name("tutorial")
 CHAPTER_FILE = Path(__file__).resolve().with_name("tutorial-chapters.json")
 ACTION_NAMES = {"map": "游戏地图键", "toggle-panel": "游戏控件", "toggle-round": "本局开始 / 结束",
-                "toggle-sheet-visibility": "小抄显影", "manual-map-picker": "手动选图"}
+                "toggle-sheet-visibility": "小抄显隐", "manual-map-picker": "手动选图"}
 PAGES = {"home": "回到主页面", "settings": "去设置页", "gallery": "去地图资源", "custom": "去自定义路线",
          "help": "去帮助页"}
 

@@ -29,9 +29,9 @@ Popup {
             id: content
             width: parent.width; spacing: 16
             Label { text: "准备快捷键"; color: "#142b4b"; font.pixelSize: 22; font.bold: true }
-            Note { text: "先核对地图键，再试用游戏控件。完成后即可开始使用，帮助页里有完整的使用教程。" }
+            Note { text: "先核对地图键是否和游戏里打开地图的键一样，再把游戏控件显示、隐藏各一次。完整图解在帮助页的“使用教程”。" }
             Label { text: onboardingService.step === 1 ? "1 / 2  游戏地图键" : "2 / 2  试用游戏控件"; color: "#183a73"; font.pixelSize: 16; font.bold: true }
-            Note { text: onboardingService.step === 1 ? "和游戏地图按键保持一致；点击修改后按键，再确认保存。" : "用当前快捷键显示一次再隐藏一次，也可以直接点下面按钮试用。" }
+            Note { text: onboardingService.step === 1 ? "点“修改”，按下和游戏开图相同的键，再点“保存并生效”。不改键可以直接下一步。" : "按上面的控件键，或点“点击显示控件”“点击隐藏控件”，把控件显示一次再隐藏一次。" }
             RowLayout {
                 Layout.fillWidth: true
                 Label { Layout.fillWidth: true; text: onboardingService.step === 1 ? (settingsService.persistedValues.hotkey || "未绑定") : (settingsService.persistedValues.actionHotkeys[0] || "未绑定"); font.pixelSize: 20; color: "#183a73" }

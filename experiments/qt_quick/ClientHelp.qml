@@ -28,6 +28,7 @@ Item {
                         ColumnLayout {
                             Layout.fillWidth: true; spacing: 4
                             Label { text: "使用教程"; font.pixelSize: 18; font.bold: true; color: "#142b4b" }
+                            Label { text: "从“快速上手”开始。导入在“图库管理”，画线在“自定义”，下载在“路线广场”。"; color: "#526785"; font.pixelSize: 13; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                         }
                         AppButton { objectName: "helpTutorialStart"; text: "开始学习"; primary: true; onClicked: tutorialService.open("start") }
                     }

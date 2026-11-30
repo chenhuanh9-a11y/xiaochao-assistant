@@ -130,7 +130,7 @@ Item {
                         anchors.leftMargin: page.shortPage ? 18 : 28; anchors.rightMargin: page.shortPage ? 18 : 28; anchors.topMargin: page.shortPage ? 14 : 24; spacing: page.shortPage ? 6 : 10
                         Label { text: "按你的路线来"; color: "#cddbff"; font.pixelSize: 12; font.bold: true }
                         Label { objectName: "homeHeroTitle"; text: "地图与路线，\n随手查看。"; color: "white"; font.pixelSize: page.shortPage ? 24 : page.width >= 1200 ? 34 : hero.width >= 560 ? 30 : 26; font.bold: true; lineHeight: 1.15 }
-                        Label { text: "先打开游戏控件，再回到游戏按地图键查看小抄。"; color: "#e3ebff"; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                        Label { text: "点“开始本局”，回到游戏按地图键开图，贴合才会开始。"; color: "#e3ebff"; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                         RowLayout {
                             Layout.topMargin: 10; spacing: 10
                             AppButton { objectName: "homeShowControls"; text: "打开游戏控件"; icon.source: "icons/panel.png"; icon.color: "transparent"; inverse: true; implicitHeight: 44; onClicked: clientCoordinator.showControls() }
@@ -253,7 +253,7 @@ Item {
                                 }
                             }
                         }
-                        Label { visible: infoService.homePreviews.length === 0; text: homeContextSelector.seasons.length === 0 ? "还没有导入结构包，请先前往“图库管理”导入结构包。" : !homeContextSelector.registeredContext(session.appliedSeason, session.appliedMode) ? homeContextSelector.seasonLabel(session.appliedSeason) + " 的地图还没备齐。" : "还没有可预览的地图。导入图包后，会显示在这里。"; color: "#567096"; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                        Label { visible: infoService.homePreviews.length === 0; text: homeContextSelector.seasons.length === 0 ? "还没有导入结构包。打开左侧“地图资源”，点“图库管理”，再点“导入资源包”。" : !homeContextSelector.registeredContext(session.appliedSeason, session.appliedMode) ? homeContextSelector.seasonLabel(session.appliedSeason) + " 的地图还没备齐。" : "还没有可预览的地图。导入图包后，会显示在这里。"; color: "#567096"; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                     }
                 }
             }
