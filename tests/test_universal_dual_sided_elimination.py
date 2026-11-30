@@ -117,19 +117,19 @@ class UniversalStructureEliminatorTests(unittest.TestCase):
                "observed": np.zeros((320, 320), np.uint8)}
         calls = []
 
-        def scripted(_frame, _context, ids, _floor, *_args, scale_hint, cancelled):
+        def scripted(_frame, _context, ids, _floor, *_args, scale_hint, cancelled, observed_door=None):
             calls.append((scale_hint, tuple(ids)))
             def row(mid, contradicted):
                 return dict(mapId=mid, explicitContradiction=contradicted,
                             contradictionKind="wall" if contradicted else "none")
             if scale_hint == 2.0:
                 # Stale zoom: the lookalike fits and the true map does not.
-                return (["map_b"], ["map_a"], [row("map_a", True), row("map_b", False)])
+                return (["map_b"], ["map_a"], [row("map_a", True), row("map_b", False)], False)
             # Unrestricted search still supports the true map.
             compatible = [mid for mid in ids if mid == "map_a"]
             contradicted = [mid for mid in ids if mid != "map_a"]
             return (compatible, contradicted,
-                    [row(mid, mid != "map_a") for mid in ids])
+                    [row(mid, mid != "map_a") for mid in ids], False)
 
         with patch("single_map_structure.current_geometry", return_value=ctx), \
              patch("single_map_structure.current_part", return_value=ctx["observed"]), \
@@ -158,14 +158,14 @@ class UniversalStructureEliminatorTests(unittest.TestCase):
                "observed": np.zeros((320, 320), np.uint8)}
         calls = []
 
-        def scripted(_frame, _context, ids, _floor, *_args, scale_hint, cancelled):
+        def scripted(_frame, _context, ids, _floor, *_args, scale_hint, cancelled, observed_door=None):
             calls.append((scale_hint, tuple(ids)))
             if scale_hint == 2.0:
-                return ([], list(ids), [dict(mapId=mid, explicitContradiction=True) for mid in ids])
+                return ([], list(ids), [dict(mapId=mid, explicitContradiction=True) for mid in ids], False)
             return (["map_a"], ["map_b"], [
                 dict(mapId="map_a", explicitContradiction=False),
                 dict(mapId="map_b", explicitContradiction=True),
-            ])
+            ], False)
 
         with patch("single_map_structure.current_geometry", return_value=ctx), \
              patch("single_map_structure.current_part", return_value=ctx["observed"]), \

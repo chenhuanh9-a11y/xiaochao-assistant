@@ -45,8 +45,11 @@ class TutorialDataTests(unittest.TestCase):
         chapters, faq = load_chapters()
         ids = [chapter["id"] for chapter in chapters]
         self.assertEqual(len(ids), len(set(ids)))
-        pages = set(re.search(r'property var pages: \[(.*?)\]', (HERE / "Client.qml").read_text("utf-8"))[1]
+        client_qml = (HERE / "Client.qml").read_text("utf-8")
+        pages = set(re.search(r'property var pages: \[(.*?)\]', client_qml)[1]
                     .replace('"', "").replace(" ", "").split(","))
+        if 'if (page === "custom")' in client_qml:
+            pages.add("custom")
         icons = {path.stem for path in (HERE / "icons").glob("*.png")}
         images = []
         for chapter in chapters:

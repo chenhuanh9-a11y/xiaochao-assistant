@@ -512,27 +512,35 @@ class UniversalStructureEliminator:
                 compatible, contradicted, checks, door_fallback = outcome
             elif use_hint is not None and contradicted:
                 # Hint kept a lookalike and dropped someone else. Confirm each
-                # drop on an unrestricted scale search. A map the full search
-                # still supports stays in the pool, so the hint cannot unique-lock
-                # the wrong member. Maps the hint already supports are kept.
-                confirmed = self._evaluate_pool(
-                    frame, ctx, tuple(contradicted), str(floor), wall_points, interior_points,
-                    coarse, points, scale_hint=None, cancelled=cancelled,
-                    observed_door=observed_door,
-                )
-                if confirmed is None or cancelled():
-                    stage("compare", "cancelled", (time.perf_counter() - cmp_started) * 1000)
-                    return fail("coordinate-work-obsolete", observationMs=obs_ms)
-                rescued, _still_out, rescued_checks, _rescued_door_fallback = confirmed
-                if rescued:
-                    rescued_set = set(rescued)
-                    by_id = {row["mapId"]: row for row in checks}
-                    for row in rescued_checks:
-                        if row["mapId"] in rescued_set:
-                            by_id[row["mapId"]] = row
-                    compatible = [mid for mid in ids if mid in set(compatible) or mid in rescued_set]
-                    contradicted = [mid for mid in ids if mid not in set(compatible)]
-                    checks = [by_id[mid] for mid in ids]
+                # non-door drop on an unrestricted scale search. A map the full
+                # search still supports stays in the pool, so the hint cannot
+                # unique-lock the wrong member. Maps eliminated solely by door
+                # mismatch already matched structure under the hint and must not
+                # trigger a subset-only door fallback.
+                door_rejected = {
+                    row["mapId"] for row in checks
+                    if row.get("contradictionKind") == "door"
+                }
+                to_confirm = tuple(mid for mid in contradicted if mid not in door_rejected)
+                if to_confirm:
+                    confirmed = self._evaluate_pool(
+                        frame, ctx, to_confirm, str(floor), wall_points, interior_points,
+                        coarse, points, scale_hint=None, cancelled=cancelled,
+                        observed_door=observed_door,
+                    )
+                    if confirmed is None or cancelled():
+                        stage("compare", "cancelled", (time.perf_counter() - cmp_started) * 1000)
+                        return fail("coordinate-work-obsolete", observationMs=obs_ms)
+                    rescued, _still_out, rescued_checks, rescued_door_fallback = confirmed
+                    if rescued and not (rescued_door_fallback and not door_fallback):
+                        rescued_set = set(rescued)
+                        by_id = {row["mapId"]: row for row in checks}
+                        for row in rescued_checks:
+                            if row["mapId"] in rescued_set:
+                                by_id[row["mapId"]] = row
+                        compatible = [mid for mid in ids if mid in set(compatible) or mid in rescued_set]
+                        contradicted = [mid for mid in ids if mid not in set(compatible)]
+                        checks = [by_id[mid] for mid in ids]
 
             cmp_ms = (time.perf_counter() - cmp_started) * 1000
             stage("compare", "finished", cmp_ms)
