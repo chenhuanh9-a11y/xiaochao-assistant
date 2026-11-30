@@ -88,9 +88,34 @@ def _error_message(status: int, body: bytes) -> tuple[str, str]:
     return STATUS_MESSAGES.get(status, f"服务器暂时无法处理（{status}）"), code
 
 
+def _account_url(root: str, path: str) -> str:
+    """Stay on the validated origin. ``root + path`` is reparsed by urllib.
+
+    A path that does not start with a single slash, such as ``@other.example``,
+    becomes userinfo and a different host. Passwords and bearer tokens are
+    attached only after this check.
+    """
+    if (not isinstance(path, str) or not path.startswith("/") or path.startswith("//")
+            or "\\" in path or any(ord(character) <= 32 or ord(character) == 127 for character in path)):
+        raise AccountError("账号服务地址无效")
+    target = root + path
+    root_parts = urlsplit(root)
+    try:
+        parts = urlsplit(target)
+        same_port = parts.port == root_parts.port
+    except ValueError:
+        raise AccountError("账号服务地址无效") from None
+    if (parts.scheme != root_parts.scheme or parts.hostname != root_parts.hostname
+            or not same_port or parts.username is not None or parts.password is not None
+            or parts.fragment):
+        raise AccountError("账号服务地址无效")
+    return target
+
+
 def call(method: str, path: str, body=None, *, token: str | None = None, installation: str | None = None):
     """One JSON request to the account service; raises AccountError."""
     root = api_root()
+    target = _account_url(root, path)
     data = None if body is None else json.dumps(body, ensure_ascii=False).encode("utf-8")
     headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
     if data is not None:
@@ -99,7 +124,7 @@ def call(method: str, path: str, body=None, *, token: str | None = None, install
         headers["Authorization"] = f"Bearer {token}"
         if installation:
             headers["X-Installation-ID"] = installation
-    req = request.Request(root + path, data=data, method=method, headers=headers)
+    req = request.Request(target, data=data, method=method, headers=headers)
     try:
         with _OPENER.open(req, timeout=TIMEOUT_SECONDS) as response:
             payload = response.read(MAX_RESPONSE_BYTES + 1)

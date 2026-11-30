@@ -176,11 +176,34 @@ def _updated_time(value: str) -> datetime:
 
 # Download -------------------------------------------------------------------
 def _download_url_allowed(url: str) -> bool:
-    parts = urlsplit(str(url or ""))
+    """Object storage or the local test origin. The parsed host must be the dialed host.
+
+    A suffix check alone accepts ``https://evil.example\\@bucket.aliyuncs.com``
+    and ``https://evil.example%00.aliyuncs.com``. urllib then uses the raw
+    authority, which is not that host. Uploads and downloads both use this gate.
+    """
+    if (not isinstance(url, str) or not url or "\\" in url
+            or any(ord(character) <= 32 or ord(character) == 127 for character in url)):
+        return False
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return False
+    if parts.username is not None or parts.password is not None or parts.fragment:
+        return False
     root = urlsplit(api_root())
     if root.scheme == "http":  # Local test server: only its own origin.
-        return parts.scheme == "http" and parts.netloc == root.netloc
-    return parts.scheme == "https" and bool(parts.hostname) and parts.hostname.endswith(DOWNLOAD_HOST_SUFFIX)
+        try:
+            root_port = root.port
+        except ValueError:
+            return False
+        return parts.scheme == "http" and parts.hostname == root.hostname and port == root_port
+    host = parts.hostname or ""
+    return (parts.scheme == "https" and port in (None, 443)
+            and re.fullmatch(r"[a-z0-9.-]{1,253}", host) is not None
+            and host.endswith(DOWNLOAD_HOST_SUFFIX) and not host.startswith(".")
+            and ".." not in host)
 
 
 class _DownloadRedirect(request.HTTPRedirectHandler):
