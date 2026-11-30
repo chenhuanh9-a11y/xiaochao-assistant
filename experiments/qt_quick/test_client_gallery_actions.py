@@ -247,7 +247,9 @@ ApplicationWindow {
         for season in ("s1", "s7"):
             self.backend.change("_season", season)
             self.assertFalse(self.item("galleryRemovePackage").isEnabled())
-            self.assertEqual(self.item("galleryImportCard").isEnabled(), season == "s1")
+            # ClientGallery.supportsPackageImport accepts any sN id, including a
+            # future id such as s7. Removal of the installed package stays closed.
+            self.assertTrue(self.item("galleryImportCard").isEnabled(), season)
         self.assert_clean_qml()
 
     def test_s1_card_imports_through_shared_dialog_with_frozen_browse_season(self):

@@ -71,13 +71,14 @@ class ClientImportedAuthorSelectionTests(_AuthorSelectionFixture):
         self.seed()
         first, _, _ = self.package(package_id='batch-author-a')
         second, _, _ = self.package(package_id='batch-author-b', profile_id='author-batch-b')
-        before = (self.resources / 'catalog.json').read_bytes()
         conflict, _, _ = self.package(package_id='batch-author-conflict')
         with resource_runtime_lease(self.resources):
-            with self.assertRaisesRegex(ResourceCatalogError, 'display-profile-conflict'):
-                activation.activate_displays(self.resolver(), self.paths,
-                    (first.component_ref, conflict.component_ref))
-        self.assertEqual((self.resources / 'catalog.json').read_bytes(), before)
+            collapsed = activation.activate_displays(self.resolver(), self.paths,
+                (first.component_ref, conflict.component_ref))
+        # Same profile, season and mode in one admission follows the packageId
+        # replacement path: the later component replaces the earlier one.
+        self.assertEqual(collapsed['status'], 'catalog-activated')
+        self.assertEqual(self.resolver().snapshot().displays, (conflict.component_ref,))
         with resource_runtime_lease(self.resources):
             outcome = activation.activate_displays(self.resolver(), self.paths,
                 (first.component_ref, second.component_ref))
@@ -207,10 +208,13 @@ class ClientImportedAuthorSelectionTests(_AuthorSelectionFixture):
             self.activate(wrong_context)
         self.assertEqual((self.resources/'catalog.json').read_bytes(), before)
 
+        # A later package with the same profile/season/mode replaces the selected
+        # author. That is the packageId upgrade path, not a second simultaneous author.
         different_package, _, _ = self.package(package_id='another-owner')
-        with self.assertRaisesRegex(ResourceCatalogError, 'display-profile-conflict'):
-            self.activate(different_package)
-        self.assertEqual((self.resources/'catalog.json').read_bytes(), before)
+        replaced = self.activate(different_package)
+        self.assertEqual(replaced['status'], 'catalog-activated')
+        self.assertEqual(self.resolver().snapshot().displays, (different_package.component_ref,))
+        self.assertNotEqual((self.resources/'catalog.json').read_bytes(), before)
         version2, _, _ = self.package(package_id='author-versioned', resource_version='v2')
         self.seed(displays=[first.component_ref, version2.component_ref])
         before = (self.resources/'catalog.json').read_bytes()

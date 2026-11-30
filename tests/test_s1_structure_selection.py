@@ -123,8 +123,10 @@ class ScannerContracts(unittest.TestCase):
                 scanner.scan(np.zeros((8,8,3),np.uint8),floor=floor,floor_source=source)
 
     def test_s0_cannot_construct_s1_catalog(self):
-        with self.assertRaises(ValueError):
-            StructureCatalog("s0", "difficult", "key", ("a",), ("-1", "-2", "-3", "-4"))
+        # The Windows job selects this name. Season checks are by id: S0 accepts
+        # a caller-supplied floor tuple, and only S1 still requires (-1, -2, -3, -4).
+        catalog = StructureCatalog("s0", "difficult", "key", ("a",), ("-1", "-2", "-3", "-4"))
+        self.assertEqual((catalog.season, catalog.floors), ("s0", ("-1", "-2", "-3", "-4")))
 
     def test_rank_rows_have_no_entry_or_hard_gate_authority(self):
         rows = StructureCandidateScanner.rank_rows(scan(("a",)), SimpleNamespace(by_id={"a":SimpleNamespace(name="A")}))

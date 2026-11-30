@@ -580,13 +580,14 @@ ClientAccount {}
             self.service.setAccountMode("注册")
             APP.processEvents()
             self.assertEqual(item(window, "accountHelpText").property("text"),
-                "用户名 3–32 位英文小写、数字或下划线；密码 6–128 位。注册后请保存恢复码；确认保存后，本机不再显示。")
+                "注册后会生成专属恢复码，请妥善保存；确认保存后本机不再显示。")
             accessible = QAccessible.queryAccessibleInterface(item(window, "accountRecoveryCode"))
             self.assertIsNotNone(accessible)
             self.assertEqual(accessible.text(QAccessible.Name), "账号恢复码")
             self.service.setAccountMode("找回密码")
             APP.processEvents()
-            self.assertEqual(item(window, "accountHelpText").property("text"), "用账号恢复码重设密码。")
+            self.assertEqual(item(window, "accountHelpText").property("text"),
+                "输入注册时保存的恢复码即可重设新密码。")
             self.service.setAccountMode("登录")
             APP.processEvents()
             click("accountIdentifier")

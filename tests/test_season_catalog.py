@@ -117,9 +117,16 @@ with tempfile.TemporaryDirectory(dir=RESOURCE_ROOT/'work') as folder:
     assert not offline.snapshot()['savedFrameEngineAvailable']
     assert 's2' in offline.dispatch('rank_saved_frame',{'path':'/must-not-read'})['reason']
     display=CustomGalleryDisplay(Mock())
-    assert 's2' in display.eligibility('old','nightmare','s2')['reason']
-    assert 'S2' in display.eligibility('old','nightmare','s2')['message']
-    assert not display.use_request('','nightmare','s2')['success']
+    # A catalog season gets a dynamic route scope even while its resources stay
+    # unregistered. An unknown gallery id is then a scope mismatch, and an empty
+    # request restores the author route. It still does not load another season's
+    # packages; the engine checks above cover that.
+    eligibility = display.eligibility('old','nightmare','s2')
+    assert eligibility['allowed'] is False
+    assert eligibility['reason'] == 'custom-gallery-scope-mismatch'
+    request = display.use_request('','nightmare','s2')
+    assert request['success'] is True and request['applied'] is False
+    assert request['profileId'] == 'shared-structure'
     session.shutdown(); settings.shutdown(); reloaded.shutdown()
 print('S2 configured startup passed')
 '''

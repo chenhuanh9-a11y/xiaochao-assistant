@@ -28,7 +28,7 @@ class FakeSession(QObject):
                 dict(key="map-b:2", mapId="map-b", name="候选地图乙", floor="2", score=.7, reason="待核对楼层")]
         self.state = dict(candidateRows=rows, selectedCandidateIndex=0,
                           selectedCandidate=rows[0], identityLocked=False,
-                          availableFloors=["B1", "1", "2"], floor="1",
+                          season="s0", availableFloors=["B1", "1", "2"], floor="1",
                           commands={action: dict(available=True) for action in ACTIONS})
         self.calls = []
 
