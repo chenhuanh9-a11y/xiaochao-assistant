@@ -164,18 +164,17 @@ def _observe_s0_map_geometry(frame, mode, read, observation):
     left = max(0, math.floor((x - tile_width * .25) * width))
     right = min(width, math.ceil((x + tile_width * 1.25) * width))
     anchors = ("closeButton", "zoomControl", "bottomControls")
+    from client_space_geometry import CLIENT_COMPONENT_POLICIES, normalized_rect_to_client
     from map_interface_observation import BACKDROP
 
-    def _masked_roi(src, region, *, stride=1):
-        rx0 = max(0, min(width, int(width * region[0])))
-        ry0 = max(0, min(height, int(height * region[1])))
-        rx1 = max(rx0 + 1, min(width, int(width * region[2])))
-        ry1 = max(ry0 + 1, min(height, int(height * region[3])))
-        roi = src[ry0:ry1:stride, rx0:rx1:stride]
-        if left < rx1 and right > rx0:
+    def _masked_roi(src, region, *, stride=2, policy="full-client"):
+        rx0, ry0, rx1, ry1 = normalized_rect_to_client((width, height), region[:4], policy=policy)
+        step = max(1, int(stride))
+        roi = src[ry0:ry1:step, rx0:rx1:step]
+        if left < rx1 and right > rx0 and roi.size:
             roi = roi.copy()
-            cl = max(0, (left - rx0 + stride - 1) // stride)
-            cr = min(roi.shape[1], (right - rx0 + stride - 1) // stride)
+            cl = max(0, (left - rx0 + step - 1) // step)
+            cr = min(roi.shape[1], (right - rx0 + step - 1) // step)
             if cr > cl:
                 roi[:, cl:cr] = 0
         return roi
@@ -183,24 +182,29 @@ def _observe_s0_map_geometry(frame, mode, read, observation):
     def _ratio_on_roi(roi, *, tinted_mode):
         if not roi.size:
             return 0.0
-        b, g, r = roi[:, :, 0].astype(np.int16), roi[:, :, 1].astype(np.int16), roi[:, :, 2].astype(np.int16)
-        hi = np.maximum(np.maximum(b, g), r)
-        lo = np.minimum(np.minimum(b, g), r)
+        pixels = roi.astype(np.int16)
+        maximum = pixels.max(axis=2)
+        minimum = pixels.min(axis=2)
+        mean = pixels.mean(axis=2)
         if tinted_mode:
-            mean = (b + g + r) / 3.0
-            return float(((mean >= 50) & (mean <= 245) & ((hi - lo) <= 95)).mean())
-        return float(((hi >= 120) & ((hi - lo) <= 45)).mean())
+            mask = (mean >= 52) & (mean <= 230) & ((maximum - minimum) <= 90)
+        else:
+            mask = (mean >= 90) & (mean <= 230) & ((maximum - minimum) <= 55)
+        return float(mask.mean())
 
     def _backdrop_on_roi(roi):
         if not roi.size:
             return 0.0
-        b, g, r = roi[:, :, 0].astype(np.int16), roi[:, :, 1].astype(np.int16), roi[:, :, 2].astype(np.int16)
-        s = b + g + r
-        return float(((s >= 42) & (s <= 264) & (b >= r - 4) & (b >= g - 8)).mean())
+        p = roi.astype(np.int16)
+        blue, green, red = p[:, :, 0], p[:, :, 1], p[:, :, 2]
+        mean = p.mean(axis=2)
+        mask = (mean >= 14) & (mean <= 88) & (blue >= red - 4) & (blue >= green - 8)
+        return float(mask.mean())
 
     import numpy as np
-    anchor_rois = {name: _masked_roi(frame, MAP_REGIONS[name]) for name in anchors}
-    backdrop_roi = _masked_roi(frame, BACKDROP, stride=4)
+    ui_policy = CLIENT_COMPONENT_POLICIES["ui-roi"]
+    anchor_rois = {name: _masked_roi(frame, MAP_REGIONS[name], stride=2, policy=ui_policy) for name in anchors}
+    backdrop_roi = _masked_roi(frame, BACKDROP, stride=4, policy="full-client")
     # Color ranges are calibrated at a nominal gain. Try each bounded gain
     # as a complete independent-anchor/backdrop proof, never mixing anchors
     # between exposures. The geometric templates below still see raw pixels.
