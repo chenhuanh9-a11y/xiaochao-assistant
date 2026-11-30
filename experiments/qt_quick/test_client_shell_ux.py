@@ -151,17 +151,25 @@ class ShellUxTests(unittest.TestCase):
             self.assertFalse(item(client, "clientCloseChoice").property("visible"))
             self.assertEqual(client.warnings, [])
 
-    def test_rail_click_cancels_a_pending_home_preview(self):
+    def test_leaving_gallery_cancels_a_pending_home_preview(self):
         with fixture_client(probe=False) as (client, _calls):
             dismiss_notice(client)
+            press(client, Qt.Key_2, Qt.ControlModifier)
+            self.assertEqual(client.main.property("page"), "gallery")
             client.backend._busy = True
             try:
                 client._home_preview_request = ("nightmare", "author", "s0", "s0/nightmare/author/map")
-                nav = client.main.findChild(QQuickItem, "nav_settings")
+                # Shortcuts and the rail both go through navigate(), which is what
+                # cancels a preview that has not finished loading.
+                press(client, Qt.Key_5, Qt.ControlModifier)
+                self.assertEqual(client.main.property("page"), "settings")
+                self.assertIsNone(client._home_preview_request)
+                client._home_preview_request = ("nightmare", "author", "s0", "s0/nightmare/author/map")
+                nav = client.main.findChild(QQuickItem, "nav_home")
                 self.assertIsNotNone(nav)
                 QTest.mouseClick(client.main, Qt.LeftButton, Qt.NoModifier,
                                  nav.mapToScene(nav.boundingRect().center()).toPoint())
-                wait(lambda: client.main.property("page") == "settings")
+                wait(lambda: client.main.property("page") == "home")
                 self.assertIsNone(client._home_preview_request)
             finally:
                 client.backend._busy = False
