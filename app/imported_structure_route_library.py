@@ -203,7 +203,8 @@ class _WalkableFloor:
                         raw_pts.append(self._center(*cur))
                 raw_pts.append(start_xy)
                 raw_pts.reverse()
-                return _simplify_polyline(raw_pts, eps=8.0)
+                eps = min(8.0, max(1.8, min(self.image_size) * 0.008))
+                return _simplify_polyline(raw_pts, eps=eps)
             closed.add(node)
             expansions += 1
             for dx, dy, step_cost in _NEIGHBORS_8:

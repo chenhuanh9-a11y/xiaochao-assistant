@@ -60,8 +60,9 @@ Item {
         // white bold text with a dark outline, the yellow minecart icon.
         var items=root.state.landmarks || [], w=root.state.imageWidth, h=root.state.imageHeight
         if (!items.length || w <= 0 || h <= 0) return
-        var size=Math.max(10.5, Math.min(15, Math.max(w,h)*.0105*scale))/scale
-        ctx.save(); ctx.font="bold "+size+"px sans-serif"; ctx.textAlign="center"; ctx.textBaseline="middle"
+        var screenSize=Math.round(Math.max(10.5, Math.min(15, Math.max(w,h)*.0105*scale)))
+        var size=screenSize/scale
+        ctx.save(); ctx.textAlign="center"; ctx.textBaseline="middle"
         for (var i=0; i<items.length; ++i) {
             var item=items[i], cart=item.kind === "minecart"
             if (cart ? !root.showLandmarkMinecarts : !root.showLandmarkRooms) continue
@@ -78,21 +79,28 @@ Item {
                 ctx.beginPath(); ctx.moveTo(cx-r*1.15,cy+r*1.1); ctx.lineTo(cx+r*1.15,cy+r*1.1); ctx.stroke()
                 if (item.caption) {
                     // 矿车 evacuation point / 中转站 caption under the icon.
-                    var cw=ctx.measureText(item.caption).width/2+1/scale
-                    var tx=Math.max(cw+1, Math.min(w-cw-1, cx)), ty=Math.max(size, Math.min(h-size, cy+r*1.1+size*.75))
-                    ctx.lineJoin="round"; ctx.strokeStyle="#203b51"; ctx.lineWidth=1.8/scale
+                    ctx.save(); ctx.scale(1/scale, 1/scale)
+                    ctx.font="bold "+screenSize+"px sans-serif"
+                    var cw=ctx.measureText(item.caption).width/2+1
+                    var tx=Math.max(cw+1, Math.min(w*scale-cw-1, cx*scale))
+                    var ty=Math.max(screenSize, Math.min(h*scale-screenSize, (cy+r*1.1)*scale+screenSize*.75))
+                    ctx.lineJoin="round"; ctx.strokeStyle="#203b51"; ctx.lineWidth=1.8
                     ctx.strokeText(item.caption, tx, ty); ctx.fillStyle="#ffffff"; ctx.fillText(item.caption, tx, ty)
+                    ctx.restore()
                 }
             } else {
+                ctx.save(); ctx.scale(1/scale, 1/scale)
+                ctx.font="bold "+screenSize+"px sans-serif"
                 var lines=item.label.match(/.{1,6}/g) || [item.label], widest=0
                 for (var j=0; j<lines.length; ++j) widest=Math.max(widest, ctx.measureText(lines[j]).width)
-                var half=Math.min(w/2-1, widest/2+1/scale), edge=size*(lines.length+1)/2
-                var x=Math.max(half+1, Math.min(w-half-1, item.x)), y=Math.max(edge, Math.min(h-edge, item.y))
-                ctx.lineJoin="round"; ctx.strokeStyle="#203b51"; ctx.lineWidth=1.8/scale
+                var half=Math.min(w*scale/2-1, widest/2+1), edge=screenSize*(lines.length+1)/2
+                var x=Math.max(half+1, Math.min(w*scale-half-1, item.x*scale)), y=Math.max(edge, Math.min(h*scale-edge, item.y*scale))
+                ctx.lineJoin="round"; ctx.strokeStyle="#203b51"; ctx.lineWidth=1.8
                 for (var k=0; k<lines.length; ++k) {
-                    var ly=y+(k-(lines.length-1)/2)*size*1.05
+                    var ly=y+(k-(lines.length-1)/2)*screenSize*1.05
                     ctx.strokeText(lines[k], x, ly); ctx.fillStyle="#ffffff"; ctx.fillText(lines[k], x, ly)
                 }
+                ctx.restore()
             }
         }
         ctx.restore()
