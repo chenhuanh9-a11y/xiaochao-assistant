@@ -200,7 +200,10 @@ class ImportedBrowseModeTests(unittest.TestCase):
         self.assertEqual(summary.missing_floors, len(base.pack.maps) * len(base.pack.floors) - 1)
         self.assertEqual(summary.first_preview[:2], (map_id, floor))
         self.assertEqual([item.id for item in summary.maps], [map_id])
-        self.assertEqual(summary.maps[0].name, base.pack.by_id[map_id].name)
+        from map_display_names import format_map_display_name
+        expected_name = format_map_display_name(
+            map_id, base.pack.by_id[map_id].name, season=info['season'], mode=info['mode'])
+        self.assertEqual(summary.maps[0].name, expected_name)
         self.assertEqual(len(summary.maps[0].variants), 1)
         self.assertEqual(summary.maps[0].variants[0].id, 'variant-01')
         self.assertEqual(summary.maps[0].variants[0].name, '合成浏览作者')

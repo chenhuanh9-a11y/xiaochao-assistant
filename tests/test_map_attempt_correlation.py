@@ -53,6 +53,9 @@ class MapInputEvidenceTests(unittest.TestCase):
             changed=SimpleNamespace(emit=Mock()))
         # Execute the real memory-only readiness predicate, but keep resource
         # inspection and action delivery offline with the production signature.
+        # _is_package_season is a staticmethod (state only). SimpleNamespace does
+        # not invoke that descriptor, and MethodType would pass the owner as state.
+        owner._is_package_season = coordinator_method('_is_package_season')
         owner._manual_floor_observation_ready = MethodType(
             coordinator_method('_manual_floor_observation_ready'), owner)
         owner._map_round_ready = MethodType(coordinator_method('_map_round_ready'), owner)

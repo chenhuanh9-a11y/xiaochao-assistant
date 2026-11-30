@@ -232,17 +232,25 @@ class ImportedGalleryDefaultUiTests(unittest.TestCase):
                         dict(name=name, clip=ancestor.objectName(), left=local.x(),
                              width=target.width(), viewport=ancestor.width()))
                     if local.y() < 0 or local.y() + target.height() > ancestor.height() + 1:
-                        holder['lastScroll'] = dict(name=name, phase=holder['phase'], clip=ancestor.objectName(),
-                            top=local.y(), height=target.height(), viewport=ancestor.height(),
-                            contentY=ancestor.property('contentY'))
-                        if ancestor.property('contentY') is not None:
-                            counts = holder.setdefault('clipScrollCounts', {})
-                            self.assertLess(counts.get(name, 0), 8, holder['lastScroll'])
-                            counts[name] = counts.get(name, 0) + 1
-                            center = ancestor.mapToScene(QPointF(ancestor.width()/2, ancestor.height()/2))
-                            QTest.wheelEvent(instance.main, center, QPoint(0, 120 if local.y() < 0 else -120))
-                            QTest.qWait(25)
-                        return False
+                        center_y = local.y() + target.height() / 2
+                        # An author card can be taller than the compact grid.
+                        # Once its top is aligned and its center is inside the clip,
+                        # that visible center is the click; the card cannot scroll
+                        # fully into a shorter viewport.
+                        fits_by_visible_center = (target.height() > ancestor.height() + 1
+                            and local.y() >= -1 and 0 <= center_y <= ancestor.height())
+                        if not fits_by_visible_center:
+                            holder['lastScroll'] = dict(name=name, phase=holder['phase'], clip=ancestor.objectName(),
+                                top=local.y(), height=target.height(), viewport=ancestor.height(),
+                                contentY=ancestor.property('contentY'))
+                            if ancestor.property('contentY') is not None:
+                                counts = holder.setdefault('clipScrollCounts', {})
+                                self.assertLess(counts.get(name, 0), 8, holder['lastScroll'])
+                                counts[name] = counts.get(name, 0) + 1
+                                center = ancestor.mapToScene(QPointF(ancestor.width()/2, ancestor.height()/2))
+                                QTest.wheelEvent(instance.main, center, QPoint(0, 120 if local.y() < 0 else -120))
+                                QTest.qWait(25)
+                            return False
                 ancestor = ancestor.parentItem()
             return True
 
@@ -419,10 +427,10 @@ class ImportedGalleryDefaultUiTests(unittest.TestCase):
                 if not instance.backend.model.rows or instance.backend.selectedImage == "":
                     return
                 if not holder.get('structureDone'):
-                    if click('galleryViewAuthor_s1-native-structure'):
+                    if click('galleryAuthor_s1-native-structure'):
                         holder['phase'] = 'structure-image'
                     return
-                if not click("galleryViewAuthor_" + PROFILE_ID):
+                if not click("galleryAuthor_" + PROFILE_ID):
                     return
                 holder["phase"] = "gallery-image"
                 return
@@ -478,7 +486,7 @@ class ImportedGalleryDefaultUiTests(unittest.TestCase):
                     return
                 image = item('galleryLargePreview')
                 if image is None or not image.isVisible():
-                    if not click('galleryViewAuthor_s1-native-structure'):
+                    if not click('galleryAuthor_s1-native-structure'):
                         return
                 holder['phase'] = 'structure-small-image'
                 return
@@ -605,7 +613,7 @@ class ImportedGalleryDefaultUiTests(unittest.TestCase):
                 self.assertFalse(capabilities['candidateObservation']['liveValidated'])
                 image = item('galleryLargePreview')
                 if image is None or not image.isVisible():
-                    if not click("galleryViewAuthor_" + PROFILE_ID):
+                    if not click("galleryAuthor_" + PROFILE_ID):
                         return
                 instance.main.resize(650, 470)
                 holder["captureDeadline"] = time.monotonic() + 0.18
@@ -620,7 +628,7 @@ class ImportedGalleryDefaultUiTests(unittest.TestCase):
                 # Enter detail through the real card if resizing shows the list.
                 image = item('galleryLargePreview')
                 if image is None or not image.isVisible():
-                    if not click('galleryViewAuthor_' + PROFILE_ID):
+                    if not click('galleryAuthor_' + PROFILE_ID):
                         return
                 holder["phase"] = "small-image"
                 return

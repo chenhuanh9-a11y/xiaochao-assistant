@@ -424,11 +424,12 @@ ClientHelp { objectName: "helpPanel"; anchors.fill: parent } }
         service.skipVersion()
         self.wait(lambda: not service.checking)
         self.assertTrue(service.announcementSkipped)
-        self.assertFalse(skip.property('enabled'))
+        # The skip control is hidden once this announcement is ignored.
+        self.assertFalse(skip.property('visible'))
         service._service.latest = replace(service._service.latest, notes='Same version, revised notice')
         service.changed.emit(); self.app.processEvents()
         self.assertFalse(service.announcementSkipped)
-        self.assertTrue(skip.property('enabled'))
+        self.assertTrue(skip.property('visible'))
         window.deleteLater()
         self.app.processEvents()
 
