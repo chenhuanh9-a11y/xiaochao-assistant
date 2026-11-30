@@ -6610,7 +6610,7 @@ class LiveRuntime:
         host = _AlignmentHost(engine, group, self._settings, steady=None if staged_observation is not None else (self._steady, steady_context,
             lambda context: not obsolete() and self._steady_is_current(context, captured),
             self._steady_signature(captured)), grid_runtime=self.grid_runtime,
-            trusted_map=not provisional_operation)
+            trusted_map=True)
         fit_started = time.monotonic()
         if provisional_operation:
             # Reuse only the current ticket's already verified fit. All residual,
