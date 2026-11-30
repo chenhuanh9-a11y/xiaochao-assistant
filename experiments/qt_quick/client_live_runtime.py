@@ -6130,9 +6130,8 @@ class LiveRuntime:
                 preparationObservation=preparation.observation_diagnostic() if preparing else {})
         if opened is not True:
             if action == "refresh_map" or self._retained_material_current(self._refresh_render_owner()):
-                from session_state_machine import map_probe_transition
-                probe_open = (observation.get("mapOpen") if engine.pack.mode == "difficult"
-                              else bool(observation.get("detected")))
+                from session_state_machine import map_probe_transition, passive_probe_open
+                probe_open = passive_probe_open(observation)
                 with self._lock:
                     if obsolete():
                         return self._receipt(action, payload, success=False, reason="cancelled-or-stale", stale=True)
