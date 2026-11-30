@@ -282,7 +282,8 @@ class SeasonAgnosticS2Tests(unittest.TestCase):
         from client_imported_admission import admit_import, available_base_contexts
         from client_imported_activation import activate_context
         from client_imported_providers import ImportedEngineFactories, SUPPORTED_CAPABILITIES
-        from client_imported_resources import _activation_refs, _context_metadata
+        from client_imported_resources import _activatable_context_keys, _context_metadata
+        from imported_resource_inventory import list_saved_versions
         from client_paths import RuntimePaths
 
         with tempfile.TemporaryDirectory(prefix="xingtu-s2-e2e-") as folder:
@@ -325,7 +326,10 @@ class SeasonAgnosticS2Tests(unittest.TestCase):
             self.assertEqual(season_label("s2"), "S2 · 极寒迷宫")
             self.assertEqual(floor_contract("nightmare", season="s2").floor_ids, ("-1", "-2", "-3"))
 
-            # Verify ImportedResourceService metadata & activation button generation works for S2!
+            # The saved inventory row is what the enable buttons are built from.
+            inventory = list_saved_versions(resolver, verify=False)
+            self.assertEqual(len(inventory.rows), 1)
+            self.assertEqual(_activatable_context_keys(inventory.rows[0]), ["s2:nightmare"])
             meta = _context_metadata("s2", "nightmare")
             self.assertEqual(meta["label"], "启用 S2 噩梦")
             self.assertEqual(meta["objectSuffix"], "-s2-nightmare")

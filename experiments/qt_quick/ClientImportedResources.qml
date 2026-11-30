@@ -188,7 +188,7 @@ Item {
         }
         RowLayout {
             Layout.fillWidth: true
-            Label { Layout.fillWidth: true; text: resourceService.message; wrapMode: Text.Wrap; color: "#354f75"; font.pixelSize: 14; textFormat: Text.PlainText }
+            Label { objectName: "resourceStatusMessage"; Layout.fillWidth: true; text: resourceService.message; wrapMode: Text.Wrap; color: resourceService.hasError ? "#b8364a" : "#354f75"; font.pixelSize: 14; textFormat: Text.PlainText }
             AppButton { text: "取消操作"; visible: resourceService.canCancel; onClicked: resourceService.cancel() }
         }
     }

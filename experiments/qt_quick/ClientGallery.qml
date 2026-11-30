@@ -198,10 +198,12 @@ Item {
                                     Label { width: parent.width; text: "+"; font.pixelSize: 46; color: importCard.enabled ? "#2f66eb" : "#8797b1"; horizontalAlignment: Text.AlignHCenter }
                                     Label { width: parent.width; text: "导入作者路线包"; font.bold: true; color: "#354f75"; horizontalAlignment: Text.AlignHCenter }
                                     Label {
+                                        objectName: "galleryImportCardHint"
                                         width: parent.width; leftPadding: 12; rightPadding: 12
                                         text: !page.supportsPackageImport ? galleryContextSelector.seasonLabel(backend.season) + " 暂不支持作者图包导入"
-                                            : backend.busy && backend.profiles.length === 0 ? "正在读取地图资源…"
                                             : page.packageActions && page.packageActions.recoveryPending ? "请先在图库管理中完成上次操作"
+                                            : page.packageOperationPending ? "请先完成当前的资源操作"
+                                            : backend.busy && backend.profiles.length === 0 ? "正在读取地图资源…"
                                             : "点一下，选择本机上的资源包"
                                         color: "#526785"; font.pixelSize: 11; wrapMode: Text.WordWrap; horizontalAlignment: Text.AlignHCenter
                                     }
@@ -319,7 +321,7 @@ Item {
             objectName: "gallerySelectionFooter"
             Layout.fillWidth: true; spacing: 6
             Label { text: "当前游戏路线：" + page.activeAuthorName(); color: "#354f75"; Layout.fillWidth: true; elide: Text.ElideRight }
-            Label { objectName: "galleryOperationMessage"; text: page.packageStatusOwner ? page.packageStatusOwner.message : backend.message; color: backend.hasError ? "#b8364a" : "#526785"; Layout.fillWidth: true; elide: Text.ElideRight; font.pixelSize: 11 }
+            Label { objectName: "galleryOperationMessage"; text: page.packageStatusOwner ? page.packageStatusOwner.message : backend.message; color: (page.packageStatusOwner ? !!page.packageStatusOwner.hasError : backend.hasError) ? "#b8364a" : "#526785"; Layout.fillWidth: true; elide: Text.ElideRight; font.pixelSize: 11 }
         }
     }
 }
