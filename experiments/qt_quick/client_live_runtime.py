@@ -1056,11 +1056,41 @@ class LiveRuntime:
                 self._s1_candidate_preference = (proposal["candidateScope"], proposal["mapId"])
                 from s1_pose_prior import AcknowledgedPose, isotropic_matrix
                 from s1_structure_selection import verified_pose
-                matrix = isotropic_matrix(proposal["fit"].get("matrixSourceToClient"))
+                import numpy as np
+                raw_mat = proposal["fit"].get("matrixSourceToClient")
+                matrix = isotropic_matrix(raw_mat)
+                fit_ok = verified_pose(proposal["fit"])
+                if matrix is None and raw_mat is not None:
+                    # S0 partial_wall_geometry can return a near-isotropic refined affine
+                    # matrix (e.g. sx/sy differing by ~1e-4). Project to clean isotropic
+                    # scale so S0 also populates pose prior and 200ms steady-scale cache.
+                    try:
+                        arr = np.asarray(raw_mat, dtype=np.float64)
+                        if (arr.shape == (3, 3) and np.isfinite(arr).all()
+                                and arr[0, 0] > 0 and arr[1, 1] > 0
+                                and np.allclose(arr[2], [0, 0, 1], rtol=0, atol=1e-6)):
+                            sx, sy = float(arr[0, 0]), float(arr[1, 1])
+                            scale_mean = 0.5 * (sx + sy)
+                            if (abs(sx - sy) / max(sx, sy) < 0.03
+                                    and abs(float(arr[0, 1])) < 0.03 * scale_mean
+                                    and abs(float(arr[1, 0])) < 0.03 * scale_mean):
+                                matrix = np.array([
+                                    [scale_mean, 0.0, float(arr[0, 2])],
+                                    [0.0, scale_mean, float(arr[1, 2])],
+                                    [0.0, 0.0, 1.0],
+                                ], dtype=np.float64)
+                                res = proposal["fit"].get("selectedRouteCurrentFrameResidual") or {}
+                                fit_ok = bool(
+                                    proposal["fit"].get("success") is True
+                                    and res.get("verified") is True
+                                    and res.get("poseVerifiedAgainstSharedStructure") is True
+                                )
+                    except (TypeError, ValueError):
+                        matrix = None
                 self._s1_candidate_pose_hint = (AcknowledgedPose(
                     self._mode, session.catalog.resource_key, proposal["mapId"], str(proposal["floor"]),
                     proposal["candidateScope"], self._render["frameId"], tuple(map(tuple, matrix)), True, True)
-                    if matrix is not None and verified_pose(proposal["fit"]) else None)
+                    if matrix is not None and fit_ok else None)
                 if self._s1_candidate_pose_hint is not None:
                     # Keep steady-scale cache scoped only to the currently acknowledged map.
                     mid = str(proposal["mapId"])

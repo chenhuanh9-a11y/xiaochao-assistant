@@ -448,10 +448,8 @@ class UniversalStructureEliminator:
         optional_room = getattr(self.engine, "qt_season", None) == "s1"
         make_scope = getattr(self.engine, "qt_resource_read_scope", None)
         resources = make_scope(cancelled=cancelled) if make_scope is not None else nullcontext()
-        grid_runtime = getattr(self.engine, "_qt_grid_runtime", None)
-        grid_scope = grid_runtime.fit_scope(cancelled) if grid_runtime is not None else nullcontext()
 
-        with resources, grid_scope, observation_scope(frame, enabled=optional_room, cancelled=cancelled):
+        with resources, observation_scope(frame, enabled=optional_room, cancelled=cancelled):
             obs_started = time.perf_counter()
             stage("extract", "started", 0.0)
             ctx = current_geometry(frame, observation_bounds=bounds)
