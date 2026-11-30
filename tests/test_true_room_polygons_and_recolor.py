@@ -154,6 +154,44 @@ class TrueRoomPolygonsTests(unittest.TestCase):
         self.assertIn(("m1", "1"), parsed)
         self.assertEqual(len(parsed[("m1", "1")]["rooms"]), 1)
 
+    def test_steady_bootstrap_trusted_map_accepts_known_scale_pan_with_dynamic_room(self):
+        from unittest.mock import patch
+        import idvb0059_steady as steady
+
+        obs = steady.Observation(
+            points=np.array([[10, 10], [20, 20]], dtype=np.int32),
+            observed_edges=np.ones((200, 200), dtype=np.uint8),
+            proposal_edges=np.ones((200, 200), dtype=np.uint8),
+            valid_mask=np.ones((200, 200), dtype=np.uint8),
+            origin=(50, 50),
+        )
+        prepared = steady.PreparedReference(
+            edge=np.zeros((400, 400), dtype=np.uint8),
+            k3=np.zeros((400, 400), dtype=np.uint8),
+            k5=np.zeros((400, 400), dtype=np.uint8),
+            shape=(400, 400),
+            distance=np.zeros((400, 400), dtype=np.float32),
+            reference_points=np.zeros((1, 2), dtype=np.int32),
+            pitch=0.0,
+            pitch_ratio=0.0,
+            binding={},
+            representation="test",
+        )
+        best_cand = dict(scale=1.0, offset=np.array([10.0, 10.0]), weightedScore=0.62,
+                         globalScore=0.60, spatiallyConsistent=False, hitPoints=40)
+        runner_cand = dict(scale=1.0, offset=np.array([120.0, 120.0]), weightedScore=0.32,
+                           globalScore=0.30, spatiallyConsistent=False, hitPoints=15)
+        with patch.object(steady, "_coarse_grid", return_value=([(10.0, 10.0, 40), (120.0, 120.0, 15)], {"initialCandidates": 2})), \
+             patch.object(steady, "_refine_many", return_value=[best_cand, runner_cand]), \
+             patch.object(steady, "_spatial", side_effect=lambda o, p, s, c: c):
+            strict_res = steady._bootstrap(obs, prepared, 1.0, lock_scale=True, trusted_map=False)
+            self.assertFalse(strict_res["accepted"])
+            self.assertEqual(strict_res["reason"], "SpatialPartitionsBelowThreshold")
+
+            trusted_res = steady._bootstrap(obs, prepared, 1.0, lock_scale=True, trusted_map=True)
+            self.assertTrue(trusted_res["accepted"], trusted_res)
+            self.assertTrue(trusted_res["diagnostics"].get("trustedBestEffort"))
+
 
 if __name__ == "__main__":
     unittest.main()

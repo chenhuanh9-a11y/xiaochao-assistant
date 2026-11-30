@@ -250,22 +250,40 @@ def attach_original_s1_scanner(engine, native, bundle):
     has_coord_assets = bool(coord_dir_rel)
     private_observer = None
     if has_coord_assets:
+        universal_fallback = None
         def private_coordinate_prepare(frame, pool_ids, floor, *, cancelled, stage=None, scale_hint=None):
-            nonlocal private_observer
+            nonlocal private_observer, universal_fallback
             from s1_private_experiment import PrivateCoordinateObserver
             if private_observer is None:
                 private_observer = PrivateCoordinateObserver(
                     engine, catalog, root / coord_dir_rel, read_resource=bundle.reader)
             from season_optional_room import observation_scope
             with observation_scope(frame, enabled=optional_room_enabled, cancelled=cancelled):
-                return private_observer.prepare(
+                report = private_observer.prepare(
                     frame, pool_ids, floor, cancelled=cancelled, stage=stage, scale_hint=scale_hint)
+            if (isinstance(report, dict)
+                    and report.get("coordinateVerified") is not True
+                    and report.get("reason") != "coordinate-work-obsolete"
+                    and not (callable(cancelled) and cancelled())
+                    and len(pool_ids) > 1):
+                from universal_structure_eliminator import UniversalStructureEliminator
+                if universal_fallback is None:
+                    universal_fallback = UniversalStructureEliminator(engine, catalog)
+                fallback = universal_fallback.prepare(
+                    frame, pool_ids, floor, cancelled=cancelled, stage=stage, scale_hint=scale_hint)
+                if (isinstance(fallback, dict)
+                        and fallback.get("coordinateVerified") is True
+                        and fallback.get("contradictedMapIds")):
+                    return fallback
+            return report
         private_coordinate_prepare._accepts_scale_hint = True
         def _clear_private_cache():
             if private_observer is not None:
                 flt = getattr(private_observer, "filter", None)
                 if flt is not None and hasattr(flt, "clear_cache"):
                     flt.clear_cache()
+            if universal_fallback is not None:
+                universal_fallback.clear_cache()
         private_coordinate_prepare.clear_cache = _clear_private_cache
         engine.qt_s1_private_coordinate_prepare = private_coordinate_prepare
         pose_index = None

@@ -1635,7 +1635,8 @@ class LiveRuntime:
                 from author_display_policy import shared_route_validation_spec
                 t0 = time.perf_counter()
                 res = steady_solve(frame_in, reference, scale_val, cancelled=cancel_fn,
-                                   coverage_state=coverage_val, prior_offset=offset_val)
+                                   coverage_state=coverage_val, prior_offset=offset_val,
+                                   trusted_map=bool(host.trusted_map))
                 diagnostics = dict(res.get("diagnostics") or {})
                 host._log("idvb0059-steady", mapId=map_id, floor=str(floor_in),
                           accepted=res.get("accepted"), reason=res.get("reason"),
