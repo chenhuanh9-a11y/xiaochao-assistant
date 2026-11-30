@@ -3069,9 +3069,19 @@ class LiveRuntime:
             pool = self._s1_private_pool
             if pool is None or not (2 <= len(pool.remaining) <= 3):
                 return self._receipt(action, payload, success=False, reason="assisted-candidate-pool-unavailable")
-            mid = str(payload.get("mapId") or self._s1_assisted_preview_map_id or self._provisional_display_map_id or "").strip()
-            if not mid or mid not in pool.remaining:
-                mid = pool.remaining[0]
+            requested = payload.get("mapId")
+            explicit = requested not in (None, "")
+            if explicit:
+                # A click names one remaining lookalike. Substituting another
+                # member would lock the wrong map after the pool moves.
+                mid = str(requested).strip()
+                if not mid or mid not in pool.remaining:
+                    return self._receipt(action, payload, success=False,
+                        reason="candidate-not-in-remaining-pool")
+            else:
+                mid = str(self._s1_assisted_preview_map_id or self._provisional_display_map_id or "").strip()
+                if not mid or mid not in pool.remaining:
+                    mid = pool.remaining[0]
             self._s1_manual_lock_previous_remaining = tuple(pool.remaining)
             self._s1_round_map_id = mid
             self._s1_round_manual_locked = True
