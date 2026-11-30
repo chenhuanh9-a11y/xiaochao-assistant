@@ -74,6 +74,25 @@ def map_closed_after_probe_misses(previous_misses: int, probe_open: bool, requir
     return misses, misses >= required
 
 
+def passive_probe_open(observation: dict | None) -> bool | None:
+    """Boolean open bit for a passive probe, or None when the reading is indeterminate.
+
+    ``mapOpen`` is the shared bit for nightmare and difficult. A null or
+    non-boolean value must not be rewritten from ``detected``: an unvalidated
+    detector is not evidence the player closed the map. When ``mapOpen`` is
+    absent, a boolean ``detected`` remains the S0 canvas bit.
+    """
+    if not isinstance(observation, dict):
+        return None
+    if "mapOpen" in observation:
+        value = observation.get("mapOpen")
+    else:
+        value = observation.get("detected")
+    if type(value) is bool:
+        return value
+    return None
+
+
 def map_probe_transition(
     map_is_open: bool,
     previous_misses: int,
