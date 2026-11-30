@@ -182,7 +182,8 @@ def load_imported_browse_context(resolver, mode, *, season='s0', cancelled=lambd
         resources.assert_current()
 
     if resources.base is None:
-        message = '尚未启用本模式的基础结构，请前往本地资源页。'
+        from route_scopes import structure_package_import_hint
+        message = "尚未启用本模式的基础结构。" + structure_package_import_hint() + "。"
     else:
         from imported_original_base import require_original_base
         from imported_resource_packages import PackageView

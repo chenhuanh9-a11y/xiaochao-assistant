@@ -12,7 +12,7 @@ from client_route_preview import PlazaThumbnailImages, load_preview, preview_fra
 from account_service import AccountError, AccountService, BLOCKED_CODES
 import route_plaza
 import route_submission
-from route_scopes import SCOPES
+from route_scopes import SCOPES, structure_package_import_hint
 
 
 class PlazaRows(ResourceRows):
@@ -230,6 +230,7 @@ class RoutePlazaService(QObject):
             self.previewChanged.emit()
             return
         if local is None and not self.account.username:
+            self._pending_action = ("preview", bool(point_numbers))
             self.openAccount()
             return
         self._preview_cancel = cancel = threading.Event()
@@ -592,7 +593,9 @@ class RoutePlazaService(QObject):
         if pending is not None and self._active and self._routes.get(pending.key) is pending:
             self.downloadRoute(pending.key)
         elif action and self._active:
-            if action[0] == "editor" and action[1] == self._editor_generation and self._editor_open:
+            if action[0] == "preview":
+                self.loadPreview(bool(action[1]))
+            elif action[0] == "editor" and action[1] == self._editor_generation and self._editor_open:
                 # Continue at the form; uploading still requires the user's Submit.
                 self.changed.emit()
             elif action[0] == "mine" and self._tab == "mine":
@@ -817,7 +820,7 @@ class RoutePlazaService(QObject):
         scope = route.scope
         if self.structure_available is None or self.structure_available(scope.season, scope.runtime_mode):
             return True
-        message = f"请先在「地图资源」导入「{scope.label}」结构包，再下载这套路线。"
+        message = structure_package_import_hint(scope.label) + "，再下载这套路线。"
         if self._active:
             self.downloadBlocked.emit(message)
         return False
@@ -896,7 +899,7 @@ class RoutePlazaService(QObject):
                        (f"（{'，'.join(lost)}，已跳过）" if lost else "") + "。" +
                        (route_plaza.NAVIGATION_UPDATE_MESSAGE + "。" if report.get("versionMismatchMaps") else "") +
                        (f"{report['legacyNavigationMaps']} 张旧路线缺少导航版本字段，已按历史网格校验导入。"
-                        if report.get("legacyNavigationMaps") else "") + "到「自定义地图」里选用。")
+                        if report.get("legacyNavigationMaps") else "") + "请到左侧「自定义」里选用。")
 
     @Slot()
     def cancelDownload(self):

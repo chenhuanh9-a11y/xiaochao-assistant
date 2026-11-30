@@ -20,7 +20,7 @@ from PIL import Image, ImageDraw
 
 from custom_maps import DEFAULT_COLOR, RouteError, draw_route, marker_groups
 from map_display_names import format_map_display_name
-from route_scopes import RouteScope
+from route_scopes import RouteScope, structure_package_import_hint
 
 
 _GRID_STEP = 4
@@ -287,7 +287,7 @@ class ImportedStructureRouteLibrary:
 
     def _load_from_resolver(self):
         if self.resolver is None:
-            self.error = f"请先在「地图资源」导入「{self.scope.label}」结构包"
+            self.error = structure_package_import_hint(self.scope.label)
             return
         try:
             snapshot = self.resolver.snapshot()
@@ -296,7 +296,7 @@ class ImportedStructureRouteLibrary:
             self.error = f"结构包读取失败：{error}"
             return
         if resources.base is None:
-            self.error = f"请先在「地图资源」导入「{self.scope.label}」结构包"
+            self.error = structure_package_import_hint(self.scope.label)
             return
         try:
             from imported_original_base import require_original_base
