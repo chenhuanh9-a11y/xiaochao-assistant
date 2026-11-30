@@ -13,6 +13,8 @@ import threading
 
 from PySide6.QtCore import QObject, Property, QRunnable, QThreadPool, QTimer, Qt, QUrl, Signal, Slot
 
+from backend import ResourceRows
+
 from client_paths import APP_ROOT, runtime_paths, editor_library_usable, _no_links
 if str(APP_ROOT) not in sys.path:
     sys.path.insert(0, str(APP_ROOT))
@@ -21,6 +23,16 @@ from scoped_route_library import ScopedRouteLibrary
 from custom_maps import (COLORS, DEFAULT_COLOR, DEFAULT_GALLERY_FILE, FLOORS, FLOOR_LABELS,
                          GALLERY_SCHEMA, MAX_POINTS, CustomMapLibrary, GalleryStore,
                          RouteError, insertion_index, marker_groups)
+
+
+class _EditorRows(ResourceRows):
+    """Stable card/point rows. Equal refreshes emit nothing, so scroll and focus stay."""
+
+    fields = ("key", "id", "name", "modelData")
+
+    def __init__(self, parent):
+        super().__init__()
+        self.setParent(parent)
 
 
 class _Signals(QObject):
@@ -96,6 +108,11 @@ class CustomGalleryService(QObject):
                            imageUrl="", imageWidth=0, imageHeight=0, planError="", canUndo=False,
                            canRedo=False, available=False, libraryMessage="正在读取自定义图集")
         self._message = ""
+        self._gallery_rows = _EditorRows(self)
+        self._map_rows = _EditorRows(self)
+        self._floor_rows = _EditorRows(self)
+        self._point_rows = _EditorRows(self)
+        self._publish_editor_models()
         QTimer.singleShot(0, self.refresh)
 
     def _snapshot(self):
@@ -110,6 +127,10 @@ class CustomGalleryService(QObject):
                     canUse=self._use_handler is not None and not self._data_error, inUse=self._in_use)
 
     snapshot = Property("QVariantMap", _snapshot, notify=changed)
+    galleryModel = Property(QObject, lambda service: service._gallery_rows, constant=True)
+    mapModel = Property(QObject, lambda service: service._map_rows, constant=True)
+    floorModel = Property(QObject, lambda service: service._floor_rows, constant=True)
+    pointModel = Property(QObject, lambda service: service._point_rows, constant=True)
     busy = Property(bool, lambda s: s._busy, notify=changed)
     message = Property(str, lambda s: s._message, notify=changed)
     pendingWrites = Property(bool, lambda s: s._plaza_pending is not None, notify=changed)
@@ -314,6 +335,21 @@ class CustomGalleryService(QObject):
             self._load()
             raise
 
+    def _publish_editor_models(self):
+        """UI thread only. Index-keyed points and id-keyed cards update in place."""
+        def build(items, key_of):
+            rows = []
+            for index, item in enumerate(items or []):
+                key = key_of(index, item)
+                rows.append(dict(key=key, id=str(item.get("id", key)), name=str(item.get("name", "")),
+                                 modelData=item))
+            return rows
+        state = self._state
+        self._gallery_rows.reconcile(build(state.get("galleries"), lambda _index, item: str(item.get("id"))))
+        self._map_rows.reconcile(build(state.get("maps"), lambda _index, item: str(item.get("id"))))
+        self._floor_rows.reconcile(build(state.get("floors"), lambda _index, item: str(item.get("id"))))
+        self._point_rows.reconcile(build(state.get("points"), lambda index, _item: str(index)))
+
     def _state_for_selection(self):
         store = self._store
         galleries = [dict(id=gid, name=name, readonly=ro, source=store.source(gid),
@@ -379,6 +415,7 @@ class CustomGalleryService(QObject):
                 return
             if state is not None:
                 self._state = state
+                self._publish_editor_models()
             self._message = str(error) if error else (self._data_error or message)
             self.changed.emit()
             if galleries_changed and not error:

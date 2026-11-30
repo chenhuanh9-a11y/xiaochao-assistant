@@ -391,6 +391,46 @@ class GalleryLayoutTests(unittest.TestCase):
         self.assertFalse(self.item("galleryUseAuthor").isEnabled())
         self.assertFalse(self.warnings, "\n".join(self.warnings))
 
+    def test_author_grid_keeps_scroll_across_author_floor_and_context_reload(self):
+        many = [dict(id=f"author-{i}", name=f"作者{i}", runtimeSelectable=True, available=8,
+                     availableMaps=8, mapCount=8, previewUrl=self.backend.image) for i in range(12)]
+        self.backend._profiles_override = many
+        self.backend.changed.emit()
+        QTest.qWait(30)
+        grid = self.item("galleryAuthorGrid")
+        target = min(700, max(0, grid.property("contentHeight") - grid.property("height") - 10))
+        self.assertGreater(target, 100)
+        grid.setProperty("contentY", target)
+        QTest.qWait(20)
+        self.backend.setProfile("author-9")
+        QTest.qWait(30)
+        self.assertAlmostEqual(grid.property("contentY"), target, delta=1)
+        self.backend.setFloor("2")
+        QTest.qWait(30)
+        self.assertAlmostEqual(grid.property("contentY"), target, delta=1)
+        # Backend.setContext saves the scroll, clears the cards, then emits
+        # viewChanged before the worker publishes the next season.
+        self.backend.viewChanging.emit(self.backend.viewKey)
+        self.backend._season, self.backend._mode = "s1", "difficult"
+        self.backend._profiles_override = [dict(id="pending", name="读取中", runtimeSelectable=False,
+                                                 available=0, availableMaps=0, mapCount=0, previewUrl="")]
+        self.backend._busy = True
+        self.backend.changed.emit()
+        self.backend.viewChanged.emit(self.backend.viewKey)
+        QTest.qWait(30)
+        self.backend.viewChanging.emit(self.backend.viewKey)
+        self.backend._season, self.backend._mode = "s0", "nightmare"
+        self.backend.changed.emit()
+        self.backend.viewChanged.emit(self.backend.viewKey)
+        QTest.qWait(20)
+        self.assertLess(grid.property("contentY"), 30)
+        self.backend._profiles_override = many
+        self.backend._busy = False
+        self.backend.changed.emit()
+        QTest.qWait(80)
+        self.assertAlmostEqual(grid.property("contentY"), target, delta=1)
+        self.assertFalse(self.warnings, "\n".join(self.warnings))
+
     def test_wide_preview_reserves_actual_height_for_coverage_caption(self):
         def coverage(item):
             if str(item.property("text") or "").startswith("本地覆盖 "):

@@ -37,7 +37,7 @@ Dialog {
             objectName: "routeComments"
             Layout.fillWidth: true; Layout.fillHeight: true
             clip: true; spacing: 8
-            model: root.detail.comments || []
+            model: routePlazaService.commentModel
             ScrollBar.vertical: ScrollBar {}
             delegate: Rectangle {
                 id: row

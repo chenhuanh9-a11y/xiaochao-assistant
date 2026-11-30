@@ -335,6 +335,81 @@ class CustomGalleryTests(unittest.TestCase):
         engine.deleteLater()
         APP.processEvents()
 
+    def test_editor_lists_keep_scroll_and_focus_when_points_change(self):
+        from PySide6.QtCore import QEvent, Qt, QCoreApplication
+        from PySide6.QtQml import QQmlApplicationEngine
+        from PySide6.QtTest import QTest
+        import shiboken6
+        self.call("createGallery", "长列表")
+        gid = self.service.snapshot["selectedGallery"]
+        points = [dict(floor="1", x=float(i), y=1.0, kind="via", room=None, color="#63CAFF") for i in range(18)]
+        self.assertTrue(self.service._store.set_route(gid, "synthetic-map", points))
+        self.call("refresh")
+        self.call("selectMap", "synthetic-map")
+        self.assertEqual(len(self.service.snapshot["points"]), 18)
+        engine = QQmlApplicationEngine()
+        warnings = []
+        engine.warnings.connect(lambda rows: warnings.extend(str(row) for row in rows))
+        engine.rootContext().setContextProperty("customGalleryService", self.service)
+        engine.rootContext().setContextProperty("settingsService", self.settings)
+        engine.loadData(b'''import QtQuick
+import QtQuick.Controls.Basic
+ApplicationWindow { visible: true; width: 1180; height: 820
+ClientCustomGallery { anchors.fill: parent; anchors.margins: 12 }
+}''', QUrl.fromLocalFile(str(Path(__file__).with_name("editor-scroll-harness.qml"))))
+        self.assertTrue(engine.rootObjects(), warnings)
+        window = engine.rootObjects()[0]
+
+        def find(name):
+            def walk(item):
+                if item is None:
+                    return None
+                if item.objectName() == name:
+                    return item
+                for child in item.childItems():
+                    found = walk(child)
+                    if found is not None:
+                        return found
+                return None
+            return walk(window.contentItem())
+
+        try:
+            QTest.qWait(40)
+            listing = find("customPointList")
+            self.assertGreater(listing.property("count"), 12)
+            self.assertGreater(listing.property("contentHeight"), listing.property("height") + 40)
+            target = listing.property("contentHeight") - listing.property("height") - 8
+            listing.setProperty("contentY", target)
+            QTest.qWait(20)
+            button = None
+            def walk_button(item):
+                nonlocal button
+                if button is not None or not shiboken6.isValid(item):
+                    return
+                if item.property("text") == "下移":
+                    button = item
+                    return
+                for child in item.childItems():
+                    walk_button(child)
+            walk_button(listing)
+            self.assertIsNotNone(button)
+            button.forceActiveFocus()
+            QTest.qWait(20)
+            self.assertTrue(button.hasActiveFocus())
+            before = self.service.pointModel.mutations
+            self.call("movePoint", 2, -1)
+            QTest.qWait(30)
+            self.assertAlmostEqual(listing.property("contentY"), target, delta=1)
+            self.assertTrue(shiboken6.isValid(button))
+            self.assertTrue(button.hasActiveFocus())
+            self.assertLess(self.service.pointModel.mutations - before, 8)
+            self.assertFalse(warnings, warnings)
+        finally:
+            window.close()
+            engine.deleteLater()
+            QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+            APP.processEvents()
+
 
 
 def _unsupported_export_link():

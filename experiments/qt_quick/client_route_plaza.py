@@ -24,6 +24,10 @@ class SubmissionRows(ResourceRows):
     fields = ("key", "title", "description", "revision", "status", "statusLabel", "reason", "updatedDate", "editable", "withdrawable", "canSubmit")
 
 
+class CommentRows(ResourceRows):
+    fields = ("key", "id", "author", "body", "liked", "likeCount", "mine", "modelData")
+
+
 class _Signals(QObject):
     done = Signal(object, object)
     progress = Signal(object)
@@ -80,6 +84,8 @@ class RoutePlazaService(QObject):
             galleries.scopeChanged.connect(self._scope_changed)
         self.model = PlazaRows()
         self.submissions = SubmissionRows()
+        self.comments = CommentRows()
+        self.comments.setParent(self)
         self.pool = QThreadPool(self)
         self.pool.setMaxThreadCount(1)
         self._routes = {}
@@ -136,6 +142,7 @@ class RoutePlazaService(QObject):
     previewState = Property("QVariantMap", lambda s: dict(s._preview), notify=previewChanged)
     routeModel = Property(QObject, lambda s: s.model, constant=True)
     submissionModel = Property(QObject, lambda s: s.submissions, constant=True)
+    commentModel = Property(QObject, lambda s: s.comments, constant=True)
     @Slot()
     def refreshAvailability(self):
         if self._closed or self._closing:
@@ -286,12 +293,14 @@ class RoutePlazaService(QObject):
         self._detail = dict(title=route.title, description=route.description, author=route.author,
                             versionId=route.version_id, comments=[], likeCount=route.like_count,
                             commentCount=route.comment_count, liked=False, myCommentId="", nextOffset=None)
+        self._sync_comments()
         self._engage("GET", "/comments", public=True)
 
     @Slot()
     def closeDetails(self):
         self._detail_version = ""
         self._detail = {}
+        self._sync_comments()
         self.changed.emit()
 
     def _engage(self, method, suffix, body=None, *, public=False, append=False, report=False):
@@ -385,7 +394,16 @@ class RoutePlazaService(QObject):
             commentCount=route_plaza._count(result.get("comment_count")), liked=result.get("liked_by_me") is True,
             myCommentId=str(result.get("my_comment_id") or ""),
             nextOffset=following if type(following) is int and 0 <= following <= 100000 else None)
+        self._sync_comments()
         self.changed.emit()
+
+    def _sync_comments(self):
+        rows = []
+        for row in self._detail.get("comments") or []:
+            rows.append(dict(key=row["id"], id=row["id"], author=row["author"], body=row["body"],
+                             liked=bool(row["liked"]), likeCount=int(row["likeCount"]), mine=bool(row["mine"]),
+                             modelData=dict(row)))
+        self.comments.reconcile(rows)
 
     def _visible_recovery_code(self):
         # Only expose an unacknowledged code belonging to the current account.
