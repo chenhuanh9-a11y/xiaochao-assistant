@@ -497,9 +497,10 @@ class UniversalStructureEliminator:
                 return fail("coordinate-work-obsolete", observationMs=obs_ms)
 
             compatible, contradicted, checks, door_fallback = outcome
-            # Zoom-safety fallback: if a hinted scale produced zero compatible maps,
-            # retry across the full scale range before deciding anything.
-            if not compatible and use_hint is not None:
+            # A scale hint is a previous zoom, not proof of this frame. It must
+            # not be the only reason a map leaves the pool.
+            if use_hint is not None and not compatible:
+                # Hint rejected every map: retry the full range before deciding.
                 outcome = self._evaluate_pool(
                     frame, ctx, ids, str(floor), wall_points, interior_points,
                     coarse, points, scale_hint=None, cancelled=cancelled,
@@ -509,6 +510,29 @@ class UniversalStructureEliminator:
                     stage("compare", "cancelled", (time.perf_counter() - cmp_started) * 1000)
                     return fail("coordinate-work-obsolete", observationMs=obs_ms)
                 compatible, contradicted, checks, door_fallback = outcome
+            elif use_hint is not None and contradicted:
+                # Hint kept a lookalike and dropped someone else. Confirm each
+                # drop on an unrestricted scale search. A map the full search
+                # still supports stays in the pool, so the hint cannot unique-lock
+                # the wrong member. Maps the hint already supports are kept.
+                confirmed = self._evaluate_pool(
+                    frame, ctx, tuple(contradicted), str(floor), wall_points, interior_points,
+                    coarse, points, scale_hint=None, cancelled=cancelled,
+                    observed_door=observed_door,
+                )
+                if confirmed is None or cancelled():
+                    stage("compare", "cancelled", (time.perf_counter() - cmp_started) * 1000)
+                    return fail("coordinate-work-obsolete", observationMs=obs_ms)
+                rescued, _still_out, rescued_checks, _rescued_door_fallback = confirmed
+                if rescued:
+                    rescued_set = set(rescued)
+                    by_id = {row["mapId"]: row for row in checks}
+                    for row in rescued_checks:
+                        if row["mapId"] in rescued_set:
+                            by_id[row["mapId"]] = row
+                    compatible = [mid for mid in ids if mid in set(compatible) or mid in rescued_set]
+                    contradicted = [mid for mid in ids if mid not in set(compatible)]
+                    checks = [by_id[mid] for mid in ids]
 
             cmp_ms = (time.perf_counter() - cmp_started) * 1000
             stage("compare", "finished", cmp_ms)
