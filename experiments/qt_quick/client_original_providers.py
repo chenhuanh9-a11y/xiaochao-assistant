@@ -236,7 +236,9 @@ def _build_original_engine(base_view, controls_view, paths, *, season, mode, req
 def attach_original_s1_scanner(engine, native, bundle):
     """Season-agnostic structure scanner + geometry index + optional common-coordinate filter."""
     root = bundle.reader.root
-    season = getattr(engine, 'qt_season', bundle.season)
+    season = getattr(engine, 'qt_season', None)
+    if season is None:
+        season = bundle.season
     optional_room_enabled = (season == 's1'
         or bundle.interfaces.get('optionalRoomProfile') == 's1-treasure-room-v1')
 

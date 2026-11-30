@@ -177,12 +177,14 @@ class InputSeparationTests(unittest.TestCase):
             self.assertEqual(actions, [])
             self.assertEqual(notices, [])
             self.assertEqual(c.message, 'legacy status')
-            c.startRound = Mock()
+            # Hotkeys start the round without opening the controls panel.
+            # startRound() is the visible button and passes show_controls=True.
+            c._start_round = Mock()
             c._native_action('start-round')
-            c.startRound.assert_called_once()
-            c.startRound.reset_mock()
+            c._start_round.assert_called_once_with(show_controls=False)
+            c._start_round.reset_mock()
             c._native_action('toggle-round')
-            c.startRound.assert_called_once()
+            c._start_round.assert_called_once_with(show_controls=False)
 
     def test_binding_message_distinguishes_idle_from_explicit_preparation(self):
         for mode in ('nightmare', 'difficult'):
