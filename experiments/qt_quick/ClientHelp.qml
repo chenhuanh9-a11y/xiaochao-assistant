@@ -40,20 +40,26 @@ Item {
                                 id: tutorialEntry
                                 required property var modelData
                                 objectName: "helpTutorial-" + modelData.id
-                                Layout.fillWidth: true; implicitHeight: 58
+                                Layout.fillWidth: true
+                                implicitHeight: Math.max(64, tutorialBody.implicitHeight + 20)
                                 Accessible.name: modelData.title
                                 onClicked: tutorialService.open(modelData.id)
                                 contentItem: RowLayout {
+                                    id: tutorialBody
                                     spacing: 8
                                     ColumnLayout {
                                         Layout.fillWidth: true; spacing: 3
                                         Label { text: tutorialEntry.modelData.title; font.bold: true; color: "#17365e"; font.pixelSize: 14 }
-                                        Label { text: tutorialEntry.modelData.summary; color: "#8a95a8"; font.pixelSize: 13; Layout.fillWidth: true; elide: Text.ElideRight }
+                                        Label {
+                                            objectName: "helpTutorialSummary"
+                                            text: tutorialEntry.modelData.summary; color: "#526785"; font.pixelSize: 13
+                                            Layout.fillWidth: true; wrapMode: Text.WordWrap
+                                        }
                                     }
                                     Label { visible: tutorialEntry.modelData.done; text: "已看完"; color: "#17775a"; font.bold: true; font.pixelSize: 11 }
-                                    Label { text: "›"; color: "#8a95a8"; font.pixelSize: 16 }
+                                    Label { text: "›"; color: "#526785"; font.pixelSize: 16 }
                                 }
-                                background: Rectangle { radius: 10; color: tutorialEntry.hovered ? "#e9effd" : "#f5f7fb"; border.width: tutorialEntry.activeFocus ? 2 : 0; border.color: "#2f66eb" }
+                                background: Rectangle { radius: 10; color: tutorialEntry.down ? "#dce6fc" : tutorialEntry.hovered ? "#e9effd" : "#f5f7fb"; border.width: tutorialEntry.activeFocus ? 2 : 0; border.color: "#2f66eb" }
                             }
                         }
                     }

@@ -162,9 +162,10 @@ ApplicationWindow {
                 }
                 Item { Layout.fillHeight: true }
                 Label {
+                    objectName: "clientVersionLabel"
                     visible: !root.compactRail
                     text: infoService.facts.version
-                    color: "#7b91b2"; font.pixelSize: 10
+                    color: "#526785"; font.pixelSize: 10
                     Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter
                     wrapMode: Text.WordWrap
                 }

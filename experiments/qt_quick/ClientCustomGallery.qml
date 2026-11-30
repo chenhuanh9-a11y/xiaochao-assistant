@@ -159,11 +159,12 @@ Item {
                 color: "white"; radius: 16; border.width: 1; border.color: "#e3e9f3"
                 ColumnLayout {
                     anchors.fill: parent; anchors.margins: 12; spacing: 10
-                    RowLayout {
+                    Flow {
                         Layout.fillWidth: true; spacing: 6
+                        width: parent.width
                         ComboBox {
                             objectName: "customFloorChoice"
-                            Layout.preferredWidth: 84
+                            implicitWidth: 104
                             model: root.state.floors; textRole: "name"; valueRole: "id"
                             currentIndex: root.selectedIndex(root.state.floors, root.state.selectedFloor)
                             enabled: !root.state.busy && !root.state.pendingKind
@@ -174,7 +175,7 @@ Item {
                             delegate: Button {
                                 id: swatch
                                 required property var modelData
-                                implicitWidth: 28; implicitHeight: 32
+                                implicitWidth: 36; implicitHeight: 36
                                 focusPolicy: Qt.StrongFocus; hoverEnabled: true
                                 Accessible.name: "路线颜色：" + modelData.name
                                 ToolTip.visible: hovered; ToolTip.text: modelData.name
@@ -184,12 +185,12 @@ Item {
                                 onClicked: customGalleryService.setColor(modelData.value)
                             }
                         }
-                        Item { Layout.fillWidth: true }
                         AppButton {
-                            text: root.state.newStart ? "取消新起点" : "新起点"; implicitWidth: 86
+                            objectName: "customNewStart"
+                            text: root.state.newStart ? "取消新起点" : "新起点"
                             enabled: !root.state.readonly && !root.state.busy
                             ToolTip.visible: hovered; ToolTip.delay: 300
-                            ToolTip.text: "从下一个点开始另起一段独立路线（跨楼层画线时也可先点此按钮）"
+                            ToolTip.text: root.state.readonly ? "默认图库只读，复制后才能绘制" : "从下一个点开始另起一段独立路线（跨楼层画线时也可先点此按钮）"
                             onClicked: customGalleryService.toggleNewStart()
                         }
                     }
@@ -256,35 +257,62 @@ Item {
                         }
                     }
                 }
-                Label { anchors.centerIn: parent; width: parent.width-40; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap; color: "#526785"; visible: !root.state.imageUrl; text: root.state.libraryMessage || "请选择一张地图" }
+                Label {
+                    objectName: "customMapStatus"
+                    anchors.centerIn: parent; width: parent.width-40
+                    horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap; color: "#526785"
+                    visible: !root.state.imageUrl || art.status === Image.Loading || art.status === Image.Error
+                    text: !root.state.imageUrl ? (root.state.libraryMessage || "请选择一张地图")
+                        : art.status === Image.Error ? "地图读取失败，请刷新后重试" : "正在读取地图…"
+                }
             }
                 }
             }
             Rectangle {
                 Layout.preferredWidth: root.width < 1000 ? 200 : 230; Layout.minimumWidth: 190; Layout.maximumWidth: 230
                 Layout.fillHeight: true; color: "white"; radius: 16; border.width: 1; border.color: "#e3e9f3"
-                ColumnLayout {
-                    anchors.fill: parent; anchors.margins: 12; spacing: 8
-                    Label { text: "目标顺序"; color: "#183a73"; font.pixelSize: 15; font.bold: true }
-                    Label { text: "点房间选择目标，点走廊添加必经点。"; color: "#526785"; wrapMode: Text.WordWrap; Layout.fillWidth: true }
-                    ListView {
-                        id: points
-                        objectName: "customPointList"
-                        Layout.fillWidth: true; Layout.fillHeight: true; clip: true
-                        model: root.state.points; spacing: 8
-                        ScrollBar.vertical: ScrollBar {}
-                        delegate: ColumnLayout {
-                            required property int index
-                            required property var modelData
-                            width: points.width; spacing: 4
-                            Label { text: (parent.index+1)+". "+root.floorLabel(parent.modelData.floor)+" "+(parent.modelData.start ? "起点 · " : "")+(parent.modelData.kind === "room" ? "房间" : "必经点"); color: "#354f75"; Layout.fillWidth: true; elide: Text.ElideRight }
-                            RowLayout {
-                                AppButton { text: "上移"; implicitWidth: 48; implicitHeight: 30; enabled: parent.parent.index>0 && !root.state.readonly && !root.state.busy; onClicked: customGalleryService.movePoint(parent.parent.index,-1) }
-                                AppButton { text: "下移"; implicitWidth: 48; implicitHeight: 30; enabled: parent.parent.index<root.state.points.length-1 && !root.state.readonly && !root.state.busy; onClicked: customGalleryService.movePoint(parent.parent.index,1) }
-                                AppButton { text: "移除"; implicitWidth: 48; implicitHeight: 30; enabled: !root.state.readonly && !root.state.busy; onClicked: customGalleryService.removePoint(parent.parent.index) }
+                Flickable {
+                    id: pointPane
+                    objectName: "customPointPane"
+                    anchors.fill: parent; anchors.margins: 12
+                    clip: true; boundsBehavior: Flickable.StopAtBounds
+                    contentWidth: width
+                    contentHeight: pointColumn.implicitHeight
+                    ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                    ColumnLayout {
+                        id: pointColumn
+                        width: pointPane.width; spacing: 8
+                        Label { text: "目标顺序"; color: "#183a73"; font.pixelSize: 15; font.bold: true }
+                        Label {
+                            text: root.state.readonly ? "默认图库只读。复制后才能添加目标。" : "点房间选择目标，点走廊添加必经点。"
+                            color: "#526785"; wrapMode: Text.WordWrap; Layout.fillWidth: true
+                        }
+                        ListView {
+                            id: points
+                            objectName: "customPointList"
+                            Layout.fillWidth: true
+                            // One wrapped action row (上移/下移/移除) stays inside the list.
+                            // Further points scroll here; the pane scrolls if the window is shorter.
+                            readonly property int rowFloor: 112
+                            implicitHeight: Math.min(Math.max(rowFloor, contentHeight), Math.max(rowFloor, pointPane.height - 150))
+                            Layout.preferredHeight: implicitHeight
+                            clip: true
+                            model: root.state.points; spacing: 8
+                            ScrollBar.vertical: ScrollBar {}
+                            delegate: ColumnLayout {
+                                id: pointRow
+                                required property int index
+                                required property var modelData
+                                width: points.width; spacing: 4
+                                Label { text: (pointRow.index+1)+". "+root.floorLabel(pointRow.modelData.floor)+" "+(pointRow.modelData.start ? "起点 · " : "")+(pointRow.modelData.kind === "room" ? "房间" : "必经点"); color: "#354f75"; Layout.fillWidth: true; elide: Text.ElideRight }
+                                Flow {
+                                    Layout.fillWidth: true; spacing: 6; width: parent.width
+                                    AppButton { objectName: "customPointUp_" + pointRow.index; text: "上移"; enabled: pointRow.index>0 && !root.state.readonly && !root.state.busy; onClicked: customGalleryService.movePoint(pointRow.index,-1) }
+                                    AppButton { objectName: "customPointDown_" + pointRow.index; text: "下移"; enabled: pointRow.index<root.state.points.length-1 && !root.state.readonly && !root.state.busy; onClicked: customGalleryService.movePoint(pointRow.index,1) }
+                                    AppButton { objectName: "customPointRemove_" + pointRow.index; text: "移除"; enabled: !root.state.readonly && !root.state.busy; onClicked: customGalleryService.removePoint(pointRow.index) }
+                                }
                             }
                         }
-                    }
                     RowLayout {
                         AppButton { text: "撤销"; Layout.fillWidth: true; implicitWidth: 70; enabled: root.state.canUndo && !root.state.busy; onClicked: customGalleryService.undo() }
                         AppButton { text: "重做"; Layout.fillWidth: true; implicitWidth: 70; enabled: root.state.canRedo && !root.state.busy; onClicked: customGalleryService.redo() }
@@ -292,9 +320,10 @@ Item {
                     AppButton { text: "清空路线"; Layout.fillWidth: true; enabled: root.state.points.length>0 && !root.state.readonly && !root.state.busy; onClicked: customGalleryService.requestClearRoute() }
                     Label { visible: root.state.readonly; text: "默认图库只读，复制后即可绘制。"; color: "#526785"; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                     AppButton { visible: root.state.readonly; text: "复制后编辑"; Layout.fillWidth: true; enabled: !root.state.busy && !root.state.dataError; onClicked: root.askName("copy", (root.state.galleryName || "路线") + "副本") }
+                        }
+                    }
                 }
             }
-        }
         Label { text: root.state.busy ? "正在保存或规划…" : (root.state.message || root.state.planError || (root.state.readonly ? "默认图库只读，可复制后编辑" : "路线修改后自动保存")); wrapMode: Text.WordWrap; Layout.fillWidth: true; color: root.state.planError ? "#a34837" : "#526785" }
     }
     Dialog {

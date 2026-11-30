@@ -28,9 +28,14 @@ Window {
         Rectangle {
             x: 0; y: 0; width: parent.width; height: 56
             color: Qt.rgba(0.87, 0.92, 1, overlay.controlAlpha)
-            Label { x: 18; anchors.verticalCenter: parent.verticalCenter; text: "星图 · 浏览预览"; color: "#183a73"; font.bold: true; font.pixelSize: 14 }
+            Label {
+                x: 18; anchors.verticalCenter: parent.verticalCenter
+                width: Math.max(40, parent.width - 26 - headerActions.width)
+                text: "星图 · 浏览预览"; color: "#183a73"; font.bold: true; font.pixelSize: 14
+                elide: Text.ElideRight
+            }
             MouseArea {
-                width: parent.width - 100; height: parent.height
+                width: Math.max(0, parent.width - headerActions.width - 16); height: parent.height
                 property real startX: 0
                 property real startY: 0
                 onPressed: function(mouse) { startX = mouse.x; startY = mouse.y }
@@ -39,10 +44,11 @@ Window {
                 }
             }
             Row {
+                id: headerActions
                 anchors.right: parent.right; anchors.rightMargin: 8; anchors.verticalCenter: parent.verticalCenter
                 spacing: 4
-                AppButton { objectName: "collapseButton"; text: overlay.expanded ? "收起" : "展开"; implicitWidth: 50; onClicked: overlay.expanded = !overlay.expanded }
-                AppButton { text: "关闭"; implicitWidth: 50; onClicked: overlay.hide() }
+                AppButton { objectName: "collapseButton"; text: overlay.expanded ? "收起" : "展开"; onClicked: overlay.expanded = !overlay.expanded }
+                AppButton { objectName: "overlayClose"; text: "关闭"; onClicked: overlay.hide() }
             }
         }
         ColumnLayout {

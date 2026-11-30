@@ -153,15 +153,28 @@ Item {
                         Rectangle {
                             visible: !author.modelData.importCard
                             anchors.fill: parent; anchors.rightMargin: authors.columns === 2 ? 8 : 0; anchors.bottomMargin: 10
-                            radius: 12; color: backend.profileId === author.modelData.id ? "#e7effc" : "white"
+                            radius: 12
+                            color: authorTap.pressed ? "#d7e4fb" : backend.profileId === author.modelData.id ? "#e7effc" : authorTap.containsMouse ? "#f4f8ff" : "white"
                             border.width: backend.profileId === author.modelData.id || authorTap.activeFocus ? 2 : 1
                             border.color: backend.profileId === author.modelData.id || authorTap.activeFocus ? "#2f66eb" : "#d6e0ef"
                             ColumnLayout {
                                 anchors.fill: parent; anchors.margins: 12; spacing: 6
                                 Rectangle {
                                     Layout.fillWidth: true; Layout.preferredHeight: 112; color: "#edf1f7"; radius: 6
-                                    Image { anchors.fill: parent; anchors.margins: 5; source: author.modelData.previewUrl || ""; sourceSize: Qt.size(360,240); asynchronous: true; cache: !source.toString().startsWith("image://importedgallery/"); fillMode: Image.PreserveAspectFit }
-                                    Label { anchors.centerIn: parent; width: parent.width - 12; visible: !author.modelData.previewUrl; text: "安装后可预览作者图"; color: "#526785"; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap; font.pixelSize: 11 }
+                                    Image {
+                                        id: authorPreview
+                                        anchors.fill: parent; anchors.margins: 5
+                                        source: author.modelData.previewUrl || ""
+                                        sourceSize: Qt.size(360,240); asynchronous: true
+                                        cache: !source.toString().startsWith("image://importedgallery/")
+                                        fillMode: Image.PreserveAspectFit
+                                    }
+                                    Label {
+                                        anchors.centerIn: parent; width: parent.width - 12
+                                        visible: !author.modelData.previewUrl || authorPreview.status === Image.Error
+                                        text: author.modelData.previewUrl && authorPreview.status === Image.Error ? "预览读取失败" : "安装后可预览作者图"
+                                        color: "#526785"; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap; font.pixelSize: 11
+                                    }
                                 }
                                 Label { Layout.fillWidth: true; text: author.modelData.name; textFormat: Text.PlainText; color: "#183a73"; font.bold: true; elide: Text.ElideRight }
                                 Label { text: author.modelData.userProvided ? "作者路线" : author.modelData.availableMaps > 0 ? "本地已装" : "尚未安装"; color: "#526785"; font.pixelSize: 11 }
@@ -170,6 +183,7 @@ Item {
                             MouseArea {
                                 id: authorTap; objectName: "galleryAuthor_" + author.modelData.id
                                 anchors.fill: parent
+                                hoverEnabled: true
                                 activeFocusOnTab: true; cursorShape: Qt.PointingHandCursor
                                 onClicked: page.chooseAuthor(author.modelData.id)
                                 Keys.onReturnPressed: page.chooseAuthor(author.modelData.id)

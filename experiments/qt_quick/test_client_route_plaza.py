@@ -851,6 +851,87 @@ ClientRoutePlaza { anchors.fill: parent; anchors.margins: 24 }
         until(lambda: not self.galleries.busy)
         self.assertTrue(self.service.model.rows[0]["installed"])
 
+    def test_short_route_card_keeps_actions_inside_the_cell(self):
+        engine = QQmlApplicationEngine()
+        engine.addImageProvider("plazaroute", self.service.thumbnails)
+        router = Router()
+        engine.rootContext().setContextProperty("routePlazaService", self.service)
+        engine.rootContext().setContextProperty("clientCoordinator", router)
+        engine.rootContext().setContextProperty("settingsService", self.settings)
+        warnings = []
+        engine.warnings.connect(lambda rows: warnings.extend(str(row) for row in rows))
+        # 538×386 is the client content box at the 650×470 minimum window
+        # (80px rail, 16px margins, 60px header, 24px bottom margin).
+        engine.loadData(b'''import QtQuick
+import QtQuick.Controls.Basic
+ApplicationWindow { visible: true; width: 538; height: 386; font.family: "Microsoft YaHei UI"; font.pixelSize: 13
+ClientRoutePlaza { anchors.fill: parent }
+}''', QUrl.fromLocalFile(str(HERE / "plaza-card-fit.qml")))
+        self.assertTrue(engine.rootObjects(), warnings)
+        window = engine.rootObjects()[0]
+        try:
+            self.load()
+            until(lambda: item(window, "plazaDownload_ver-2") is not None)
+            routes = item(window, "plazaRouteList")
+            self.assertTrue(routes.property("shortViewport"))
+            button = item(window, "plazaDownload_ver-2")
+            cell = button
+            while cell.parentItem() is not None and cell.parentItem() is not routes:
+                cell = cell.parentItem()
+            bottom = button.mapToItem(cell, QPointF(0, button.height())).y()
+            top = button.mapToItem(cell, QPointF(0, 0)).y()
+            self.assertGreaterEqual(top, 0)
+            self.assertLessEqual(bottom, cell.height() + 0.5)
+            self.assertGreaterEqual(button.height(), 36)
+            texts = []
+            pending = list(button.childItems())
+            while pending:
+                node = pending.pop()
+                if node.metaObject().className() == "QQuickText":
+                    texts.append(node)
+                pending.extend(node.childItems())
+            self.assertTrue(texts)
+            text = texts[0]
+            pad = float(button.property("leftPadding")) + float(button.property("rightPadding"))
+            self.assertGreaterEqual(button.width() + 1, text.implicitWidth() + pad)
+            cancel = item(window, "plazaCancelDownload")
+            cancel_text = []
+            pending = list(cancel.childItems())
+            while pending:
+                node = pending.pop()
+                if node.metaObject().className() == "QQuickText":
+                    cancel_text.append(node)
+                pending.extend(node.childItems())
+            self.assertGreaterEqual(
+                cancel.property("implicitWidth") + 1,
+                cancel_text[0].implicitWidth() + float(cancel.property("leftPadding")) + float(cancel.property("rightPadding")))
+            self.service._routes.clear()
+            self.service._loaded = True
+            self.service._error = True
+            self.service._message = "路线广场加载失败：网络连接失败"
+            self.service._refresh_rows()
+            self.service.changed.emit()
+            APP.processEvents()
+            empty = item(window, "plazaEmpty")
+            self.assertTrue(empty.property("visible"))
+            self.assertIn("网络连接失败", empty.property("text"))
+            self.assertEqual(empty.property("color").name(), "#b91c1c")
+            self.service._error = False
+            self.service._message = ""
+            self.service.changed.emit()
+            APP.processEvents()
+            self.assertEqual(empty.property("text"), "暂无可显示的路线")
+            self.assertEqual(empty.property("color").name(), "#526785")
+            self.service.selectTab("mine")
+            APP.processEvents()
+            mine_empty = item(window, "plazaMineEmpty")
+            self.assertEqual(mine_empty.property("text"), "登录后查看我的投稿")
+            self.assertFalse(warnings)
+        finally:
+            window.close()
+            engine.deleteLater()
+            APP.processEvents()
+
 
 class NavigationDownloadTests(unittest.TestCase):
     """Real worker/converter/gallery writer; synthetic grants and archive transport.

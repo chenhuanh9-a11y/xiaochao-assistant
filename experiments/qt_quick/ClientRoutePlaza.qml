@@ -7,6 +7,10 @@ Item {
     id: root
     objectName: "routePlazaPage"
     readonly property bool compact: width < 680
+    Label { id: plazaTitleProbe; visible: false; font.pixelSize: 16; font.bold: true; text: "测" }
+    Label { id: plazaMetaProbe; visible: false; font.pixelSize: 12; text: "测" }
+    FontMetrics { id: plazaTitleMetrics; font: plazaTitleProbe.font }
+    FontMetrics { id: plazaMetaMetrics; font: plazaMetaProbe.font }
     property var state: ({busy:false, username:"", operation:"", message:"", error:false, loaded:false, downloading:""})
     function sync() { if (visible) state = routePlazaService.snapshot }
     Connections {
@@ -104,10 +108,11 @@ Item {
                 }
                 StackLayout {
                     Layout.fillWidth: false; Layout.fillHeight: false
-                    Layout.preferredWidth: 92; Layout.preferredHeight: 38
+                    Layout.preferredWidth: currentIndex === 1 ? plazaCancelDownload.implicitWidth : plazaRefresh.implicitWidth
+                    Layout.preferredHeight: 38
                     currentIndex: root.state.operation === "download" ? 1 : 0
-                    AppButton { objectName: "plazaRefresh"; text: "刷新"; enabled: !root.state.busy; onClicked: routePlazaService.search(search.text) }
-                    AppButton { objectName: "plazaCancelDownload"; text: "取消下载"; onClicked: routePlazaService.cancelDownload() }
+                    AppButton { id: plazaRefresh; objectName: "plazaRefresh"; text: "刷新"; enabled: !root.state.busy; onClicked: routePlazaService.search(search.text) }
+                    AppButton { id: plazaCancelDownload; objectName: "plazaCancelDownload"; text: "取消下载"; onClicked: routePlazaService.cancelDownload() }
                 }
             }
         }
@@ -139,10 +144,17 @@ Item {
                 objectName: "plazaRouteList"
                 readonly property int columns: Math.max(1, Math.floor(width / 232))
                 readonly property bool shortViewport: height < 220
+                // Title, meta and the action row stay inside the cell. The preview
+                // takes the leftover, so a short window scrolls instead of clipping 下载.
+                readonly property int textBlock: Math.ceil(plazaTitleMetrics.height)
+                    + (shortViewport ? 2 : 3) * Math.ceil(plazaMetaMetrics.height)
+                readonly property int previewBand: shortViewport ? 48 : root.compact ? 68 : 92
+                readonly property int cardChrome: (shortViewport ? 8 : 10) * 2 + 8
+                    + (shortViewport ? 4 : 5) * (shortViewport ? 3 : 4) + 12
                 anchors.fill: parent; anchors.margins: 8
                 clip: true; model: routePlazaService.routeModel
                 cellWidth: width / columns
-                cellHeight: shortViewport ? 164 : root.compact ? 218 : 246
+                cellHeight: textBlock + 40 + previewBand + cardChrome
                 cacheBuffer: cellHeight; boundsBehavior: Flickable.StopAtBounds
                 ScrollBar.vertical: ScrollBar {}
                 delegate: Item {
@@ -173,7 +185,7 @@ Item {
                                 id: preview
                                 objectName: "plazaPreview_" + card.key
                                 Layout.fillWidth: true; Layout.fillHeight: true
-                                Layout.minimumHeight: routes.shortViewport ? 38 : root.compact ? 60 : 86
+                                Layout.minimumHeight: 32
                                 padding: 5; hoverEnabled: true; focusPolicy: Qt.StrongFocus
                                 enabled: !root.state.busy
                                 Accessible.name: "预览 " + card.title
@@ -232,10 +244,10 @@ Item {
                             Label {
                                 visible: !routes.shortViewport
                                 text: card.description; textFormat: Text.PlainText; color: "#354f75"; font.pixelSize: 12
-                                Layout.fillWidth: true; Layout.preferredHeight: 16; elide: Text.ElideRight
+                                Layout.fillWidth: true; elide: Text.ElideRight
                             }
                             RowLayout {
-                                Layout.fillWidth: true; spacing: 6
+                                Layout.fillWidth: true; Layout.minimumHeight: 38; spacing: 6
                                 AppButton { objectName: "plazaDetails_" + card.key; text: "讨论"; Accessible.description: card.title; enabled: !root.state.busy || !!root.state.downloading; onClicked: routePlazaService.openDetails(card.key) }
                                 Item { Layout.fillWidth: true }
                                 AppButton {
@@ -249,7 +261,14 @@ Item {
                         }
                     }
                 }
-                Label { anchors.centerIn: parent; visible: routes.count === 0; text: root.state.busy ? "正在读取…" : root.state.loaded ? "暂无可显示的路线" : "读取公开路线"; color: "#526785" }
+                Label {
+                    objectName: "plazaEmpty"
+                    anchors.centerIn: parent; width: parent.width - 32
+                    horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap
+                    visible: routes.count === 0
+                    text: root.state.busy ? "正在读取…" : root.state.error ? (root.state.message || "路线读取失败") : root.state.loaded ? "暂无可显示的路线" : "读取公开路线"
+                    color: root.state.error && !root.state.busy ? "#b91c1c" : "#526785"
+                }
             }
         }
         Rectangle {
@@ -288,7 +307,14 @@ Item {
                         }
                     }
                 }
-                Label { anchors.centerIn: parent; visible: mine.count === 0; text: !root.state.username ? "登录后查看我的投稿" : root.state.busy ? "正在读取…" : "还没有路线投稿"; color: "#526785" }
+                Label {
+                    objectName: "plazaMineEmpty"
+                    anchors.centerIn: parent; width: parent.width - 32
+                    horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap
+                    visible: mine.count === 0
+                    text: !root.state.username ? "登录后查看我的投稿" : root.state.busy ? "正在读取…" : root.state.error ? (root.state.message || "投稿读取失败") : "还没有路线投稿"
+                    color: root.state.username && root.state.error && !root.state.busy ? "#b91c1c" : "#526785"
+                }
             }
         }
     }
