@@ -220,6 +220,34 @@ class PublisherTests(unittest.TestCase):
             with self.assertRaises(publisher.PublishError):
                 publisher.server_url()
 
+    def test_userinfo_prefix_is_not_a_local_server(self):
+        blocked = ("http://127.0.0.1:80@evil.example/path",
+                   "http://localhost:80@evil.example/",
+                   "http://127.0.0.1:9@evil.example:443/path",
+                   "http://127.0.0.1:8080\\@evil.example/path",
+                   "http://localhost.evil.example:8080",
+                   "http://127.0.0.1:8080/#fragment",
+                   "http://127.0.0.1",
+                   "http://localhost")
+        for override in blocked:
+            with self.subTest(override=override), mock.patch.dict(
+                    publisher.os.environ, {"XINGTU_PUBLISH_SERVER": override, "UPDATE_ADMIN_TOKEN": TOKEN}):
+                with self.assertRaises(publisher.PublishError):
+                    publisher.server_url()
+        with mock.patch.dict(publisher.os.environ, {"XINGTU_PUBLISH_SERVER": "http://localhost:8080/prefix/"}):
+            self.assertEqual(publisher.server_url(), "http://localhost:8080/prefix")
+
+    def test_admin_token_is_not_attached_to_a_different_origin(self):
+        with mock.patch.dict(publisher.os.environ, {"XINGTU_PUBLISH_SERVER": "", "UPDATE_ADMIN_TOKEN": TOKEN}), \
+                mock.patch.object(publisher.urllib.request, "build_opener",
+                                  side_effect=AssertionError("network")):
+            with self.assertRaises(publisher.PublishError):
+                publisher._request("https://evil.example\\@api.xingchenmap.cn/update-api/notices",
+                                   data=b"{}", headers={"X-Admin-Token": TOKEN})
+            with self.assertRaises(publisher.PublishError):
+                publisher._request("http://127.0.0.1:9/update-api/notices",
+                                   data=b"{}", headers={"X-Admin-Token": TOKEN})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

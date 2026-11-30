@@ -86,6 +86,18 @@ class RedirectTests(unittest.TestCase):
             self.fetch({}, url="https://aliyuncs.com.untrusted.invalid/archive")
         self.assertEqual(self.calls, [])
 
+    def test_userinfo_encoded_suffix_and_odd_port_never_reach_transport(self):
+        for url in ("https://evil.example\\@bucket.aliyuncs.com/archive",
+                    "https://evil.example%00.aliyuncs.com/archive",
+                    "https://user:secret@bucket.aliyuncs.com/archive",
+                    "https://bucket.aliyuncs.com:444/archive",
+                    "https://bucket..aliyuncs.com/archive",
+                    "https://notaliyuncs.com/archive"):
+            with self.subTest(url=url):
+                with self.assertRaises(AccountError):
+                    self.fetch({}, url=url)
+                self.assertEqual(self.calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()

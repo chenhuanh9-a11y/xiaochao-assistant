@@ -199,6 +199,14 @@ class AccountApiRootTests(unittest.TestCase):
         with mock.patch.dict(os.environ):
             os.environ.pop("XINGTU_ACCOUNT_API_URL", None)
             self.assertEqual(account_service.api_root(), account_service.PRODUCTION_ROOT)
+            with mock.patch.object(account_service._OPENER, "open") as open_request:
+                for path in ("@evil.example/steal", "\\@evil.example/steal",
+                             "//evil.example/steal", "https://evil.example/steal",
+                             "/v1/auth/login\r\nX-Injected: 1"):
+                    with self.subTest(path=path):
+                        with self.assertRaisesRegex(AccountError, "账号服务地址无效"):
+                            account_service.call("POST", path, {"password": "secret", "refresh_token": "secret"})
+                open_request.assert_not_called()
         with mock.patch.dict(os.environ):
             os.environ.pop("XINGTU_ACCOUNT_API_URL", None)
             self.assertFalse(route_plaza._download_url_allowed("https://evil.example/x.zip"))

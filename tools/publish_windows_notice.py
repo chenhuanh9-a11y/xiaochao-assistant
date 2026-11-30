@@ -30,6 +30,7 @@ import re
 import sys
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "app"))
@@ -52,17 +53,42 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         raise PublishError("服务器返回了重定向，已停止。")
 
 
+def _origin(url: str):
+    """Scheme, host, and port. Userinfo and backslash are rejected, not stripped."""
+    if (not isinstance(url, str) or not url or "\\" in url
+            or any(ord(character) <= 32 or ord(character) == 127 for character in url)):
+        return None
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return None
+    if parts.username is not None or parts.password is not None or parts.fragment or not parts.hostname:
+        return None
+    return parts.scheme, parts.hostname, port
+
+
 def server_url() -> str:
-    """Production unless a local test server is set explicitly."""
-    override = os.environ.get("XINGTU_PUBLISH_SERVER", "").rstrip("/")
-    if override:
-        if not override.startswith(("http://127.0.0.1:", "http://localhost:")):
-            raise PublishError("XINGTU_PUBLISH_SERVER 只能指向本机测试服务器。")
-        return override
-    return SERVER
+    """Production unless a local test server is set explicitly.
+
+    A prefix check accepts ``http://127.0.0.1:80@evil.example``, whose host is
+    the external site. The admin token is sent to whatever this function returns.
+    """
+    override = os.environ.get("XINGTU_PUBLISH_SERVER", "").strip()
+    if not override:
+        return SERVER
+    origin = _origin(override.rstrip("/"))
+    if (origin is None or origin[0] != "http" or origin[1] not in ("127.0.0.1", "localhost")
+            or origin[2] is None or not 1 <= origin[2] <= 65535):
+        raise PublishError("XINGTU_PUBLISH_SERVER 只能指向本机测试服务器。")
+    return override.rstrip("/")
 
 
 def _request(url: str, *, data: bytes | None = None, headers: dict | None = None):
+    base = _origin(server_url())
+    target = _origin(url)
+    if base is None or target is None or target != base:
+        raise PublishError("发布地址不受信任，已停止。")
     request = urllib.request.Request(url, data=data, method="POST" if data is not None else "GET",
                                      headers={"Accept": "application/json",
                                               "User-Agent": "XingtuDesktop/publish-notice", **(headers or {})})
