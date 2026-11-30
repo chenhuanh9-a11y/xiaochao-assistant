@@ -42,9 +42,13 @@ class CoordinatorTests(unittest.TestCase):
         verified = dict(public,identityPhase='MEMBER_VERIFIED')
         self.coordinator._notify_first_valid_output(verified)
         self.coordinator._notify_first_valid_output(dict(verified,floor='-4'))
-        self.assertEqual(notices, [('地图已识别','map-a · -3层','success')])
+        self.assertEqual(notices, [('地图已识别','map-a · B3层','success')])
         self.coordinator._notify_first_valid_output(dict(verified,roundId=2))
         self.assertEqual(len(notices),2)
+        self.coordinator._notify_first_valid_output(dict(verified,roundId=3,floor='1'))
+        self.assertEqual(notices[-1], ('地图已识别','map-a · 1层','success'))
+        self.coordinator._notify_first_valid_output(dict(verified,roundId=4,floor='B1'))
+        self.assertEqual(notices[-1], ('地图已识别','map-a · B1层','success'))
 
     @classmethod
     def setUpClass(cls):
@@ -208,6 +212,8 @@ class CoordinatorTests(unittest.TestCase):
         self.assertNotIn("暂用", shown["title"])
         self.assertNotIn("已锁定", shown["title"])
         self.assertIn("当前楼层待核对", shown["title"])
+        self.assertIn("B2层", shown["title"])
+        self.assertNotIn("-2", shown["title"])
         self.assertTrue(shown["provisional"])
         self.assertFalse(shown["identityLocked"])
         self.assertEqual(shown["durableMapId"], "")

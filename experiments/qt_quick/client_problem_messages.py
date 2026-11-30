@@ -4,6 +4,27 @@ from diagnostic_schema import CODES
 from client_fit_reporting import RETRY_REASONS
 
 
+def user_floor_label(value):
+    """Floor name for a conflict toast. Unknown readings stay unconfirmed."""
+    from floor_contract import floor_display_label
+    text = "" if value is None else str(value)
+    recognized = (
+        (text.startswith("-") and text[1:].isdigit())
+        or text.isdigit()
+        or (len(text) > 1 and text[0].upper() in ("B", "F") and text[1:].isdigit())
+    )
+    label = floor_display_label(value) if recognized else ""
+    return label or "待确认楼层"
+
+
+def user_floor_layer(value):
+    """Token used before 层. Negative contract ids become B2; S0 1/2 stay numeric."""
+    text = str(value)
+    if text.startswith("-") and text[1:].isdigit():
+        return f"B{text[1:]}"
+    return text
+
+
 def problem_reason(value):
     """Persist only an exact registered product code, never exception text."""
     return value if isinstance(value, str) and value in CODES else 'unknown-operation-failure'
@@ -151,11 +172,8 @@ def operation_problem(receipt, state):
         title, summary = '请确认地图', '已保留所选地图，请打开游戏地图并确认候选后继续。'
         phase = 'identity'
     elif raw == 'current-frame-floor-conflict':
-        def floor_label(value):
-            value = str(value)
-            return 'B1' if value in {'B1', '-1'} else 'F' + value if value in {'1', '2'} else '待确认楼层'
-        observed = floor_label(receipt.get('observedFloor', state.get('observedFloor')))
-        target = floor_label(receipt.get('targetFloor', state.get('floor')))
+        observed = user_floor_label(receipt.get('observedFloor', state.get('observedFloor')))
+        target = user_floor_label(receipt.get('targetFloor', state.get('floor')))
         title, phase = '目标楼层与当前画面不一致', 'floor'
         summary = f'当前画面仍是 {observed}，目标为 {target}，本次未进行贴合。请等待游戏楼层高亮稳定后重试；技术详情可在“最近问题”查看。'
     elif raw in {'structure-current-geometry-failed', 'initial-structure-supported-chains-insufficient'}:

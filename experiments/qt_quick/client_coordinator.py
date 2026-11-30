@@ -17,7 +17,7 @@ import sys
 if str(APP_ROOT) not in sys.path:
     sys.path.insert(0, str(APP_ROOT))
 from reference_position_editor import ReferencePositionEdit
-from client_problem_messages import operation_problem
+from client_problem_messages import operation_problem, user_floor_layer
 from client_fit_reporting import RETRY_REASONS, reportable_opening_reason
 from client_input_diagnostics import InputDiagnostics, map_attempt
 from client_manual_map import MANUAL_PICKER_ACTION, normalize_selection_mode
@@ -1524,8 +1524,9 @@ class ClientCoordinator(QObject):
         label = ("定点地图（已锁定）" if self._is_package_season(payload) and payload.get("identityLocked") else
                  "定点地图" if self._is_package_season(payload) else
                  "暂用地图" if payload.get("provisional") else "定点地图")
-        floor_label = (f"上次 {payload.get('floor')}层 · 当前楼层待核对"
-            if payload.get("referenceFloorCurrent") is False else f"{payload.get('floor')}层")
+        floor_token = user_floor_layer(payload.get("floor"))
+        floor_label = (f"上次 {floor_token}层 · 当前楼层待核对"
+            if payload.get("referenceFloorCurrent") is False else f"{floor_token}层")
         from map_display_names import format_map_display_name
         display_map = format_map_display_name(
             str(payload.get("mapId") or ""),
@@ -2105,7 +2106,7 @@ class ClientCoordinator(QObject):
         success_key = ("success", public.get("roundId"), public.get("mapId"))
         if success_key not in self._notified:
             self._notified.add(success_key)
-            self.notificationRequested.emit("地图已识别", f"{public.get('mapId')} · {public.get('floor')}层", "success")
+            self.notificationRequested.emit("地图已识别", f"{public.get('mapId')} · {user_floor_layer(public.get('floor'))}层", "success")
 
     def _report_display_failure(self, payload, reason, raw):
         key = ("display-failure", payload.get("roundId"), payload.get("cycleId"),

@@ -42,6 +42,11 @@ class WindowFeedbackTests(unittest.TestCase):
                 if reason == 'current-frame-floor-conflict':
                     self.assertEqual(problem['title'], '目标楼层与当前画面不一致')
                     self.assertIn('当前画面仍是 F1，目标为 F2', problem['summary'])
+        basement = operation_problem(dict(reason='current-frame-floor-conflict', observedFloor='-2', targetFloor='-4'), {})
+        self.assertIn('当前画面仍是 B2，目标为 B4', basement['summary'])
+        self.assertNotIn('待确认楼层', basement['summary'])
+        unknown = operation_problem(dict(reason='current-frame-floor-conflict', observedFloor='nope', targetFloor=''), {})
+        self.assertIn('当前画面仍是 待确认楼层，目标为 待确认楼层', unknown['summary'])
 
     def test_width_height_aspect_and_valid_size(self):
         for w, h, reason, title in [(999, 600, 'capture-shape-width', '游戏窗口尺寸过小'),
