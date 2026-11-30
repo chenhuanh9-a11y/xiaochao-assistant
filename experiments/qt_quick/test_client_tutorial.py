@@ -70,6 +70,15 @@ class TutorialDataTests(unittest.TestCase):
                 self.assertLessEqual(image.width, 1120, name)
         self.assertLessEqual(total, 2_000_000)
         self.assertTrue(all(row["q"] and row["a"] for row in faq))
+        blob = json.dumps(dict(chapters=chapters, faq=faq), ensure_ascii=False)
+        for stale in ("重新查看快捷键引导", "导入本地图包", "允许显影", "小抄显影",
+                      "修改颜色或删除点位", "切到“路线广场”"):
+            self.assertNotIn(stale, blob, stale)
+        for current in ("快捷键引导", "导入资源包", "图库管理", "图包管理", "允许显隐", "小抄显隐",
+                        "使用结构底图", "下载路线", "启用这些资源", "基础资源配套更新",
+                        "目标顺序", "必经点", "复制后编辑", "场景与难度", "去使用"):
+            self.assertIn(current, blob, current)
+        self.assertEqual(ACTION_NAMES["toggle-sheet-visibility"], "小抄显隐")
 
     def test_spec_packages_chapters_and_images(self):
         spec = (HERE.parents[1] / "tools/qt-client.spec").read_text(encoding="utf-8")
