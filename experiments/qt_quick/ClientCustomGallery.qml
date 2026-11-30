@@ -122,17 +122,17 @@ Item {
             visible: root.editing; Layout.fillWidth: true; spacing: 10
             RoutePointNumbersSwitch {}
             Label { text: "每层从 1 开始 · 重复选点合并显示"; color: "#526785"; Layout.fillWidth: true; wrapMode: Text.WordWrap }
-            Label { visible: !!root.state.supportsTrueRooms; text: "底图配色"; color: "#526785" }
+            Label { visible: !!root.state.supportsTrueRooms; text: "底图描边"; color: "#526785" }
             ComboBox {
                 objectName: "customThemeChoice"
                 visible: !!root.state.supportsTrueRooms
-                Layout.preferredWidth: 120
+                Layout.preferredWidth: 112
                 model: root.state.themes || []
                 textRole: "name"; valueRole: "id"
                 currentIndex: root.selectedIndex(root.state.themes || [], root.state.theme || "original")
                 enabled: !root.state.busy && !root.state.pendingKind && !root.state.readonly
                 ToolTip.visible: hovered; ToolTip.delay: 300
-                ToolTip.text: root.state.readonly ? "默认图库只读，复制后可切换底图配色" : "基于真实房间轮廓切换底图配色（同步到游戏浮层）"
+                ToolTip.text: root.state.readonly ? "默认图库只读，复制后可开启底图描边" : "在原版底图上叠加房间与走道描边（保留全部图标，并同步到游戏浮层）"
                 onActivated: customGalleryService.setTheme(currentValue)
             }
         }

@@ -316,13 +316,126 @@ def export_s1_icon_overlays(source_root: Path, output_zip: Path, *, season: str 
     return count
 
 
+def build_s0_difficult_room_polygons(
+    extract_root: Path,
+    difficult_pkg_path: Path,
+) -> dict[str, dict]:
+    """Export true room polygons for S0 difficult from extracted game catalog + structure masks."""
+    cat = json.loads((extract_root / "catalog-candidate" / "latest-catalog-candidate.json").read_text(encoding="utf-8"))
+    rdefs = cat.get("roomDefinitions", {})
+    cat_maps = cat.get("maps", {})
+
+    def rot_corner(x: int, z: int, steps: int) -> tuple[int, int]:
+        for _ in range(int(steps) % 4):
+            x, z = z, -x
+        return x, z
+
+    maps_out: dict[str, dict] = {}
+    with zipfile.ZipFile(difficult_pkg_path, "r") as zf:
+        manifest = json.loads(zf.read("data/base/difficult-native-manifest.json").decode("utf-8"))
+        for entry in manifest.get("floors", ()):
+            mid = str(entry["mapId"])
+            layout_id = str(entry["layoutId"])
+            fid = str(entry["floor"])
+            world_floor = int(entry["sourceHeight"])
+            m = cat_maps.get(layout_id)
+            if not m:
+                continue
+            npz_rel = f"data/base/references/difficult-native/{mid}-{fid}-shared.npz"
+            if npz_rel not in zf.namelist():
+                continue
+            with np.load(io.BytesIO(zf.read(npz_rel)), allow_pickle=False) as d:
+                structure_mask = (np.asarray(d["shared_mask"]) > 0).astype(np.uint8) * 255
+            h, w = structure_mask.shape[:2]
+
+            # Compute exact floor-wide corner bounding box so pixel transform is 100% exact.
+            all_boxes = []
+            room_boxes = []
+            for r in m.get("rooms", ()):
+                ox, oy, oz = r["position"]
+                rd = rdefs.get(str(r["roomConfigId"]))
+                if not isinstance(rd, dict):
+                    continue
+                boxes = []
+                for lv in (rd.get("room_voxels") or ()):
+                    if oy + int(lv[1]) != world_floor:
+                        continue
+                    corners = []
+                    for cx, cz in ((lv[0], lv[2]), (lv[0] + 1, lv[2]), (lv[0] + 1, lv[2] + 1), (lv[0], lv[2] + 1)):
+                        rx, rz = rot_corner(int(cx), int(cz), int(r["rotation"]))
+                        corners.append((ox + rx, -oz - rz))
+                    b = (
+                        min(c[0] for c in corners),
+                        min(c[1] for c in corners),
+                        max(c[0] for c in corners),
+                        max(c[1] for c in corners),
+                    )
+                    boxes.append(b)
+                    all_boxes.append(b)
+                if boxes and int(rd.get("room_type", 0)) != 0:
+                    room_boxes.append((r, rd, boxes))
+
+            if not all_boxes:
+                continue
+            min_x = min(b[0] for b in all_boxes)
+            min_y = min(b[1] for b in all_boxes)
+
+            rooms_list = []
+            kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+            for r, rd, boxes in room_boxes:
+                roi = np.zeros((h, w), dtype=np.uint8)
+                for x0, y0, x1, y1 in boxes:
+                    px0 = max(0, (x0 - min_x + 1) * 60)
+                    px1 = min(w, (x1 - min_x + 1) * 60)
+                    py0 = max(0, (y0 - min_y + 1) * 60)
+                    py1 = min(h, (y1 - min_y + 1) * 60)
+                    if px1 > px0 and py1 > py0:
+                        roi[py0:py1, px0:px1] = 255
+                rmask = cv2.bitwise_and(roi, structure_mask)
+                cleaned = cv2.morphologyEx(rmask, cv2.MORPH_OPEN, kernel)
+                contours, _ = cv2.findContours(cleaned, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                if not contours:
+                    contours, _ = cv2.findContours(rmask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                if not contours:
+                    continue
+                largest = max(contours, key=cv2.contourArea)
+                if float(cv2.contourArea(largest)) < 400.0:
+                    continue
+                peri = cv2.arcLength(largest, True)
+                approx = cv2.approxPolyDP(largest, max(2.0, 0.008 * peri), True)
+                poly = [[int(pt[0][0]), int(pt[0][1])] for pt in approx]
+                if len(poly) < 3:
+                    continue
+                moments = cv2.moments(largest)
+                if moments["m00"] > 0:
+                    cx = int(round(moments["m10"] / moments["m00"]))
+                    cy = int(round(moments["m01"] / moments["m00"]))
+                else:
+                    cx = int(round(sum(p[0] for p in poly) / len(poly)))
+                    cy = int(round(sum(p[1] for p in poly) / len(poly)))
+                rooms_list.append(
+                    dict(
+                        id=f"r-{r['roomIndex']}",
+                        roomConfigId=int(r["roomConfigId"]),
+                        roomType=int(rd.get("room_type", 3)),
+                        name=str(rd.get("annotation") or ""),
+                        center=[cx, cy],
+                        polygon=poly,
+                    )
+                )
+            if rooms_list:
+                maps_out.setdefault(mid, {})[fid] = dict(width=int(w), height=int(h), rooms=rooms_list)
+    return maps_out
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Export true game room polygons and icon overlays.")
+    parser = argparse.ArgumentParser(description="Export true game room polygons.")
     parser.add_argument("--source", required=True, help="Path to S1 season source directory")
     parser.add_argument("--s0-custom-maps", default="", help="Optional path to S0 nightmare custom-maps root")
+    parser.add_argument("--s0-extract", default="", help="Optional path to S0 extracted game data root")
+    parser.add_argument("--s0-difficult-pkg", default="", help="Optional path to S0 difficult .xingtu-map package")
     parser.add_argument("--season", default="s1")
     parser.add_argument("--output", required=True, help="Output .json or .json.gz path")
-    parser.add_argument("--icon-overlays-zip", default="", help="Optional output zip for S1 icon overlay PNGs")
     args = parser.parse_args()
 
     doc = build_season_room_polygons(Path(args.source), season=args.season)
@@ -330,6 +443,10 @@ def main():
         s0_maps = build_s0_nightmare_room_polygons(Path(args.s0_custom_maps))
         if s0_maps:
             doc["seasons"].setdefault("s0", {})["nightmare"] = s0_maps
+    if args.s0_extract and args.s0_difficult_pkg:
+        s0_diff = build_s0_difficult_room_polygons(Path(args.s0_extract), Path(args.s0_difficult_pkg))
+        if s0_diff:
+            doc["seasons"].setdefault("s0", {})["difficult"] = s0_diff
 
     raw = json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     out_path = Path(args.output)
@@ -346,11 +463,6 @@ def main():
             n_rm = sum(len(fd["rooms"]) for fls in maps_dict.values() for fd in fls.values())
             print(f"Exported {s_key}/{m_key}: {len(maps_dict)} maps, {n_fl} floors, {n_rm} true rooms")
     print(f"Wrote {out_path} ({out_path.stat().st_size:,} bytes, raw {len(raw):,} bytes)")
-
-    if args.icon_overlays_zip:
-        zpath = Path(args.icon_overlays_zip)
-        n_icons = export_s1_icon_overlays(Path(args.source), zpath, season=args.season)
-        print(f"Wrote {n_icons} icon overlays -> {zpath} ({zpath.stat().st_size:,} bytes)")
 
 
 if __name__ == "__main__":

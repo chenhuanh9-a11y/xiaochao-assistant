@@ -400,7 +400,7 @@ class CustomGalleryService(QObject):
             return src
         try:
             st = src.stat()
-            key_raw = f"v2|{src}|{st.st_size}|{st.st_mtime_ns}|{self._scope_id}|{self._map}|{floor}|{theme}"
+            key_raw = f"v3|{src}|{st.st_size}|{st.st_mtime_ns}|{self._scope_id}|{self._map}|{floor}|{theme}"
             digest = hashlib.sha256(key_raw.encode("utf-8")).hexdigest()[:16]
             cache_dir = self.paths.work_root / "editor-theme-cache"
             out_path = cache_dir / f"{digest}_{theme}.png"

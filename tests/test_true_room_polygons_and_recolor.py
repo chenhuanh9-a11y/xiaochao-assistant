@@ -71,36 +71,37 @@ class TrueRoomPolygonsTests(unittest.TestCase):
         img = Image.fromarray(rgba, "RGBA")
 
         # Without room_mask -> returns unchanged original
-        unchanged = recolor_base_image(img, None, "cool-blue")
+        unchanged = recolor_base_image(img, None, "outline-dark")
         self.assertTrue(np.array_equal(np.asarray(unchanged), rgba))
 
-        # With true room_mask + lossless icon_overlay -> solid fills, crisp outlines, lossless icon on top
+        # With true room_mask -> original interior colors & ALL icons are 100% untouched,
+        # while room/corridor boundaries get crisp black or white outlines.
         rmask = np.zeros((60, 60), dtype=np.uint8)
         rmask[:, :30] = 255
-        icon_arr = np.zeros((60, 60, 4), dtype=np.uint8)
-        icon_arr[10:16, 10:16] = (230, 230, 230, 255)  # Low-saturation white/grey stair icon!
-        icon_overlay = Image.fromarray(icon_arr, "RGBA")
-        recolored = np.asarray(recolor_base_image(img, rmask, "cool-blue", icon_overlay=icon_overlay))
-        # Low-saturation icon on overlay is 100% preserved losslessly!
-        self.assertEqual(tuple(recolored[12, 12]), (230, 230, 230, 255))
-        # Room interior is solid bluish (B > R) and brighter than corridor
-        self.assertGreater(int(recolored[30, 15, 2]), int(recolored[30, 15, 0]))
-        self.assertGreater(int(recolored[30, 15, 2]), int(recolored[30, 45, 2]))
-        # Room boundary pixel (x=29) gets a crisp dark outline on bright theme
-        self.assertLess(int(recolored[30, 29, 2]), int(recolored[30, 15, 2]) - 50)
+        outlined_dark = np.asarray(recolor_base_image(img, rmask, "outline-dark"))
+        # Original interior room color & corridor color preserved untouched!
+        self.assertEqual(tuple(outlined_dark[30, 15]), (175, 130, 115, 255))
+        self.assertEqual(tuple(outlined_dark[30, 45]), (110, 120, 135, 255))
+        # Vivid green icon preserved untouched!
+        self.assertEqual(tuple(outlined_dark[5, 5]), (20, 220, 60, 255))
+        # Room boundary pixel (x=29) gets a crisp dark outline
+        self.assertLess(int(outlined_dark[30, 29, 0]), int(outlined_dark[30, 15, 0]) - 80)
 
-        # Dark theme gets a crisp light outline along the room boundary
-        dark = np.asarray(recolor_base_image(img, rmask, "dark-slate", icon_overlay=icon_overlay))
-        self.assertGreater(int(dark[30, 29, 2]), int(dark[30, 15, 2]) + 50)
+        # Light outline draws crisp white along room boundary while preserving interior
+        outlined_light = np.asarray(recolor_base_image(img, rmask, "outline-light"))
+        self.assertEqual(tuple(outlined_light[30, 15]), (175, 130, 115, 255))
+        self.assertGreater(int(outlined_light[30, 29, 0]), int(outlined_light[30, 15, 0]) + 40)
 
-    def test_s0_nightmare_room_polygons_bundled_alongside_s1(self):
+    def test_all_four_modes_room_polygons_bundled(self):
         gz_path = Path(__file__).resolve().parents[1] / "app" / "s1_room_polygons.json.gz"
         with gzip.open(gz_path, "rt", encoding="utf-8") as fh:
             doc = json.load(fh)
-        s0_parsed = ImportedStructureRouteLibrary._parse_room_polygons_doc(
-            doc, season="s0", mode="nightmare"
-        )
-        self.assertGreaterEqual(len(s0_parsed), 60)
+        for season, mode, min_floors in (("s0", "nightmare", 60), ("s0", "difficult", 50),
+                                         ("s1", "nightmare", 70), ("s1", "difficult", 80)):
+            parsed = ImportedStructureRouteLibrary._parse_room_polygons_doc(
+                doc, season=season, mode=mode
+            )
+            self.assertGreaterEqual(len(parsed), min_floors, f"{season}/{mode} coverage too low")
 
     def test_trusted_map_best_effort_accepts_pose_with_localized_extra_structure(self):
         import cv2

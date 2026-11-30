@@ -12,7 +12,8 @@ Item {
     readonly property var customService: typeof customGalleryService !== "undefined" ? customGalleryService : null
     readonly property var customState: customService ? customService.snapshot : ({})
     readonly property bool customEditing: !!customState.editing
-    readonly property bool customLocked: activeTab === "custom" && (!!customState.busy || !!customState.pendingKind || customEditing)
+    readonly property bool customEditingVisible: activeTab === "custom" && customEditing && customContextMatched
+    readonly property bool customLocked: activeTab === "custom" && (!!customState.busy || !!customState.pendingKind || (customEditing && customContextMatched))
     readonly property bool customScopeSupported: {
         if (!customService) return false
         var options = customState.scopeOptions || []
@@ -38,7 +39,8 @@ Item {
     readonly property bool supportsPackageImport: /^s(?:0|[1-9][0-9]*)$/.test(backend.season)
     readonly property bool canImportPackage: supportsPackageImport && !packageOperationPending
     function syncCustomContext() {
-        if (!customService || customLocked) return
+        if (!customService || !customScopeSupported) return
+        if (!!customState.busy || !!customState.pendingKind) return
         if (!customContextMatched) customService.selectContext(backend.season, backend.mode)
     }
     function selectTab(name) {
@@ -127,6 +129,7 @@ Item {
         function onChanged() {
             if (backend.hasError && !backend.busy) page.packageStatusOwner = null
             if (page.contentActive && !backend.busy && !backend.selectedKey) backend.selectFirstLayer()
+            if (page.pageActive && page.activeTab === "custom" && !page.customContextMatched) page.syncCustomContext()
         }
         function onViewChanging(key) {
             page.packageStatusOwner = null
@@ -136,6 +139,14 @@ Item {
             if (page.contentActive) backend.selectFirstLayer()
             page.detailOpen = !!page.detailViews[key]
             Qt.callLater(function() { authors.contentY = Math.min(page.scrollPositions[key] || 0, Math.max(0, authors.contentHeight - authors.height)) })
+        }
+    }
+    Connections {
+        target: page.customService
+        function onChanged() {
+            if (page.pageActive && page.activeTab === "custom" && !page.customContextMatched) {
+                page.syncCustomContext()
+            }
         }
     }
     Connections {
@@ -153,7 +164,7 @@ Item {
     ColumnLayout {
         anchors.fill: parent; spacing: page.compact ? 8 : 12
         RowLayout {
-            visible: !(page.activeTab === "custom" && page.customEditing)
+            visible: !page.customEditingVisible
             Layout.fillWidth: true
             Label { text: "地图资源"; font.pixelSize: 26; font.bold: true; color: "#142b4b" }
             Item { Layout.fillWidth: true }
@@ -173,7 +184,7 @@ Item {
             }
         }
         RowLayout {
-            visible: !(page.activeTab === "custom" && page.customEditing)
+            visible: !page.customEditingVisible
             Layout.fillWidth: true; spacing: 10
             SeasonSelector {
                 id: galleryContextSelector; objectName: "galleryContext"
@@ -440,7 +451,7 @@ Item {
         }
         ColumnLayout {
             objectName: "gallerySelectionFooter"
-            visible: !(page.activeTab === "custom" && page.customEditing)
+            visible: !page.customEditingVisible
             Layout.fillWidth: true; spacing: 6
             Label { text: "当前游戏路线：" + page.activeAuthorName(); color: "#354f75"; Layout.fillWidth: true; elide: Text.ElideRight }
             Label { visible: page.activeTab === "authors"; objectName: "galleryOperationMessage"; text: page.packageStatusOwner ? page.packageStatusOwner.message : backend.message; color: backend.hasError ? "#b8364a" : "#526785"; Layout.fillWidth: true; elide: Text.ElideRight; font.pixelSize: 11 }

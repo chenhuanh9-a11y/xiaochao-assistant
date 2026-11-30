@@ -61,10 +61,9 @@ HIGHLIGHT_COLORS = (
     ("#63CAFF", "蓝框"),
 )
 BASE_THEMES = (
-    ("original", "原版底图", None, None),
-    ("warm-brown", "暖棕蓝灰", (178, 123, 87), (92, 111, 158)),
-    ("dark-slate", "暗夜高对比", (142, 96, 62), (62, 79, 114)),
-    ("cool-blue", "清爽冰蓝", (126, 166, 214), (75, 99, 135)),
+    ("original", "无描边", None, None),
+    ("outline-dark", "黑色描边", (18, 24, 34), (18, 24, 34)),
+    ("outline-light", "白色描边", (245, 248, 255), (245, 248, 255)),
 )
 BASE_THEME_MAP = {tid: (room_rgb, hall_rgb) for tid, _name, room_rgb, hall_rgb in BASE_THEMES}
 DEFAULT_THEME = "original"
@@ -616,12 +615,12 @@ def recolor_base_image(
     walkable_mask: np.ndarray | None = None,
     icon_overlay: Image.Image | None = None,
 ) -> Image.Image:
-    """Render a clean layered base map with solid room/corridor fills, crisp outlines, and lossless icons."""
+    """Overlay crisp room and corridor outlines onto the original base map without altering colors or icons."""
     theme = BASE_THEME_MAP.get(str(theme_id or DEFAULT_THEME))
     if not theme or theme[0] is None or room_mask is None:
         return image
-    room_rgb, hall_rgb = theme
-    orig = np.asarray(image.convert("RGBA"))
+    stroke_rgb = theme[0]
+    orig = np.asarray(image.convert("RGBA")).copy()
     h, w = orig.shape[:2]
     orig_alpha = orig[:, :, 3]
     visible = orig_alpha > 16
@@ -641,56 +640,24 @@ def recolor_base_image(
         base_area = visible
 
     room_area = (rm > 0) & base_area
-    hall_area = base_area & ~room_area
+    thickness = max(3, min(5, int(round(min(h, w) / 340.0))))
 
-    # 1. Solid, gap-free fills for corridors and rooms.
-    out = np.zeros((h, w, 4), dtype=np.uint8)
-    out[hall_area] = (hall_rgb[0], hall_rgb[1], hall_rgb[2], 255)
-    out[room_area] = (room_rgb[0], room_rgb[1], room_rgb[2], 255)
-    # Preserve original anti-aliased alpha along outer silhouettes when available.
-    soft_edge = visible & (orig_alpha < 255)
-    if np.any(soft_edge):
-        out[:, :, 3][soft_edge] = orig_alpha[soft_edge]
-
-    # 2. Crisp resolution-scaled outlines around walkable outer walls and every true room.
-    thickness = max(3, min(6, int(round(min(h, w) / 320.0))))
-    avg_hall_lum = (0.299 * hall_rgb[0] + 0.587 * hall_rgb[1] + 0.114 * hall_rgb[2]) / 255.0
-    stroke_rgba = (236, 242, 252, 255) if avg_hall_lum < 0.36 else (20, 26, 36, 255)
+    # Draw outlines onto a transparent overlay and alpha-composite onto the original base image
+    # so 100% of the original floor art and all map icons remain completely untouched.
+    stroke_layer = np.zeros((h, w, 4), dtype=np.uint8)
+    stroke_rgba = (int(stroke_rgb[0]), int(stroke_rgb[1]), int(stroke_rgb[2]), 235)
 
     base_u8 = (base_area.astype(np.uint8) * 255)
     base_contours, _ = cv2.findContours(base_u8, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
     if base_contours:
-        cv2.drawContours(out, base_contours, -1, stroke_rgba, thickness=thickness, lineType=cv2.LINE_AA)
+        cv2.drawContours(stroke_layer, base_contours, -1, stroke_rgba, thickness=thickness, lineType=cv2.LINE_AA)
 
     room_u8 = (room_area.astype(np.uint8) * 255)
     room_contours, _ = cv2.findContours(room_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if room_contours:
-        cv2.drawContours(out, room_contours, -1, stroke_rgba, thickness=max(2, thickness - 1), lineType=cv2.LINE_AA)
+        cv2.drawContours(stroke_layer, room_contours, -1, stroke_rgba, thickness=max(2, thickness - 1), lineType=cv2.LINE_AA)
 
-    result = Image.fromarray(out, "RGBA")
-
-    # 3. Restore original map icons losslessly on top.
-    if icon_overlay is not None:
-        ov = icon_overlay.convert("RGBA")
-        if ov.size != (w, h):
-            ov = ov.resize((w, h), Image.Resampling.LANCZOS)
-        result = Image.alpha_composite(result, ov)
-    else:
-        # Fallback for maps without separate icon layer: preserve vivid colored icons from source.
-        r = orig[:, :, 0].astype(np.float32)
-        g = orig[:, :, 1].astype(np.float32)
-        b = orig[:, :, 2].astype(np.float32)
-        cmax = np.maximum(np.maximum(r, g), b)
-        cmin = np.minimum(np.minimum(r, g), b)
-        sat = (cmax - cmin) / np.maximum(cmax, 1.0)
-        lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
-        vivid_icons = visible & (sat >= 0.40) & (lum > 0.16)
-        if np.any(vivid_icons):
-            res_arr = np.asarray(result).copy()
-            res_arr[vivid_icons] = orig[vivid_icons]
-            result = Image.fromarray(res_arr, "RGBA")
-
-    return result
+    return Image.alpha_composite(Image.fromarray(orig, "RGBA"), Image.fromarray(stroke_layer, "RGBA"))
 
 
 def draw_route(draw: ImageDraw.ImageDraw, transform, lines, markers, *, width: float, pill: float,
