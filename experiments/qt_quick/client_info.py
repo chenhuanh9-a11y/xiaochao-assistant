@@ -9,7 +9,6 @@ from pathlib import Path
 import platform
 import re
 import sys
-from urllib.parse import urlsplit
 from PySide6.QtCore import QObject, Property, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices, QGuiApplication
 from PySide6.QtCore import qVersion
@@ -19,7 +18,7 @@ from season_context import SEASONS, modes_for_season
 from season_map_resources import browse_modes
 from client_paths import PRODUCTION, WORK_ROOT, runtime_paths, bundled_author_root
 from PySide6.QtCore import QThreadPool, Qt
-from update_service import UpdateService, DOWNLOAD_HOSTS, is_newer
+from update_service import UpdateService, DOWNLOAD_HOSTS, is_newer, trusted_download_page
 from diagnostic_export import export_safe_diagnostic_bundle, diagnostic_package_metadata
 
 
@@ -514,12 +513,8 @@ class ClientInfoService(QObject):
             return
         url = release.pages.get(provider) if release else None
         try:
-            parts = urlsplit(url or "")
-            allowed = (provider in DOWNLOAD_HOSTS and parts.scheme == "https"
-                       and parts.hostname == DOWNLOAD_HOSTS[provider] and not parts.username
-                       and not parts.password and parts.port in (None, 443)
-                       and not any(ord(c) < 32 for c in (url or "")))
-            if not allowed:
+            host = DOWNLOAD_HOSTS.get(provider)
+            if not url or trusted_download_page(url, host or "") != url:
                 raise ValueError("当前版本没有可用的官方下载页")
             if not self._open_url(QUrl(url)):
                 raise OSError("无法打开浏览器")

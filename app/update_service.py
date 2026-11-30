@@ -70,11 +70,58 @@ class Release:
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def _https_page(value, host: str) -> str | None:
-    if not isinstance(value, str):
+def trusted_download_page(value, host: str) -> str | None:
+    """Official share page: exact host, no userinfo, backslash, or odd port.
+
+    ``https://evil.example\\@pan.quark.cn/...`` parses as the official host with
+    userinfo, while ``https://pan.quark.cn\\@evil.example`` parses as the other
+    host. Neither may be stored or opened.
+    """
+    if (not isinstance(value, str) or not value or not isinstance(host, str) or not host
+            or "\\" in value or any(ord(character) <= 32 or ord(character) == 127 for character in value)):
         return None
-    parts = urlsplit(value)
-    return value if parts.scheme == "https" and parts.hostname == host else None
+    try:
+        parts = urlsplit(value)
+        port = parts.port
+    except ValueError:
+        return None
+    if (parts.scheme != "https" or parts.hostname != host
+            or parts.username is not None or parts.password is not None
+            or port not in (None, 443)):
+        return None
+    return value
+
+
+def _https_page(value, host: str) -> str | None:
+    return trusted_download_page(value, host)
+
+
+def _trusted_update_url(url: str) -> None:
+    """Manifest fetches stay on the official host. No userinfo or odd port."""
+    if (not isinstance(url, str) or not url or "\\" in url
+            or any(ord(character) <= 32 or ord(character) == 127 for character in url)):
+        raise ValueError("更新地址不受信任")
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError as error:
+        raise ValueError("更新地址不受信任") from error
+    if (parts.scheme != "https" or parts.hostname not in ALLOWED_HOSTS
+            or parts.username is not None or parts.password is not None
+            or parts.fragment or port not in (None, 443)):
+        raise ValueError("更新地址不受信任")
+
+
+class _TrustedUpdateRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # Check the next hop before urllib opens it. response.geturl() is too
+        # late: the other host has already been contacted.
+        try:
+            _trusted_update_url(newurl)
+        except ValueError:
+            fp.close()
+            raise ValueError("更新地址被重定向到其他站点") from None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def parse_release(data) -> Release:
@@ -112,15 +159,12 @@ def parse_history(data) -> list[Release]:
 
 
 def fetch_json(url: str):
-    parts = urlsplit(url)
-    if parts.scheme != "https" or parts.hostname not in ALLOWED_HOSTS:
-        raise ValueError("更新地址不受信任")
+    _trusted_update_url(url)
     request = urllib.request.Request(url, headers={"Accept": "application/json",
                                                    "User-Agent": "XingtuDesktop/update-check"})
-    with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
-        final = urlsplit(response.geturl())
-        if final.scheme != "https" or final.hostname not in ALLOWED_HOSTS:
-            raise ValueError("更新地址被重定向到其他站点")
+    opener = urllib.request.build_opener(_TrustedUpdateRedirect)
+    with opener.open(request, timeout=TIMEOUT_SECONDS) as response:
+        _trusted_update_url(response.geturl())
         body = response.read(MAX_BYTES + 1)
     if len(body) > MAX_BYTES:
         raise ValueError("更新清单过大")
