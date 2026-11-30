@@ -40,10 +40,10 @@ _LOCK = threading.RLock()
 
 SCOPES = {
     s.id: s for s in (
-        RouteScope("legacy-nightmare", "lady-of-misfortune", "nightmare", "灾厄之女 · 噩梦",
+        RouteScope("legacy-nightmare", "lady-of-misfortune", "nightmare", "厄运之女 · 噩梦",
                    ("B1", "1", "2"), ("负一楼", "一楼", "二楼"),
                    "nightmare-route-editor/catalog.json", "nightmare-route-editor/", 128, season_id="s0"),
-        RouteScope("classic-hard", "lady-of-misfortune", "hard", "灾厄之女 · 困难",
+        RouteScope("classic-hard", "lady-of-misfortune", "hard", "厄运之女 · 困难",
                    ("1", "2"), ("一楼", "二楼"), "classic-route-editor/catalog.json", max_maps=128, season_id="s0"),
         RouteScope("season-s1-hard", "phosphorescence", "hard", "磷光症 · 困难",
                    ("-1", "-2", "-3"), ("B1", "B2", "B3"), "season-route-editor/catalog.json", max_maps=128, season_id="s1"),
@@ -53,9 +53,17 @@ SCOPES = {
 }
 
 _SEASON_TITLES = {
-    "s0": "灾厄之女",
+    "s0": "厄运之女",
     "s1": "磷光症",
 }
+
+
+def structure_package_import_hint(label=""):
+    """Where the user imports a structure package. Display text only."""
+    hint = "请打开「地图资源」，点「图库管理」，再点「导入资源包」"
+    if label:
+        hint += f"，导入「{label}」结构包"
+    return hint
 
 
 def _default_floor_label(fid: str) -> str:

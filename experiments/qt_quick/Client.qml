@@ -40,7 +40,7 @@ ApplicationWindow {
     function activateSection(name) {
         if (sectionOrder.indexOf(name) < 0) return
         pendingNavFocus = name
-        page = name
+        clientCoordinator.navigate(name)
     }
     function moveSection(delta) {
         var index = sectionOrder.indexOf(section(page))
@@ -146,7 +146,7 @@ ApplicationWindow {
                         Accessible.description: "Ctrl+" + (index + 1)
                         ToolTip.visible: hovered; ToolTip.delay: 450
                         ToolTip.text: modelData.label + "（Ctrl+" + (index + 1) + "）"
-                        onClicked: root.page = modelData.key
+                        onClicked: { root.pendingNavFocus = modelData.key; clientCoordinator.navigate(modelData.key) }
                         function takeKeyboardFocus() {
                             if (root.pendingNavFocus === modelData.key && root.section(root.page) === modelData.key) {
                                 root.pendingNavFocus = ""

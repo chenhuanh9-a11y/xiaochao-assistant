@@ -151,6 +151,21 @@ class ShellUxTests(unittest.TestCase):
             self.assertFalse(item(client, "clientCloseChoice").property("visible"))
             self.assertEqual(client.warnings, [])
 
+    def test_rail_click_cancels_a_pending_home_preview(self):
+        with fixture_client(probe=False) as (client, _calls):
+            dismiss_notice(client)
+            client.backend._busy = True
+            try:
+                client._home_preview_request = ("nightmare", "author", "s0", "s0/nightmare/author/map")
+                nav = client.main.findChild(QQuickItem, "nav_settings")
+                self.assertIsNotNone(nav)
+                QTest.mouseClick(client.main, Qt.LeftButton, Qt.NoModifier,
+                                 nav.mapToScene(nav.boundingRect().center()).toPoint())
+                wait(lambda: client.main.property("page") == "settings")
+                self.assertIsNone(client._home_preview_request)
+            finally:
+                client.backend._busy = False
+
 
 if __name__ == "__main__":
     unittest.main()

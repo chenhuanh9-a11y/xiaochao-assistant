@@ -63,7 +63,7 @@ class CustomGalleryDisplay:
                     return dict(allowed=False, message="请在主页面切换到「" + scope.label + "」后使用此图库")
             elif season != "s0" or mode != "nightmare":
                 return dict(allowed=False, reason=f"season-resources-unavailable:{season}",
-                            message="此图库用于灾厄之女噩梦模式")
+                            message=f"此图库用于{SCOPES['legacy-nightmare'].label}")
             if not state["library"].available:
                 return dict(allowed=False, message=state["library"].error or "自定义地图资源未安装")
             return dict(allowed=True, galleryId=state["galleryId"],

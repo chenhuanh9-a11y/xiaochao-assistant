@@ -94,7 +94,7 @@ Item {
                 ComboBox {
                     objectName: "plazaSeasonFilter"
                     Layout.minimumWidth: 104; Layout.preferredWidth: 104; Layout.maximumWidth: 104
-                    model: root.state.seasonOptions || [{id:"",name:"全部赛季"},{id:"s0",name:"灾厄之女"},{id:"s1",name:"磷光症"}]
+                    model: root.state.seasonOptions || [{id:"",name:"全部赛季"},{id:"s0",name:"厄运之女"},{id:"s1",name:"磷光症"}]
                     textRole: "name"; valueRole: "id"; Accessible.name: "按赛季筛选"
                     currentIndex: indexOfValue(root.state.publicSeason || "")
                     enabled: !root.state.busy
@@ -252,7 +252,7 @@ Item {
                             }
                             RowLayout {
                                 Layout.fillWidth: true; spacing: 6
-                                AppButton { objectName: "plazaDetails_" + card.key; text: "讨论"; Accessible.description: card.title; enabled: !root.state.busy || !!root.state.downloading; onClicked: routePlazaService.openDetails(card.key) }
+                                AppButton { objectName: "plazaDetails_" + card.key; text: "讨论"; Accessible.description: card.title; enabled: !root.state.busy; onClicked: routePlazaService.openDetails(card.key) }
                                 Item { Layout.fillWidth: true }
                                 AppButton {
                                     objectName: "plazaDownload_" + card.key
