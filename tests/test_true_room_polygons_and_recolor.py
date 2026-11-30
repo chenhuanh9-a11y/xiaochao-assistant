@@ -84,8 +84,14 @@ class TrueRoomPolygonsTests(unittest.TestCase):
         self.assertEqual(tuple(outlined_dark[30, 45]), (110, 120, 135, 255))
         # Vivid green icon preserved untouched!
         self.assertEqual(tuple(outlined_dark[5, 5]), (20, 220, 60, 255))
-        # Room boundary pixel (x=29) gets a crisp dark outline
-        self.assertLess(int(outlined_dark[30, 29, 0]), int(outlined_dark[30, 15, 0]) - 80)
+        # Room boundary pixel (x=29) gets a crisp dark outline, EXCEPT at a doorway opening!
+        outlined_with_door = np.asarray(
+            recolor_base_image(img, rmask, "outline-dark", doors=[(29, 30, 6)])
+        )
+        # Solid wall away from doorway (y=15, x=29) has dark outline
+        self.assertLess(int(outlined_with_door[15, 29, 0]), int(outlined_with_door[15, 15, 0]) - 80)
+        # Doorway center (y=30, x=29) is punched open cleanly -> original pixel untouched!
+        self.assertEqual(tuple(outlined_with_door[30, 29]), (175, 130, 115, 255))
 
         # Light outline draws crisp white along room boundary while preserving interior
         outlined_light = np.asarray(recolor_base_image(img, rmask, "outline-light"))
@@ -102,6 +108,8 @@ class TrueRoomPolygonsTests(unittest.TestCase):
                 doc, season=season, mode=mode
             )
             self.assertGreaterEqual(len(parsed), min_floors, f"{season}/{mode} coverage too low")
+            total_doors = sum(len(fd.get("doors") or ()) for fd in parsed.values())
+            self.assertGreater(total_doors, 1000, f"{season}/{mode} doorway openings missing")
 
     def test_trusted_map_best_effort_accepts_pose_with_localized_extra_structure(self):
         import cv2

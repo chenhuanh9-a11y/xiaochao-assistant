@@ -400,7 +400,7 @@ class CustomGalleryService(QObject):
             return src
         try:
             st = src.stat()
-            key_raw = f"v3|{src}|{st.st_size}|{st.st_mtime_ns}|{self._scope_id}|{self._map}|{floor}|{theme}"
+            key_raw = f"v4|{src}|{st.st_size}|{st.st_mtime_ns}|{self._scope_id}|{self._map}|{floor}|{theme}"
             digest = hashlib.sha256(key_raw.encode("utf-8")).hexdigest()[:16]
             cache_dir = self.paths.work_root / "editor-theme-cache"
             out_path = cache_dir / f"{digest}_{theme}.png"
@@ -436,13 +436,13 @@ class CustomGalleryService(QObject):
                 if hasattr(self.library, "walkable_mask_canvas")
                 else None
             )
-            overlay = (
-                self.library.icon_overlay(self._map, floor)
-                if hasattr(self.library, "icon_overlay")
-                else None
+            doors = (
+                floor_obj.door_openings((img.height, img.width))
+                if floor_obj is not None and hasattr(floor_obj, "door_openings")
+                else []
             )
             recolored = recolor_base_image(
-                img, rmask, theme, walkable_mask=wmask, icon_overlay=overlay
+                img, rmask, theme, walkable_mask=wmask, doors=doors
             )
             tmp_path = out_path.with_suffix(".tmp.png")
             recolored.save(tmp_path)

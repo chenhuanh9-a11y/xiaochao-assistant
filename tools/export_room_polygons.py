@@ -183,11 +183,18 @@ def _extract_floor_rooms(
                 polygon=poly,
             )
         )
+    # Extract true doorway centers on this floor so room outlines leave clean openings at doors.
+    doors = []
+    for d in geo.get("doors", ()):
+        center = d.get("center")
+        if isinstance(center, (list, tuple)) and len(center) >= 2:
+            doors.append([int(round(float(center[0]))), int(round(float(center[1]))), 22])
     return dict(
         floor=str(geo.get("gameFloor", "")),
         width=int(w),
         height=int(h),
         rooms=rooms,
+        doors=doors,
     )
 
 
@@ -217,6 +224,7 @@ def build_season_room_polygons(source_root: Path, *, season: str = "s1", modes=(
                         width=floor_data["width"],
                         height=floor_data["height"],
                         rooms=floor_data["rooms"],
+                        doors=floor_data.get("doors", []),
                     )
             if floors_out:
                 mode_maps[mid] = floors_out
@@ -316,11 +324,14 @@ def export_s1_icon_overlays(source_root: Path, output_zip: Path, *, season: str 
     return count
 
 
-def build_s0_difficult_room_polygons(
+def build_s0_mode_room_polygons(
     extract_root: Path,
-    difficult_pkg_path: Path,
+    pkg_path: Path,
+    *,
+    mode: str,
 ) -> dict[str, dict]:
-    """Export true room polygons for S0 difficult from extracted game catalog + structure masks."""
+    """Export true room polygons & doorway openings for S0 (nightmare or difficult)
+    from extracted game catalog + structure package shared_masks."""
     cat = json.loads((extract_root / "catalog-candidate" / "latest-catalog-candidate.json").read_text(encoding="utf-8"))
     rdefs = cat.get("roomDefinitions", {})
     cat_maps = cat.get("maps", {})
@@ -330,29 +341,63 @@ def build_s0_difficult_room_polygons(
             x, z = z, -x
         return x, z
 
+    def voxel_box(ox: int, oz: int, lx: int, lz: int, rot_steps: int) -> tuple[int, int, int, int]:
+        corners = []
+        for cx, cz in ((lx, lz), (lx + 1, lz), (lx + 1, lz + 1), (lx, lz + 1)):
+            rx, rz = rot_corner(int(cx), int(cz), rot_steps)
+            corners.append((ox + rx, -oz - rz))
+        return (
+            min(c[0] for c in corners),
+            min(c[1] for c in corners),
+            max(c[0] for c in corners),
+            max(c[1] for c in corners),
+        )
+
     maps_out: dict[str, dict] = {}
-    with zipfile.ZipFile(difficult_pkg_path, "r") as zf:
-        manifest = json.loads(zf.read("data/base/difficult-native-manifest.json").decode("utf-8"))
-        for entry in manifest.get("floors", ()):
-            mid = str(entry["mapId"])
-            layout_id = str(entry["layoutId"])
-            fid = str(entry["floor"])
-            world_floor = int(entry["sourceHeight"])
+    with zipfile.ZipFile(pkg_path, "r") as zf:
+        floor_specs = []
+        if mode == "nightmare":
+            idx = json.loads(zf.read("data/base/references/nightmare-shared-structure-index.json").decode("utf-8"))
+            seen = set()
+            for row in idx.get("entries", ()):
+                key = (str(row["mapId"]), str(row["floor"]))
+                if key in seen:
+                    continue
+                seen.add(key)
+                npz_rel = "data/base/" + str(row["resourcePath"]).lstrip("/")
+                if npz_rel not in zf.namelist():
+                    continue
+                with np.load(io.BytesIO(zf.read(npz_rel)), allow_pickle=False) as d:
+                    meta = json.loads(str(d["metadata"].item()))
+                    canvas = meta.get("canvas") or {}
+                    layout_id = str(canvas.get("layout", ""))
+                    world_floor = canvas.get("worldFloor")
+                    if layout_id and world_floor is not None:
+                        floor_specs.append((key[0], key[1], layout_id, int(world_floor), npz_rel))
+        else:
+            manifest = json.loads(zf.read("data/base/difficult-native-manifest.json").decode("utf-8"))
+            for entry in manifest.get("floors", ()):
+                mid = str(entry["mapId"])
+                fid = str(entry["floor"])
+                npz_rel = f"data/base/references/difficult-native/{mid}-{fid}-shared.npz"
+                if npz_rel in zf.namelist():
+                    floor_specs.append((mid, fid, str(entry["layoutId"]), int(entry["sourceHeight"]), npz_rel))
+
+        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+        for mid, fid, layout_id, world_floor, npz_rel in floor_specs:
             m = cat_maps.get(layout_id)
             if not m:
-                continue
-            npz_rel = f"data/base/references/difficult-native/{mid}-{fid}-shared.npz"
-            if npz_rel not in zf.namelist():
                 continue
             with np.load(io.BytesIO(zf.read(npz_rel)), allow_pickle=False) as d:
                 structure_mask = (np.asarray(d["shared_mask"]) > 0).astype(np.uint8) * 255
             h, w = structure_mask.shape[:2]
 
-            # Compute exact floor-wide corner bounding box so pixel transform is 100% exact.
             all_boxes = []
+            occupied_cells: dict[tuple[int, int], int] = {}
             room_boxes = []
             for r in m.get("rooms", ()):
                 ox, oy, oz = r["position"]
+                rot_steps = int(r["rotation"])
                 rd = rdefs.get(str(r["roomConfigId"]))
                 if not isinstance(rd, dict):
                     continue
@@ -360,18 +405,10 @@ def build_s0_difficult_room_polygons(
                 for lv in (rd.get("room_voxels") or ()):
                     if oy + int(lv[1]) != world_floor:
                         continue
-                    corners = []
-                    for cx, cz in ((lv[0], lv[2]), (lv[0] + 1, lv[2]), (lv[0] + 1, lv[2] + 1), (lv[0], lv[2] + 1)):
-                        rx, rz = rot_corner(int(cx), int(cz), int(r["rotation"]))
-                        corners.append((ox + rx, -oz - rz))
-                    b = (
-                        min(c[0] for c in corners),
-                        min(c[1] for c in corners),
-                        max(c[0] for c in corners),
-                        max(c[1] for c in corners),
-                    )
+                    b = voxel_box(ox, oz, int(lv[0]), int(lv[2]), rot_steps)
                     boxes.append(b)
                     all_boxes.append(b)
+                    occupied_cells[(b[0], b[1])] = int(r["roomIndex"])
                 if boxes and int(rd.get("room_type", 0)) != 0:
                     room_boxes.append((r, rd, boxes))
 
@@ -381,7 +418,8 @@ def build_s0_difficult_room_polygons(
             min_y = min(b[1] for b in all_boxes)
 
             rooms_list = []
-            kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+            door_centers_seen = set()
+            doors_list = []
             for r, rd, boxes in room_boxes:
                 roi = np.zeros((h, w), dtype=np.uint8)
                 for x0, y0, x1, y1 in boxes:
@@ -423,28 +461,56 @@ def build_s0_difficult_room_polygons(
                         polygon=poly,
                     )
                 )
+
+                # Extract real connected doorway openings for this room from room_paths.
+                ox, oy, oz = r["position"]
+                rot_steps = int(r["rotation"])
+                ridx = int(r["roomIndex"])
+                for path_pair in (rd.get("room_paths") or ()):
+                    if not isinstance(path_pair, (list, tuple)) or len(path_pair) != 2:
+                        continue
+                    v_in, v_out = path_pair[0], path_pair[1]
+                    if oy + int(v_in[1]) != world_floor or oy + int(v_out[1]) != world_floor:
+                        continue
+                    b_in = voxel_box(ox, oz, int(v_in[0]), int(v_in[2]), rot_steps)
+                    b_out = voxel_box(ox, oz, int(v_out[0]), int(v_out[2]), rot_steps)
+                    other_idx = occupied_cells.get((b_out[0], b_out[1]))
+                    if other_idx is None or other_idx == ridx:
+                        continue
+                    # Midpoint of the shared boundary between b_in and b_out in native pixels.
+                    mx = int(round(((b_in[0] + b_in[2] + b_out[0] + b_out[2]) * 0.25 - min_x + 1.0) * 60.0))
+                    my = int(round(((b_in[1] + b_in[3] + b_out[1] + b_out[3]) * 0.25 - min_y + 1.0) * 60.0))
+                    if 0 <= mx < w and 0 <= my < h and (mx, my) not in door_centers_seen:
+                        door_centers_seen.add((mx, my))
+                        doors_list.append([mx, my, 22])
+
             if rooms_list:
-                maps_out.setdefault(mid, {})[fid] = dict(width=int(w), height=int(h), rooms=rooms_list)
+                maps_out.setdefault(mid, {})[fid] = dict(
+                    width=int(w),
+                    height=int(h),
+                    rooms=rooms_list,
+                    doors=doors_list,
+                )
     return maps_out
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Export true game room polygons.")
+    parser = argparse.ArgumentParser(description="Export true game room polygons and doorway openings.")
     parser.add_argument("--source", required=True, help="Path to S1 season source directory")
-    parser.add_argument("--s0-custom-maps", default="", help="Optional path to S0 nightmare custom-maps root")
     parser.add_argument("--s0-extract", default="", help="Optional path to S0 extracted game data root")
+    parser.add_argument("--s0-nightmare-pkg", default="", help="Optional path to S0 nightmare .xingtu-map package")
     parser.add_argument("--s0-difficult-pkg", default="", help="Optional path to S0 difficult .xingtu-map package")
     parser.add_argument("--season", default="s1")
     parser.add_argument("--output", required=True, help="Output .json or .json.gz path")
     args = parser.parse_args()
 
     doc = build_season_room_polygons(Path(args.source), season=args.season)
-    if args.s0_custom_maps:
-        s0_maps = build_s0_nightmare_room_polygons(Path(args.s0_custom_maps))
-        if s0_maps:
-            doc["seasons"].setdefault("s0", {})["nightmare"] = s0_maps
+    if args.s0_extract and args.s0_nightmare_pkg:
+        s0_nm = build_s0_mode_room_polygons(Path(args.s0_extract), Path(args.s0_nightmare_pkg), mode="nightmare")
+        if s0_nm:
+            doc["seasons"].setdefault("s0", {})["nightmare"] = s0_nm
     if args.s0_extract and args.s0_difficult_pkg:
-        s0_diff = build_s0_difficult_room_polygons(Path(args.s0_extract), Path(args.s0_difficult_pkg))
+        s0_diff = build_s0_mode_room_polygons(Path(args.s0_extract), Path(args.s0_difficult_pkg), mode="difficult")
         if s0_diff:
             doc["seasons"].setdefault("s0", {})["difficult"] = s0_diff
 
@@ -461,7 +527,8 @@ def main():
         for m_key, maps_dict in modes_dict.items():
             n_fl = sum(len(fls) for fls in maps_dict.values())
             n_rm = sum(len(fd["rooms"]) for fls in maps_dict.values() for fd in fls.values())
-            print(f"Exported {s_key}/{m_key}: {len(maps_dict)} maps, {n_fl} floors, {n_rm} true rooms")
+            n_dr = sum(len(fd.get("doors", ())) for fls in maps_dict.values() for fd in fls.values())
+            print(f"Exported {s_key}/{m_key}: {len(maps_dict)} maps, {n_fl} floors, {n_rm} true rooms, {n_dr} doors")
     print(f"Wrote {out_path} ({out_path.stat().st_size:,} bytes, raw {len(raw):,} bytes)")
 
 

@@ -273,6 +273,24 @@ class _WalkableFloor:
                 return rid
         return None
 
+    def door_openings(self, shape_hw: tuple[int, int]) -> list[tuple[float, float, float]]:
+        """Return real doorway openings [(x, y, radius), ...] scaled to ``shape_hw``."""
+        raw = self._true_rooms_raw
+        if not raw or not raw.get("doors"):
+            return []
+        src_w = float(raw.get("width") or self.image_size[0] or 1.0)
+        src_h = float(raw.get("height") or self.image_size[1] or 1.0)
+        h, w = int(shape_hw[0]), int(shape_hw[1])
+        sx = float(w) / max(1.0, src_w)
+        sy = float(h) / max(1.0, src_h)
+        sr = 0.5 * (sx + sy)
+        out = []
+        for item in raw.get("doors") or ():
+            if isinstance(item, (list, tuple)) and len(item) >= 2:
+                r = float(item[2]) if len(item) >= 3 else 22.0
+                out.append((float(item[0]) * sx, float(item[1]) * sy, max(4.0, r * sr)))
+        return out
+
     def room_mask_canvas(self, shape_hw: tuple[int, int]) -> np.ndarray | None:
         self._ensure_rooms()
         if not self._room_polygons_np:
@@ -910,9 +928,9 @@ class ImportedStructureRouteLibrary:
                 wmask = self.walkable_mask_canvas(mid, floor)
                 if wmask is None and reference.clean_mask is not None:
                     wmask = (np.asarray(reference.clean_mask) > 0).astype(np.uint8) * 255
-                overlay = self.icon_overlay(mid, floor)
+                doors = wf.door_openings((canvas.height, canvas.width)) if hasattr(wf, "door_openings") else []
                 canvas = recolor_base_image(
-                    canvas, rmask, theme, walkable_mask=wmask, icon_overlay=overlay
+                    canvas, rmask, theme, walkable_mask=wmask, doors=doors
                 )
         segments = graph.plan(points)
         markers = marker_groups(points, str(floor), per_floor=True) if point_numbers else []

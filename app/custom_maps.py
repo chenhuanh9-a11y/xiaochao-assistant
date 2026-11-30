@@ -614,8 +614,10 @@ def recolor_base_image(
     *,
     walkable_mask: np.ndarray | None = None,
     icon_overlay: Image.Image | None = None,
+    doors=None,
 ) -> Image.Image:
-    """Overlay crisp room and corridor outlines onto the original base map without altering colors or icons."""
+    """Overlay crisp room and corridor outlines onto the original base map,
+    preserving 100% of original colors/icons and leaving clean openings at real doorways."""
     theme = BASE_THEME_MAP.get(str(theme_id or DEFAULT_THEME))
     if not theme or theme[0] is None or room_mask is None:
         return image
@@ -641,23 +643,32 @@ def recolor_base_image(
 
     room_area = (rm > 0) & base_area
     thickness = max(3, min(5, int(round(min(h, w) / 340.0))))
-
-    # Draw outlines onto a transparent overlay and alpha-composite onto the original base image
-    # so 100% of the original floor art and all map icons remain completely untouched.
-    stroke_layer = np.zeros((h, w, 4), dtype=np.uint8)
     stroke_rgba = (int(stroke_rgb[0]), int(stroke_rgb[1]), int(stroke_rgb[2]), 235)
 
-    base_u8 = (base_area.astype(np.uint8) * 255)
-    base_contours, _ = cv2.findContours(base_u8, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
-    if base_contours:
-        cv2.drawContours(stroke_layer, base_contours, -1, stroke_rgba, thickness=thickness, lineType=cv2.LINE_AA)
-
+    # 1. Room interior wall outlines, punched open cleanly at every real doorway.
+    room_stroke = np.zeros((h, w, 4), dtype=np.uint8)
     room_u8 = (room_area.astype(np.uint8) * 255)
     room_contours, _ = cv2.findContours(room_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if room_contours:
-        cv2.drawContours(stroke_layer, room_contours, -1, stroke_rgba, thickness=max(2, thickness - 1), lineType=cv2.LINE_AA)
+        cv2.drawContours(room_stroke, room_contours, -1, stroke_rgba, thickness=max(2, thickness - 1), lineType=cv2.LINE_AA)
+    if doors:
+        for item in doors:
+            if not isinstance(item, (list, tuple)) or len(item) < 2:
+                continue
+            dx, dy = int(round(float(item[0]))), int(round(float(item[1])))
+            dr = int(round(float(item[2]))) if len(item) >= 3 else 22
+            if dr > 0:
+                cv2.circle(room_stroke, (dx, dy), dr, (0, 0, 0, 0), -1)
 
-    return Image.alpha_composite(Image.fromarray(orig, "RGBA"), Image.fromarray(stroke_layer, "RGBA"))
+    # 2. Outer walkable wall silhouettes (always crisp and continuous).
+    outer_stroke = np.zeros((h, w, 4), dtype=np.uint8)
+    base_u8 = (base_area.astype(np.uint8) * 255)
+    base_contours, _ = cv2.findContours(base_u8, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    if base_contours:
+        cv2.drawContours(outer_stroke, base_contours, -1, stroke_rgba, thickness=thickness, lineType=cv2.LINE_AA)
+
+    combined = Image.alpha_composite(Image.fromarray(orig, "RGBA"), Image.fromarray(room_stroke, "RGBA"))
+    return Image.alpha_composite(combined, Image.fromarray(outer_stroke, "RGBA"))
 
 
 def draw_route(draw: ImageDraw.ImageDraw, transform, lines, markers, *, width: float, pill: float,
