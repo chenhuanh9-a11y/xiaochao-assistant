@@ -110,15 +110,35 @@ class _WalkableFloor:
         self._grid = walkable
         self._penalty = penalty
 
+    def _clamp(self, x: float, y: float) -> tuple[float, float]:
+        w, h = self.image_size
+        return (min(max(float(x), 0.0), max(0.0, float(w - 1))),
+                min(max(float(y), 0.0), max(0.0, float(h - 1))))
+
+    def _cell(self, x: float, y: float) -> tuple[int, int]:
+        """Map a pixel to the mask cell that contains it.
+
+        ``round(n + 0.5)`` is not a stable inverse of a cell centre, so an odd
+        cell's centre was planned from the next cell and could cross a wall.
+        """
+        self._ensure_grid()
+        gh, gw = self._grid.shape
+        cx, cy = self._clamp(x, y)
+        return (min(gw - 1, int(math.floor(cx / self._step))),
+                min(gh - 1, int(math.floor(cy / self._step))))
+
+    def _center(self, gx: int, gy: int) -> tuple[float, float]:
+        w, h = self.image_size
+        step = self._step
+        return (min(float(max(w - 1, 0)), gx * step + step * 0.5),
+                min(float(max(h - 1, 0)), gy * step + step * 0.5))
+
     def snap(self, x: float, y: float) -> tuple[float, float] | None:
         self._ensure_grid()
-        w, h = self.image_size
-        cx = max(0.0, min(float(w - 1), float(x)))
-        cy = max(0.0, min(float(h - 1), float(y)))
+        cx, cy = self._clamp(x, y)
         grid = self._grid
         gh, gw = grid.shape
-        gx = min(gw - 1, max(0, int(round(cx / self._step))))
-        gy = min(gh - 1, max(0, int(round(cy / self._step))))
+        gx, gy = self._cell(cx, cy)
         if grid[gy, gx]:
             return cx, cy
         r = max(1, int(math.ceil(_SNAP_RADIUS_PX / self._step)))
@@ -132,36 +152,33 @@ class _WalkableFloor:
         dx = (xs + x0) - gx
         best = int(np.argmin(dx * dx + dy * dy))
         ny, nx = int(ys[best] + y0), int(xs[best] + x0)
-        return (
-            max(0.0, min(float(w - 1), nx * self._step + self._step * 0.5)),
-            max(0.0, min(float(h - 1), ny * self._step + self._step * 0.5)),
-        )
+        return self._center(nx, ny)
+
+    def _anchor(self, point: tuple[float, float]):
+        x, y = self._clamp(*point)
+        gx, gy = self._cell(x, y)
+        if self._grid[gy, gx]:
+            return gx, gy, (x, y)
+        snapped = self.snap(x, y)
+        if snapped is None:
+            return None
+        gx, gy = self._cell(*snapped)
+        if not self._grid[gy, gx]:
+            return None
+        return gx, gy, snapped
 
     def shortest_path(self, start: tuple[float, float], goal: tuple[float, float]) -> list[tuple[float, float]]:
         self._ensure_grid()
         grid = self._grid
         penalty = self._penalty
         gh, gw = grid.shape
-        sx = min(gw - 1, max(0, int(round(start[0] / self._step))))
-        sy = min(gh - 1, max(0, int(round(start[1] / self._step))))
-        tx = min(gw - 1, max(0, int(round(goal[0] / self._step))))
-        ty = min(gh - 1, max(0, int(round(goal[1] / self._step))))
-        if not grid[sy, sx]:
-            snapped = self.snap(start[0], start[1])
-            if snapped is None:
-                return [start, goal]
-            sx = min(gw - 1, max(0, int(round(snapped[0] / self._step))))
-            sy = min(gh - 1, max(0, int(round(snapped[1] / self._step))))
-        if not grid[ty, tx]:
-            snapped = self.snap(goal[0], goal[1])
-            if snapped is None:
-                return [start, goal]
-            tx = min(gw - 1, max(0, int(round(snapped[0] / self._step))))
-            ty = min(gh - 1, max(0, int(round(snapped[1] / self._step))))
-        if not grid[sy, sx] or not grid[ty, tx]:
-            return [start, goal]
+        located_start, located_goal = self._anchor(start), self._anchor(goal)
+        if located_start is None or located_goal is None:
+            raise RouteError("这两个位置之间没有已确认的通路，请调整目标")
+        sx, sy, start_xy = located_start
+        tx, ty, goal_xy = located_goal
         if (sx, sy) == (tx, ty):
-            return [start, goal]
+            return [start_xy, goal_xy]
 
         start_node = (sx, sy)
         goal_node = (tx, ty)
@@ -178,13 +195,13 @@ class _WalkableFloor:
             if node in closed:
                 continue
             if node == goal_node:
-                raw_pts = [goal]
+                raw_pts = [goal_xy]
                 cur = node
                 while cur in came_from:
                     cur = came_from[cur]
                     if cur != start_node:
-                        raw_pts.append((cur[0] * self._step + self._step * 0.5, cur[1] * self._step + self._step * 0.5))
-                raw_pts.append(start)
+                        raw_pts.append(self._center(*cur))
+                raw_pts.append(start_xy)
                 raw_pts.reverse()
                 return _simplify_polyline(raw_pts, eps=8.0)
             closed.add(node)
@@ -209,7 +226,9 @@ class _WalkableFloor:
                     came_from[nxt] = node
                     h = math.hypot(tx - nx, ty - ny)
                     heapq.heappush(open_heap, (ng + h, ng, nx, ny))
-        return [start, goal]
+        if open_heap and expansions >= max_expansions:
+            raise RouteError("这段路线过长，请增加中间目标后再试")
+        raise RouteError("这两个位置之间没有已确认的通路，请调整目标")
 
     def _ensure_rooms(self):
         """Parse true game room polygons scaled to ``self.image_size``.

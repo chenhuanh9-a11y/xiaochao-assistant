@@ -36,9 +36,11 @@ class _Job(QRunnable):
 
     def run(self):
         try:
-            self.signals.done.emit(self.function(), None)
+            state, error = self.function()
         except Exception as error:
             self.signals.done.emit(None, str(error))
+            return
+        self.signals.done.emit(state, None if error is None else str(error))
 
 
 def _file_digest(path):
@@ -89,6 +91,8 @@ class CustomGalleryService(QObject):
         self._line_width = "normal"
         self._start = False
         self._past, self._future = [], []
+        self._status = ""
+        self._route_reloaded = False
         self._use_handler = None
         self._in_use = ""
         self._editing = False
@@ -134,6 +138,13 @@ class CustomGalleryService(QObject):
     exportDirectoryUrl = Property(QUrl, _export_directory_url, notify=changed)
 
     def _load(self):
+        previous_digest = self._digest
+        previous_route = None
+        if self._store is not None and self._gallery and self._map:
+            try:
+                previous_route = (self._gallery, self._map, self._store.route(self._gallery, self._map))
+            except (OSError, ValueError, KeyError, TypeError):
+                previous_route = None
         self._data_error = ""
         try:
             if self.path.exists():
@@ -155,6 +166,17 @@ class CustomGalleryService(QObject):
         self._cache_map_metadata()
         self._digest = None if self._data_error else _file_digest(self.path)
         self._publish_committed()
+        if previous_route is not None and previous_digest != self._digest:
+            gid, mid, old_points = previous_route
+            try:
+                new_points = self._store.route(gid, mid)
+            except (OSError, ValueError, KeyError, TypeError):
+                new_points = None
+            if new_points != old_points:
+                # The undo stack still names the pre-reload route. Applying it
+                # would overwrite the route that was just read from disk.
+                self._past, self._future = [], []
+                self._route_reloaded = True
         if self._scope_id == "legacy-nightmare":
             self._restore_scoped_snapshots()
 
@@ -457,10 +479,23 @@ class CustomGalleryService(QObject):
         self._busy = True
         self.changed.emit()
         def work():
-            if self._store is None:
-                self._load()
-            function()
-            return self._state_for_selection()
+            self._status = ""
+            self._route_reloaded = False
+            error = None
+            try:
+                if self._store is None:
+                    self._load()
+                function()
+            except Exception as exc:
+                error = exc
+            state = None
+            if self._store is not None:
+                try:
+                    state = self._state_for_selection()
+                except Exception as exc:
+                    if error is None:
+                        error = exc
+            return state, error
         job = self._job = _Job(work)
         def done(state, error):
             self._job = None
@@ -469,9 +504,18 @@ class CustomGalleryService(QObject):
                 return
             if state is not None:
                 self._state = state
-            self._message = str(error) if error else (self._data_error or message)
+            note = self._status
+            self._status = ""
+            reloaded = self._route_reloaded
+            self._route_reloaded = False
+            if error:
+                self._message = str(error)
+            elif note:
+                self._message = self._data_error or note
+            else:
+                self._message = self._data_error or message
             self.changed.emit()
-            if galleries_changed and not error:
+            if (galleries_changed and not error and not note) or reloaded:
                 self.galleriesChanged.emit()
             if on_done is not None:
                 on_done(error)
@@ -568,15 +612,30 @@ class CustomGalleryService(QObject):
         self.changed.emit()
         self.confirmationRequested.emit("删除图集", "删除后，该图集的所有路线都会移除。")
 
+    def _remember(self, points):
+        self._past.append(dict(gallery=self._gallery, map=self._map, points=points))
+        del self._past[:-128]
+        self._future = []
+
     def _edit(self, points, *, history=True):
         if self._store.readonly(self._gallery) or not self._map:
             raise ValueError("默认图集只读，请先创建副本")
         previous = self._store.route(self._gallery, self._map)
         self._write(lambda: self._store.set_route(self._gallery, self._map, points))
         if history:
-            self._past.append(previous)
-            del self._past[:-128]
-            self._future = []
+            self._remember(previous)
+
+    @staticmethod
+    def _same_target(left, right):
+        return bool(left) and bool(right) and all(
+            left.get(key) == right.get(key) for key in ("floor", "kind", "room", "x", "y"))
+
+    @staticmethod
+    def _drop_leading_break(points):
+        """The first target is the route start. A start flag there is ignored by
+        the planner, but moves with the point and would split the route."""
+        if points:
+            points[0].pop("start", None)
 
     @Slot(str)
     def setColor(self, color):
@@ -643,8 +702,20 @@ class CustomGalleryService(QObject):
             except RouteError:
                 segments = []
             index = len(points) if self._start else insertion_index(points, segments, graph, target)
-            previous = points[index - 1] if index else None
-            if not self._start and previous and all(previous.get(k) == target.get(k) for k in ("floor", "room", "x", "y")):
+            neighbors = []
+            if not self._start:
+                if index:
+                    neighbors.append(points[index - 1])
+                if index < len(points):
+                    neighbors.append(points[index])
+            matches = [point for point in neighbors if self._same_target(point, target)]
+            if matches:
+                if any(point.get("color") != target["color"] for point in matches):
+                    for point in matches:
+                        point["color"] = target["color"]
+                    self._edit(points)
+                else:
+                    self._status = "这里已经是路线上的目标"
                 return
             points.insert(index, target)
             self._edit(points)
@@ -672,31 +743,36 @@ class CustomGalleryService(QObject):
             destination = index + delta
             if delta not in (-1, 1) or not 0 <= index < len(points) or not 0 <= destination < len(points):
                 raise ValueError("无法移动这个目标")
+            self._drop_leading_break(points)
             points[index], points[destination] = points[destination], points[index]
+            self._drop_leading_break(points)
             self._edit(points)
         self._run(edit, "目标顺序已保存", galleries_changed=True)
 
+    def _restore_history(self, stack, other, empty_message):
+        if not stack:
+            self._status = empty_message
+            return
+        entry = stack[-1]
+        if entry.get("gallery") != self._gallery or entry.get("map") != self._map:
+            self._past, self._future = [], []
+            self._status = empty_message
+            return
+        current = self._store.route(self._gallery, self._map)
+        self._edit(entry["points"], history=False)
+        stack.pop()
+        other.append(dict(gallery=self._gallery, map=self._map, points=current))
+        del other[:-128]
+
     @Slot()
     def undo(self):
-        def edit():
-            if not self._past:
-                return
-            current = self._store.route(self._gallery, self._map)
-            self._edit(self._past[-1], history=False)
-            self._past.pop()
-            self._future.append(current)
-        self._run(edit, "已撤销", galleries_changed=True)
+        self._run(lambda: self._restore_history(self._past, self._future, "没有可撤销的修改"),
+                  "已撤销", galleries_changed=True)
 
     @Slot()
     def redo(self):
-        def edit():
-            if not self._future:
-                return
-            current = self._store.route(self._gallery, self._map)
-            self._edit(self._future[-1], history=False)
-            self._future.pop()
-            self._past.append(current)
-        self._run(edit, "已重做", galleries_changed=True)
+        self._run(lambda: self._restore_history(self._future, self._past, "没有可重做的修改"),
+                  "已重做", galleries_changed=True)
 
     @Slot()
     def requestClearRoute(self):
