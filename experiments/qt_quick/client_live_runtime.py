@@ -167,7 +167,7 @@ class _PreparationHost:
 class _AlignmentHost:
     """Only explicit resource/pose inputs needed by the unchanged shared solvers."""
     def __init__(self, engine, group=None, settings=None, *, steady=None, pose_priors=None,
-                 collect_fit_diagnostics=False, grid_runtime=None, s1_steady=None):
+                 collect_fit_diagnostics=False, grid_runtime=None, s1_steady=None, trusted_map=False):
         self.engine, self.pack = engine, engine.pack
         self.author_coordinate_adapters = engine.qt_adapters
         self.group = group
@@ -176,6 +176,7 @@ class _AlignmentHost:
         self.events = []
         self.steady = steady
         self.s1_steady = s1_steady
+        self.trusted_map = bool(trusted_map)
         self.pose_priors = dict(pose_priors or {})
         self.collect_fit_diagnostics = collect_fit_diagnostics
         self.grid_runtime = grid_runtime
@@ -624,6 +625,8 @@ class _AlignmentHost:
         context = context if explicit_domain else current_geometry(frame)
         hint = self.pose_priors.get((str(map_id), str(floor)))
         options = {"pose_prior": hint} if hint is not None else {}
+        if self.trusted_map:
+            options["trusted_map"] = True
         fit = try_alignment(self, frame, map_id, floor, cancelled=cancelled,
                             entry_seed=entry_candidate, context=context, **options)
         strategy = "shared-fast-alignment"
@@ -6588,7 +6591,8 @@ class LiveRuntime:
             steady_context = self._steady_context()
         host = _AlignmentHost(engine, group, self._settings, steady=None if staged_observation is not None else (self._steady, steady_context,
             lambda context: not obsolete() and self._steady_is_current(context, captured),
-            self._steady_signature(captured)), grid_runtime=self.grid_runtime)
+            self._steady_signature(captured)), grid_runtime=self.grid_runtime,
+            trusted_map=not provisional_operation)
         fit_started = time.monotonic()
         if provisional_operation:
             # Reuse only the current ticket's already verified fit. All residual,

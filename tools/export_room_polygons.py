@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import io
 import json
 from pathlib import Path
+import zipfile
 
 import cv2
 import numpy as np
@@ -227,14 +229,108 @@ def build_season_room_polygons(source_root: Path, *, season: str = "s1", modes=(
     )
 
 
+def build_s0_nightmare_room_polygons(custom_maps_root: Path) -> dict[str, dict]:
+    """Export true room polygons for S0 nightmare from custom-maps topology."""
+    import sys
+    app_dir = str(Path(__file__).resolve().parents[1] / "app")
+    if app_dir not in sys.path:
+        sys.path.insert(0, app_dir)
+    from custom_maps import CustomMapLibrary
+
+    lib = CustomMapLibrary(custom_maps_root)
+    if not lib.available:
+        return {}
+    maps_out: dict[str, dict] = {}
+    for mid, _name in lib.maps():
+        graph = lib.graph(mid)
+        floors_out: dict[str, dict] = {}
+        for fid, fg in graph.floors.items():
+            asset = lib.floor(mid, fid)
+            nh, nw = int(asset.native_shape[0]), int(asset.native_shape[1])
+            rooms = []
+            for room_id, is_room in fg.is_room.items():
+                if not is_room:
+                    continue
+                poly = fg.room_contour(room_id, pad=16.0)
+                if not poly or len(poly) < 3:
+                    continue
+                anchor_idx = fg.room_anchor.get(room_id)
+                if anchor_idx is not None:
+                    cx, cy = float(fg.points[anchor_idx][0]), float(fg.points[anchor_idx][1])
+                else:
+                    cx = sum(p[0] for p in poly) / len(poly)
+                    cy = sum(p[1] for p in poly) / len(poly)
+                rooms.append(
+                    dict(
+                        id=str(room_id),
+                        roomType=3,
+                        name="",
+                        center=[int(round(cx)), int(round(cy))],
+                        polygon=[[int(round(p[0])), int(round(p[1]))] for p in poly],
+                    )
+                )
+            if rooms:
+                floors_out[str(fid)] = dict(width=nw, height=nh, rooms=rooms)
+        if floors_out:
+            maps_out[str(mid)] = floors_out
+    return maps_out
+
+
+def export_s1_icon_overlays(source_root: Path, output_zip: Path, *, season: str = "s1", modes=("nightmare", "difficult")) -> int:
+    """Extract lossless transparent PNG icon layers (rendered.png - rendered-clean.png)."""
+    output_zip.parent.mkdir(parents=True, exist_ok=True)
+    count = 0
+    with zipfile.ZipFile(output_zip, "w", compression=zipfile.ZIP_STORED) as zf:
+        for mode in modes:
+            mode_dir = source_root / "maps" / mode
+            if not mode_dir.is_dir():
+                continue
+            for map_dir in sorted(mode_dir.iterdir()):
+                if not map_dir.is_dir():
+                    continue
+                mid = map_dir.name
+                for floor_dir in sorted(map_dir.iterdir()):
+                    if not floor_dir.is_dir():
+                        continue
+                    geo_p = floor_dir / "geometry.json"
+                    ren_p = floor_dir / "rendered.png"
+                    cln_p = floor_dir / "rendered-clean.png"
+                    if not (geo_p.is_file() and ren_p.is_file() and cln_p.is_file()):
+                        continue
+                    geo = json.loads(geo_p.read_text(encoding="utf-8"))
+                    fid = str(geo.get("gameFloor", ""))
+                    if not fid:
+                        continue
+                    r = np.asarray(Image.open(ren_p).convert("RGBA"))
+                    c = np.asarray(Image.open(cln_p).convert("RGBA"))
+                    if r.shape != c.shape:
+                        continue
+                    diff = np.abs(r.astype(np.int16) - c.astype(np.int16)).max(axis=2)
+                    mask = (diff > 12) & (r[:, :, 3] > 16)
+                    overlay = np.zeros_like(r)
+                    overlay[mask] = r[mask]
+                    buf = io.BytesIO()
+                    Image.fromarray(overlay, "RGBA").save(buf, format="PNG", optimize=True)
+                    zf.writestr(f"{season}/{mode}/{mid}/{fid}.png", buf.getvalue())
+                    count += 1
+    return count
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Export true game room polygons.")
-    parser.add_argument("--source", required=True, help="Path to season source directory (e.g. 星图-S1地图资料-*)")
+    parser = argparse.ArgumentParser(description="Export true game room polygons and icon overlays.")
+    parser.add_argument("--source", required=True, help="Path to S1 season source directory")
+    parser.add_argument("--s0-custom-maps", default="", help="Optional path to S0 nightmare custom-maps root")
     parser.add_argument("--season", default="s1")
     parser.add_argument("--output", required=True, help="Output .json or .json.gz path")
+    parser.add_argument("--icon-overlays-zip", default="", help="Optional output zip for S1 icon overlay PNGs")
     args = parser.parse_args()
 
     doc = build_season_room_polygons(Path(args.source), season=args.season)
+    if args.s0_custom_maps:
+        s0_maps = build_s0_nightmare_room_polygons(Path(args.s0_custom_maps))
+        if s0_maps:
+            doc["seasons"].setdefault("s0", {})["nightmare"] = s0_maps
+
     raw = json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -244,22 +340,17 @@ def main():
     else:
         out_path.write_bytes(raw)
 
-    total_maps = sum(len(m) for m in doc["seasons"][args.season].values())
-    total_floors = sum(
-        len(fls)
-        for m in doc["seasons"][args.season].values()
-        for fls in m.values()
-    )
-    total_rooms = sum(
-        len(fd["rooms"])
-        for m in doc["seasons"][args.season].values()
-        for fls in m.values()
-        for fd in fls.values()
-    )
-    print(
-        f"Exported {args.season}: {total_maps} maps, {total_floors} floors, {total_rooms} true rooms -> "
-        f"{out_path} ({out_path.stat().st_size:,} bytes, raw {len(raw):,} bytes)"
-    )
+    for s_key, modes_dict in doc["seasons"].items():
+        for m_key, maps_dict in modes_dict.items():
+            n_fl = sum(len(fls) for fls in maps_dict.values())
+            n_rm = sum(len(fd["rooms"]) for fls in maps_dict.values() for fd in fls.values())
+            print(f"Exported {s_key}/{m_key}: {len(maps_dict)} maps, {n_fl} floors, {n_rm} true rooms")
+    print(f"Wrote {out_path} ({out_path.stat().st_size:,} bytes, raw {len(raw):,} bytes)")
+
+    if args.icon_overlays_zip:
+        zpath = Path(args.icon_overlays_zip)
+        n_icons = export_s1_icon_overlays(Path(args.source), zpath, season=args.season)
+        print(f"Wrote {n_icons} icon overlays -> {zpath} ({zpath.stat().st_size:,} bytes)")
 
 
 if __name__ == "__main__":

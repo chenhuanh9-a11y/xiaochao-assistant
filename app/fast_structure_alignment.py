@@ -444,12 +444,14 @@ def native_point_geometry(frame, prepared, matrix, context, *, lock_scale):
     return geometry
 
 
-def try_alignment(assistant, frame, map_id, floor, *, cancelled=None, entry_seed=None, context=None, pose_prior=None):
+def try_alignment(assistant, frame, map_id, floor, *, cancelled=None, entry_seed=None, context=None, pose_prior=None, trusted_map=False):
     """Optional geometry hint, never a verified group or display authority.
 
     A rejected local hint always falls back to the original unrestricted path,
     including fresh scale estimation. The default None path is unchanged.
     Runtime must scope-check any acknowledged-material hint before this call.
+    When ``trusted_map=True`` (map identity already locked or manually chosen),
+    extra/dynamic structures do not veto an otherwise well-aligned pose.
     """
     attempted_local = False
     scale_hint = None
@@ -463,7 +465,8 @@ def try_alignment(assistant, frame, map_id, floor, *, cancelled=None, entry_seed
             preceding_fast = next((event for event in reversed(getattr(assistant, 'events', ()))
                                    if event.get('event') == 'experimental-fast-alignment'), None)
             result = _try_alignment(assistant, frame, map_id, floor, cancelled=cancelled,
-                                    entry_seed=entry_seed, context=context, _external_prior=hint)
+                                    entry_seed=entry_seed, context=context, _external_prior=hint,
+                                    trusted_map=trusted_map)
             accepted = bool(result and result.get('success'))
             detail = {}
             if getattr(assistant, 'collect_fit_diagnostics', False):
@@ -477,13 +480,56 @@ def try_alignment(assistant, frame, map_id, floor, *, cancelled=None, entry_seed
                            fallback=result is None, **detail)
             if result is not None:
                 return result
-    fallback_kwargs = dict(cancelled=cancelled, entry_seed=entry_seed, context=context, _force_unseeded=attempted_local)
+    fallback_kwargs = dict(cancelled=cancelled, entry_seed=entry_seed, context=context,
+                           _force_unseeded=attempted_local, trusted_map=trusted_map)
     if scale_hint is not None:
         fallback_kwargs['_scale_hint'] = scale_hint
     return _try_alignment(assistant, frame, map_id, floor, **fallback_kwargs)
 
 
-def _try_alignment(assistant, frame, map_id, floor, *, cancelled=None, entry_seed=None, context=None, _external_prior=None, _force_unseeded=False, _scale_hint=None):
+def _trusted_map_pose_acceptable(prepared, context, rows, matrix):
+    """Best-effort alignment gate for an already-known/locked map.
+
+    Ignores localized extra structures (dynamic rooms, icons, fog) that would
+    trigger 3x3 regional or conflict vetoes, requiring only strong global
+    wall alignment so the known map is reliably displayed without drifting.
+    """
+    if not rows or matrix is None or not np.isfinite(matrix).all():
+        return False, {}
+    scale = float(matrix[0, 0])
+    if not (0.08 <= scale <= 6.0):
+        return False, {}
+    tx, ty = float(matrix[0, 2]), float(matrix[1, 2])
+    best_score = float(rows[0][0])
+    second_score = float(rows[1][0]) if len(rows) >= 2 else 0.0
+    if best_score < 0.42:
+        return False, {'bestScore': best_score}
+    if len(rows) >= 2 and best_score < 0.55 and (best_score - second_score) < 0.04:
+        return False, {'bestScore': best_score, 'secondScore': second_score}
+    observed = context.get('observed')
+    if observed is None:
+        return False, {}
+    pts = sample_edges(observed, 300)
+    if len(pts) < 16:
+        return False, {'sampleCount': int(len(pts))}
+    h, w = prepared.shape[:2]
+    xy = np.rint((pts - np.array([tx, ty], dtype=np.float64)) / scale).astype(int)
+    ok = (xy[:, 0] >= 0) & (xy[:, 0] < w) & (xy[:, 1] >= 0) & (xy[:, 1] < h)
+    if int(np.count_nonzero(ok)) < 12:
+        return False, {'inBounds': int(np.count_nonzero(ok))}
+    dists = np.full(len(pts), 1000.0, dtype=np.float64)
+    dists[ok] = (prepared.distance[xy[ok, 1], xy[ok, 0]].astype(np.float64) * 0.25) * scale
+    within6 = float(np.mean(dists <= 6.0))
+    median_d = float(np.median(dists))
+    metrics = dict(bestScore=best_score, secondScore=second_score,
+                   within6=within6, medianDist=median_d, sampleCount=int(len(pts)))
+    # Robust acceptance: at least 42% of observed edges hug reference walls within 6px
+    # (tolerant of up to ~55% extra dynamic structures/icons/fog), or high peak score.
+    accepted = (within6 >= 0.42 and median_d <= 8.5) or (best_score >= 0.58 and within6 >= 0.35)
+    return bool(accepted), metrics
+
+
+def _try_alignment(assistant, frame, map_id, floor, *, cancelled=None, entry_seed=None, context=None, _external_prior=None, _force_unseeded=False, _scale_hint=None, trusted_map=False):
     """Full production proposal + existing residual consumers; no state writer."""
     if os.environ.get('IDENTITYV_FAST_ALIGNMENT', '1') == '0' or not assistant._shared_structure_mode_enabled():
         return None
@@ -586,6 +632,39 @@ def _try_alignment(assistant, frame, map_id, floor, *, cancelled=None, entry_see
                     matrixSourceToClient=matrix, coordinateSpace='shared-structure-to-client',
                     routeProfileId='shared-structure', selectedRouteCurrentFrameResidual=residual,
                     fastAlignmentDiagnostics=diagnostics, inliers=len(context.get('nodes', [])))
+        if trusted_map and not (cancelled and cancelled()):
+            # Map identity is already locked/known: do not reject due to localized extra
+            # structures (dynamic rooms, icons, fog). Accept when global wall alignment is solid.
+            ok_trusted, trusted_metrics = _trusted_map_pose_acceptable(prepared, context, rows, matrix)
+            if ok_trusted:
+                from author_display_policy import shared_route_validation_spec
+                spec = shared_route_validation_spec(assistant, 'shared-structure', map_id, floor,
+                                                    matrix, reference.clean_mask)
+                if (spec is not None and spec.get('profileBridgeVerified')
+                        and spec.get('coordinatePackId')):
+                    trusted_residual = dict(
+                        verified=True,
+                        validationBasis='shared-canonical-geometry-current-frame',
+                        validationSensorBasis='game-rendered-shared-structure',
+                        verificationMethod='trusted-map-best-effort',
+                        coordinatePackId=spec['coordinatePackId'],
+                        poseVerifiedAgainstCanonicalGeometry=True,
+                        profileRenderDerivedFromCanonical=True,
+                        poseVerifiedAgainstSharedStructure=True,
+                        poseVerifiedAgainstRenderedProfile=False,
+                        routeProfileIndependent=True,
+                        trustedBestEffort=trusted_metrics,
+                    )
+                    diagnostics.update(totalMs=(time.perf_counter()-started)*1000, accepted=True,
+                                       trustedBestEffort=trusted_metrics)
+                    assistant._log('experimental-fast-alignment', mapId=map_id, floor=floor,
+                        searchKind='local-prior' if _external_prior is not None else 'global-search',
+                        **dict(diagnostics, **proposal_details))
+                    return dict(success=True, reason='trusted-map-best-effort',
+                        matrixSourceToClient=matrix, coordinateSpace='shared-structure-to-client',
+                        routeProfileId='shared-structure',
+                        selectedRouteCurrentFrameResidual=trusted_residual,
+                        fastAlignmentDiagnostics=diagnostics, inliers=len(context.get('nodes', [])))
         diagnostics['reason'] = 'fast-existing-validation-rejected'
     diagnostics.update(totalMs=(time.perf_counter()-started)*1000, accepted=False)
     assistant._log('experimental-fast-alignment', mapId=map_id, floor=floor,

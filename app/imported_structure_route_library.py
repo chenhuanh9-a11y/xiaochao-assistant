@@ -871,6 +871,33 @@ class ImportedStructureRouteLibrary:
         if not self.has(mid) or clean_mask is None:
             raise RouteError("自定义地图与当前结构包不匹配")
 
+    def icon_overlay(self, mid, floor):
+        """Load optional lossless transparent icon overlay PNG for ``(mid, floor)``."""
+        try:
+            import io as _io, sys as _sys, zipfile as _zipfile
+            zip_path = Path(getattr(_sys, "_MEIPASS", Path(__file__).resolve().parent)) / "s1_icon_overlays.zip"
+            if not zip_path.is_file():
+                return None
+            member = f"{self.scope.season}/{self.scope.runtime_mode}/{mid}/{floor}.png"
+            with _zipfile.ZipFile(zip_path, "r") as zf:
+                if member not in zf.namelist():
+                    return None
+                raw = zf.read(member)
+            with Image.open(_io.BytesIO(raw)) as img:
+                return img.convert("RGBA")
+        except (OSError, ValueError, KeyError):
+            return None
+
+    def walkable_mask_canvas(self, mid, floor):
+        """Load cached binary walkable mask array for ``(mid, floor)`` when available."""
+        row = (self._maps.get(str(mid)) or {}).get("floors", {}).get(str(floor))
+        mask_cache = row.get("mask_cache") if isinstance(row, dict) else None
+        if mask_cache is not None and Path(mask_cache).is_file():
+            raw = cv2.imread(str(mask_cache), cv2.IMREAD_GRAYSCALE)
+            if raw is not None:
+                return (raw > 16).astype(np.uint8) * 255
+        return None
+
     def render_layer(self, mid, floor, reference, points, *, point_numbers=False, theme="original"):
         from custom_maps import DEFAULT_THEME, BASE_THEME_MAP, recolor_base_image
         self.validate_reference(mid, floor, reference.clean_mask)
@@ -880,7 +907,13 @@ class ImportedStructureRouteLibrary:
             wf = graph.floors.get(str(floor))
             rmask = wf.room_mask_canvas((canvas.height, canvas.width)) if wf is not None else None
             if rmask is not None:
-                canvas = recolor_base_image(canvas, rmask, theme)
+                wmask = self.walkable_mask_canvas(mid, floor)
+                if wmask is None and reference.clean_mask is not None:
+                    wmask = (np.asarray(reference.clean_mask) > 0).astype(np.uint8) * 255
+                overlay = self.icon_overlay(mid, floor)
+                canvas = recolor_base_image(
+                    canvas, rmask, theme, walkable_mask=wmask, icon_overlay=overlay
+                )
         segments = graph.plan(points)
         markers = marker_groups(points, str(floor), per_floor=True) if point_numbers else []
         draw_route(

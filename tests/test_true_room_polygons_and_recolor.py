@@ -74,23 +74,59 @@ class TrueRoomPolygonsTests(unittest.TestCase):
         unchanged = recolor_base_image(img, None, "cool-blue")
         self.assertTrue(np.array_equal(np.asarray(unchanged), rgba))
 
-        # With true room_mask -> recolors room & corridor distinctly while keeping green icon & dark wall
+        # With true room_mask + lossless icon_overlay -> solid fills, crisp outlines, lossless icon on top
         rmask = np.zeros((60, 60), dtype=np.uint8)
         rmask[:, :30] = 255
-        recolored = np.asarray(recolor_base_image(img, rmask, "cool-blue"))
-        # Vivid green icon preserved
-        self.assertEqual(tuple(recolored[5, 5]), (20, 220, 60, 255))
-        # Dark wall preserved
-        self.assertEqual(tuple(recolored[55, 55]), (20, 20, 25, 255))
-        # Room is now bluish (B > R) and brighter than corridor
+        icon_arr = np.zeros((60, 60, 4), dtype=np.uint8)
+        icon_arr[10:16, 10:16] = (230, 230, 230, 255)  # Low-saturation white/grey stair icon!
+        icon_overlay = Image.fromarray(icon_arr, "RGBA")
+        recolored = np.asarray(recolor_base_image(img, rmask, "cool-blue", icon_overlay=icon_overlay))
+        # Low-saturation icon on overlay is 100% preserved losslessly!
+        self.assertEqual(tuple(recolored[12, 12]), (230, 230, 230, 255))
+        # Room interior is solid bluish (B > R) and brighter than corridor
         self.assertGreater(int(recolored[30, 15, 2]), int(recolored[30, 15, 0]))
         self.assertGreater(int(recolored[30, 15, 2]), int(recolored[30, 45, 2]))
-        # Room boundary pixel (x=29) gets a subtle dark outline on bright theme
-        self.assertLess(int(recolored[30, 29, 2]), int(recolored[30, 15, 2]) - 30)
+        # Room boundary pixel (x=29) gets a crisp dark outline on bright theme
+        self.assertLess(int(recolored[30, 29, 2]), int(recolored[30, 15, 2]) - 50)
 
-        # Dark theme gets a subtle light outline along the room boundary
-        dark = np.asarray(recolor_base_image(img, rmask, "dark-slate"))
-        self.assertGreater(int(dark[30, 29, 2]), int(dark[30, 15, 2]) + 30)
+        # Dark theme gets a crisp light outline along the room boundary
+        dark = np.asarray(recolor_base_image(img, rmask, "dark-slate", icon_overlay=icon_overlay))
+        self.assertGreater(int(dark[30, 29, 2]), int(dark[30, 15, 2]) + 50)
+
+    def test_s0_nightmare_room_polygons_bundled_alongside_s1(self):
+        gz_path = Path(__file__).resolve().parents[1] / "app" / "s1_room_polygons.json.gz"
+        with gzip.open(gz_path, "rt", encoding="utf-8") as fh:
+            doc = json.load(fh)
+        s0_parsed = ImportedStructureRouteLibrary._parse_room_polygons_doc(
+            doc, season="s0", mode="nightmare"
+        )
+        self.assertGreaterEqual(len(s0_parsed), 60)
+
+    def test_trusted_map_best_effort_accepts_pose_with_localized_extra_structure(self):
+        import cv2
+        from fast_structure_alignment import prepare, _trusted_map_pose_acceptable
+
+        # Reference map: one 140x140 room
+        ref_mask = np.zeros((240, 240), dtype=np.uint8)
+        ref_mask[40:180, 40:180] = 255
+        prepared = prepare(ref_mask)
+
+        # Observed frame: same room at tx=20, ty=20 PLUS an extra dynamic room protruding on the right
+        obs_mask = np.zeros((280, 280), dtype=np.uint8)
+        obs_mask[60:200, 60:200] = 255
+        obs_mask[90:150, 200:255] = 255  # extra dynamic structure!
+        obs_edge = cv2.morphologyEx(obs_mask, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8)) > 0
+
+        matrix = np.array([[1.0, 0.0, 20.0], [0.0, 1.0, 20.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        rows = [(0.72, 1.0, np.array([20.0, 20.0])), (0.31, 1.0, np.array([80.0, 80.0]))]
+        ok, metrics = _trusted_map_pose_acceptable(prepared, {"observed": obs_edge}, rows, matrix)
+        self.assertTrue(ok, metrics)
+        self.assertGreater(metrics["within6"], 0.55)
+
+        # Badly drifted pose must still be rejected
+        bad_matrix = np.array([[1.0, 0.0, 95.0], [0.0, 1.0, 95.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        ok_bad, _ = _trusted_map_pose_acceptable(prepared, {"observed": obs_edge}, rows, bad_matrix)
+        self.assertFalse(ok_bad)
 
     def test_parse_single_package_maps_schema(self):
         doc = {
