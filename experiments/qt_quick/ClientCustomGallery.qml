@@ -45,7 +45,7 @@ Item {
                 visible: root.editing
                 objectName: "customMapChoice"
                 Layout.preferredWidth: 180
-                model: root.state.maps; textRole: "name"; valueRole: "id"
+                model: customGalleryService.mapModel; textRole: "name"; valueRole: "id"
                 currentIndex: root.selectedIndex(root.state.maps, root.state.selectedMap)
                 enabled: !root.state.busy && !root.state.pendingKind
                 onActivated: customGalleryService.selectMap(currentValue)
@@ -85,7 +85,7 @@ Item {
                         id: galleries
                         objectName: "customGalleryChoice"
                         Layout.fillWidth: true; Layout.fillHeight: true
-                        clip: true; spacing: 4; model: root.state.galleries
+                        clip: true; spacing: 4; model: customGalleryService.galleryModel
                         ScrollBar.vertical: ScrollBar {}
                         delegate: AppButton {
                             required property var modelData
@@ -125,7 +125,7 @@ Item {
                         id: maps
                         objectName: "customMapGrid"
                         Layout.fillWidth: true; Layout.fillHeight: true
-                        clip: true; model: root.state.maps
+                        clip: true; model: customGalleryService.mapModel
                         cellWidth: Math.max(152, Math.floor(width / Math.max(1, Math.floor(width / 152))))
                         cellHeight: 184; cacheBuffer: 368
                         ScrollBar.vertical: ScrollBar {}
@@ -164,7 +164,7 @@ Item {
                         ComboBox {
                             objectName: "customFloorChoice"
                             Layout.preferredWidth: 84
-                            model: root.state.floors; textRole: "name"; valueRole: "id"
+                            model: customGalleryService.floorModel; textRole: "name"; valueRole: "id"
                             currentIndex: root.selectedIndex(root.state.floors, root.state.selectedFloor)
                             enabled: !root.state.busy && !root.state.pendingKind
                             onActivated: customGalleryService.selectFloor(currentValue)
@@ -270,8 +270,8 @@ Item {
                     ListView {
                         id: points
                         objectName: "customPointList"
-                        Layout.fillWidth: true; Layout.fillHeight: true; clip: true
-                        model: root.state.points; spacing: 8
+                        Layout.fillWidth: true; Layout.fillHeight: true;                         clip: true
+                        model: customGalleryService.pointModel; spacing: 8
                         ScrollBar.vertical: ScrollBar {}
                         delegate: ColumnLayout {
                             required property int index

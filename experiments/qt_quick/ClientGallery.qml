@@ -11,6 +11,27 @@ Item {
     property bool detailOpen: false
     property var scrollPositions: ({})
     property var detailViews: ({})
+    // Author cards change with season/mode only. Profile and floor keep this scroll.
+    property string authorScrollApplied: ""
+    property string authorScrollPending: ""
+    property int authorScrollTries: 0
+    function authorScrollKey() { return backend.season + "/" + backend.mode }
+    function restoreAuthorScroll() {
+        var key = authorScrollPending
+        if (!key || backend.busy) return
+        var saved = scrollPositions[key] || 0
+        var maxY = Math.max(0, authors.contentHeight - authors.height)
+        // setContext clears the cards before the worker returns. Applying the
+        // saved offset against that empty list clamps it to zero.
+        if (saved > maxY + 1 && authorScrollTries < 6) {
+            authorScrollTries += 1
+            Qt.callLater(restoreAuthorScroll)
+            return
+        }
+        authors.contentY = Math.min(saved, maxY)
+        authorScrollApplied = key
+        authorScrollPending = ""
+    }
     property var packageActions: null
     property var packageStatusOwner: null
     readonly property bool packageOperationPending: !packageActions || packageActions.operationPending || packageActions.recoveryPending
@@ -80,15 +101,21 @@ Item {
         function onChanged() {
             if (backend.hasError && !backend.busy) page.packageStatusOwner = null
             if (page.contentActive && !backend.busy && !backend.selectedKey) backend.selectFirstLayer()
+            if (page.authorScrollPending && !backend.busy) Qt.callLater(page.restoreAuthorScroll)
         }
         function onViewChanging(key) {
             page.packageStatusOwner = null
-            page.scrollPositions[key] = authors.contentY; page.detailViews[key] = page.detailOpen
+            page.scrollPositions[page.authorScrollKey()] = authors.contentY
+            page.detailViews[key] = page.detailOpen
         }
         function onViewChanged(key) {
             if (page.contentActive) backend.selectFirstLayer()
             page.detailOpen = !!page.detailViews[key]
-            Qt.callLater(function() { authors.contentY = Math.min(page.scrollPositions[key] || 0, Math.max(0, authors.contentHeight - authors.height)) })
+            var scrollKey = page.authorScrollKey()
+            if (scrollKey === page.authorScrollApplied && !backend.busy) return
+            page.authorScrollPending = scrollKey
+            page.authorScrollTries = 0
+            Qt.callLater(page.restoreAuthorScroll)
         }
     }
     Connections {

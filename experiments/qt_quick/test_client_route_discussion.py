@@ -67,6 +67,7 @@ class DiscussionTests(unittest.TestCase):
             until(lambda: not self.service.snapshot["busy"])
         self.assertFalse(self.service.snapshot["detailOpen"])
         self.assertEqual(self.service.snapshot["detail"], {})
+        self.assertEqual(self.service.comments.rowCount(), 0)
 
     def test_account_change_discards_late_personal_markers(self):
         self.load()
@@ -85,6 +86,7 @@ class DiscussionTests(unittest.TestCase):
             until(lambda: not self.service.snapshot["busy"])
         self.assertFalse(self.service.snapshot["detailOpen"])
         self.assertEqual(self.service.snapshot["detail"], {})
+        self.assertEqual(self.service.comments.rowCount(), 0)
 
     def test_foreign_work_and_invalid_comment_do_not_replace_current_detail(self):
         self.load()
@@ -140,6 +142,54 @@ ClientAccount {}
                 self.assertEqual(request.call_args.args, ("PUT", "/v1/community/map-galleries/ver-2/comment", dict(body="界面评论测试")))
                 self.assertFalse(window.grabWindow().isNull())
                 self.assertEqual(warnings, [])
+        finally:
+            window.close()
+            engine.deleteLater()
+            QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+            APP.processEvents()
+
+    def test_comment_list_keeps_scroll_when_one_like_changes(self):
+        from PySide6.QtCore import QUrl, Qt, QCoreApplication, QEvent
+        from PySide6.QtQml import QQmlApplicationEngine
+        from PySide6.QtTest import QTest
+        self.load()
+        self.sign_in()
+        comments = [dict(id=f"comment-{index}", author_username="bob", body=f"评论 {index} " + "路线" * 12,
+                         liked_by_me=False, like_count=1) for index in range(24)]
+        engine = QQmlApplicationEngine()
+        engine.rootContext().setContextProperty("routePlazaService", self.service)
+        engine.rootContext().setContextProperty("clientCoordinator", Router())
+        engine.rootContext().setContextProperty("settingsService", self.settings)
+        warnings = []
+        engine.warnings.connect(lambda rows: warnings.extend(str(row) for row in rows))
+        engine.loadData(b'''import QtQuick
+import QtQuick.Controls.Basic
+ApplicationWindow { visible:true; width:650; height:470; palette:ClientPalette {}
+ClientRoutePlaza { anchors.fill:parent; anchors.margins:16 }
+}''', QUrl.fromLocalFile(str(HERE / "discussion-scroll-harness.qml")))
+        self.assertTrue(engine.rootObjects(), warnings)
+        window = engine.rootObjects()[0]
+        try:
+            with patch.object(self.service.account, "authorized", return_value=self.summary(comments=comments)):
+                self.service.openDetails("ver-2")
+                until(lambda: not self.service.snapshot["busy"] and self.service.comments.rowCount() == 24)
+            listing = item(window, "routeComments")
+            QTest.qWait(40)
+            self.assertGreater(listing.property("contentHeight"), listing.property("height") + 40)
+            target = min(640, listing.property("contentHeight") - listing.property("height") - 8)
+            listing.setProperty("contentY", target)
+            QTest.qWait(20)
+            liked = [dict(row, liked_by_me=index == 3, like_count=2 if index == 3 else 1)
+                     for index, row in enumerate(comments)]
+            before = self.service.comments.mutations
+            with patch.object(self.service.account, "authorized", return_value=self.summary(comments=liked)):
+                self.service.likeComment("comment-3", True)
+                until(lambda: not self.service.snapshot["busy"])
+            QTest.qWait(30)
+            self.assertAlmostEqual(listing.property("contentY"), target, delta=1)
+            self.assertEqual(self.service.comments.rowCount(), 24)
+            self.assertLess(self.service.comments.mutations - before, 6)
+            self.assertEqual(warnings, [])
         finally:
             window.close()
             engine.deleteLater()
