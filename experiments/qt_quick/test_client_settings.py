@@ -457,6 +457,24 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(service.values["gameMode"], "difficult")
         self.assertFalse(service.setControlLayoutPreset("unknown"))
 
+    def test_non_s0_layout_move_skips_hidden_modules(self):
+        service = self.service()
+        self.assertTrue(service.setValue("gameSeason", "s1"))
+        self.assertEqual(service.values["gameControlLayout"]["order"],
+                         ["display", "mode", "manual_map", "recognition", "round"])
+        self.assertTrue(service.moveControlModule("mode", 1))
+        self.assertEqual(service.values["gameControlLayout"]["order"],
+                         ["display", "round", "manual_map", "recognition", "mode"])
+        self.assertFalse(service.moveControlModule("mode", 1))
+        self.assertFalse(service.moveControlModule("manual_map", -1))
+        self.assertTrue(service.moveControlModule("round", -1))
+        self.assertEqual(service.values["gameControlLayout"]["order"],
+                         ["round", "display", "manual_map", "recognition", "mode"])
+        self.assertTrue(service.setValue("gameSeason", "s0"))
+        self.assertTrue(service.moveControlModule("display", 1))
+        self.assertEqual(service.values["gameControlLayout"]["order"],
+                         ["round", "manual_map", "display", "recognition", "mode"])
+
     def test_shortcut_record_confirm_conflict_cancel_and_guard(self):
         service = self.service()
         guard = []
@@ -475,7 +493,10 @@ class SettingsTests(unittest.TestCase):
         service.captureShortcutKey(Qt.Key_K, Qt.ControlModifier.value | Qt.ShiftModifier.value, "k", False)
         self.assertFalse(service.confirmShortcutCapture())
         self.assertTrue(service.shortcutRecording)
+        self.assertIn("游戏地图键", service.shortcutMessage)
         self.assertIn("重复", service.shortcutMessage)
+        self.assertNotIn("toggle-panel", service.shortcutMessage)
+        self.assertNotIn("不能单独保存", service.shortcutMessage)
         self.assertEqual(service.values["actionHotkeys"], original["actionHotkeys"])
         service.cancelShortcutCapture()
         self.assertEqual(guard, [True, False, True, False])
@@ -552,6 +573,22 @@ class SettingsTests(unittest.TestCase):
             visual_item(panel, "record_hotkey").clicked.emit()
             self.app.processEvents()
             self.assertTrue(visual_item(panel, "shortcutCaptureArea").property("activeFocus"))
+            self.assertEqual(visual_item(panel, "shortcutCaptureTitle").property("text"), "录入：游戏地图键")
+            service.cancelShortcutCapture()
+            visual_item(panel, "record_action_0").clicked.emit()
+            self.app.processEvents()
+            self.assertEqual(visual_item(panel, "shortcutCaptureTitle").property("text"), "录入：游戏控件")
+            service.cancelShortcutCapture()
+            visual_item(panel, "record_action_6").clicked.emit()
+            self.app.processEvents()
+            self.assertEqual(visual_item(panel, "shortcutCaptureTitle").property("text"), "录入：小抄显隐")
+            service.cancelShortcutCapture()
+            visual_item(panel, "record_action_8").clicked.emit()
+            self.app.processEvents()
+            self.assertEqual(visual_item(panel, "shortcutCaptureTitle").property("text"), "录入：本局开始 / 结束")
+            service.cancelShortcutCapture()
+            visual_item(panel, "record_hotkey").clicked.emit()
+            self.app.processEvents()
             QTest.keyClick(view, Qt.Key_K, Qt.ControlModifier | Qt.ShiftModifier)
             self.app.processEvents()
             self.assertEqual(service.shortcutCandidate, "Ctrl+Shift+K")

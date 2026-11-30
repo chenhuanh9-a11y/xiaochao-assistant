@@ -32,6 +32,24 @@ from opacity_controls import load_opacities
 ACTION_ORDER = ("toggle-panel", "candidate-prev", "candidate-next", "confirm-round",
                 "cycle-floor", "end-round", "toggle-sheet-visibility", "start-round", "toggle-round",
                 MANUAL_PICKER_ACTION)
+# Names shown on the settings rows, the capture banner, and conflict errors.
+# Home overview uses a shorter set; these stay aligned with the settings page.
+SHORTCUT_TITLES = {
+    "hotkey": "游戏地图键",
+    "toggle-panel": "游戏控件",
+    "candidate-prev": "上一个候选",
+    "candidate-next": "下一个候选",
+    "confirm-round": "确认本局",
+    "cycle-floor": "切换楼层",
+    "end-round": "结束本局",
+    "toggle-sheet-visibility": "小抄显隐",
+    "start-round": "开始本局",
+    "toggle-round": "本局开始 / 结束",
+    MANUAL_PICKER_ACTION: "手动选图",
+}
+# Non-S0 settings hide these modules. Moves must skip them so one click
+# exchanges the next visible module and does not reorder the hidden ones.
+SEASON_HIDDEN_LAYOUT_MODULES = frozenset({"manual_map", "recognition"})
 LEGACY_ACTIONS = ["F5", "F6", "F7", "F8", "F9", "F10", "F11", "", ""]
 FRESH_ACTIONS = ["F9", "F6", "F7", "F8", "", "", "F11", "", "F10",
                  MANUAL_MAP_PICKER_DEFAULT_HOTKEY]
@@ -136,8 +154,8 @@ def _validate_hotkeys(values, raw_actions=None):
         if not isinstance(tail, str):
             raise ValueError("“手动选图”快捷键（第 10 项）需要文本；请先修复原配置或在设置里重新绑定")
         parse_chord(tail, _primary_hotkey_to_vk)
-    validate_unique({"地图键": parse_chord(values["hotkey"], _primary_hotkey_to_vk),
-                     **{key: parse_chord(text, _primary_hotkey_to_vk)
+    validate_unique({SHORTCUT_TITLES["hotkey"]: parse_chord(values["hotkey"], _primary_hotkey_to_vk),
+                     **{SHORTCUT_TITLES[key]: parse_chord(text, _primary_hotkey_to_vk)
                         for key, text in zip(ACTION_ORDER, values["actionHotkeys"])}})
 
 
@@ -281,6 +299,7 @@ class SettingsService(QObject):
     shortcutCandidate = Property(str, lambda s: s._shortcut_candidate, notify=changed)
     shortcutCandidateReady = Property(bool, lambda s: s._shortcut_ready, notify=changed)
     shortcutMessage = Property(str, lambda s: s._shortcut_message, notify=changed)
+    shortcutTitles = Property("QVariantMap", lambda s: dict(SHORTCUT_TITLES), notify=changed)
     coffinVariantOptions = Property("QVariantList", lambda s: deepcopy(s._route_metadata["options"]), notify=changed)
     coffinVariantContext = Property("QVariantMap", lambda s: deepcopy(s._route_metadata["context"]), notify=changed)
     coffinVariantMessage = Property(str, lambda s: s._route_metadata["message"], notify=changed)
@@ -335,16 +354,27 @@ class SettingsService(QObject):
             return False
         return self.setValue("zhan10CoffinVariantId", variant)
 
+    def _hidden_layout_modules(self):
+        if self._draft.get("gameSeason") == "s0":
+            return frozenset()
+        return SEASON_HIDDEN_LAYOUT_MODULES
+
     @Slot(str, int, result=bool)
     def moveControlModule(self, module, offset):
         layout = load_layout(self._draft["gameControlLayout"])
-        if module not in layout["order"] or offset not in (-1, 1):
+        order = layout["order"]
+        if module not in order or offset not in (-1, 1):
             return False
-        index = layout["order"].index(module)
+        hidden = self._hidden_layout_modules()
+        if module in hidden:
+            return False
+        index = order.index(module)
         target = index + offset
-        if not 0 <= target < len(layout["order"]):
+        while 0 <= target < len(order) and order[target] in hidden:
+            target += offset
+        if not 0 <= target < len(order):
             return False
-        layout["order"][index], layout["order"][target] = layout["order"][target], layout["order"][index]
+        order[index], order[target] = order[target], order[index]
         return self.setValue("gameControlLayout", layout)
 
     @Slot(str, result=bool)
@@ -823,7 +853,7 @@ class SettingsService(QObject):
             try:
                 _validate_hotkeys(snapshot, self._raw.get("actionHotkeys"))
             except ValueError as error:
-                self._message = f"快捷键不能单独保存：{error}"
+                self._message = f"快捷键未保存：{error}"
                 self.changed.emit()
                 return False
         payload = {**deepcopy(self._raw), **edits}

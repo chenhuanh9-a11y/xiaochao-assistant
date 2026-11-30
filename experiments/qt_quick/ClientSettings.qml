@@ -17,7 +17,6 @@ Item {
     readonly property string draftProfile: (preferences.contextRouteProfiles || {})[draftContextKey]
         || (draftSeason === "s0" ? ((preferences.modeRouteProfiles || {})[preferences.gameMode] || preferences.routeProfileId || "") : "")
     readonly property bool profilesCurrent: !profilesBusy && profilesMode === preferences.gameMode && profilesSeason === draftSeason
-    readonly property var actionNames: ["显示/隐藏面板", "上一个候选", "下一个候选", "确认本局", "切换楼层", "结束本局", "显示/隐藏小抄", "开始本局", "开始/结束本局", "手动选图"]
     readonly property var actionIds: ["toggle-panel", "candidate-prev", "candidate-next", "confirm-round", "cycle-floor", "end-round", "toggle-sheet-visibility", "start-round", "toggle-round", "manual-map-picker"]
     readonly property var moduleNames: ({display: "显示", mode: "游戏模式", manual_map: "选择地图与楼层", recognition: "候选与再识别", round: "本局动作"})
     property bool advancedShortcuts: false
@@ -48,8 +47,18 @@ Item {
         settingsService.saveFields(["mapSelectionMode"])
     }
     function shortcutLabel(target) {
-        var index = actionIds.indexOf(target)
-        return target === "hotkey" ? "地图键" : index >= 0 ? actionNames[index] : "快捷键"
+        var titles = settingsService.shortcutTitles
+        return titles && titles[target] ? titles[target] : "快捷键"
+    }
+    function layoutModuleVisible(module) {
+        return !automaticMapSelection || (module !== "manual_map" && module !== "recognition")
+    }
+    function layoutCanMove(index, direction) {
+        var order = preferences.gameControlLayout.order
+        for (var i = index + direction; i >= 0 && i < order.length; i += direction) {
+            if (layoutModuleVisible(order[i])) return true
+        }
+        return false
     }
     onVisibleChanged: if (!visible) settingsService.cancelShortcutCapture()
 
@@ -200,7 +209,7 @@ Item {
                 id: captureContents
                 anchors.fill: parent; anchors.margins: 12
                 spacing: 8
-                Label { text: "录入：" + root.shortcutLabel(settingsService.shortcutTarget); color: "#142b4b"; font.pixelSize: 14; font.bold: true }
+                Label { objectName: "shortcutCaptureTitle"; text: "录入：" + root.shortcutLabel(settingsService.shortcutTarget); color: "#142b4b"; font.pixelSize: 14; font.bold: true }
                 FocusScope {
                     id: captureArea
                     objectName: "shortcutCaptureArea"
@@ -269,10 +278,10 @@ Item {
                             Layout.alignment: Qt.AlignTop
                             spacing: 10
                             Heading { text: "快捷键"; Layout.topMargin: 0; Layout.bottomMargin: 16 }
-                            ShortcutRow { actionIndex: -1; title: "游戏地图键" }
-                            ShortcutRow { actionIndex: 0; title: "游戏控件" }
-                            ShortcutRow { actionIndex: 8; title: "本局开始 / 结束" }
-                            ShortcutRow { actionIndex: 6; title: "小抄显隐" }
+                            ShortcutRow { actionIndex: -1; title: root.shortcutLabel("hotkey") }
+                            ShortcutRow { actionIndex: 0; title: root.shortcutLabel(root.actionIds[0]) }
+                            ShortcutRow { actionIndex: 8; title: root.shortcutLabel(root.actionIds[8]) }
+                            ShortcutRow { actionIndex: 6; title: root.shortcutLabel(root.actionIds[6]) }
                             Disclosure { objectName: "advancedShortcutsToggle"; text: root.advancedShortcuts ? "收起高级快捷键" : "高级快捷键"; expanded: root.advancedShortcuts; onClicked: root.advancedShortcuts = !root.advancedShortcuts }
                             ColumnLayout {
                                 visible: root.advancedShortcuts
@@ -283,7 +292,7 @@ Item {
                                     delegate: ShortcutRow {
                                         required property int modelData
                                         actionIndex: modelData
-                                        title: root.actionNames[modelData]
+                                        title: root.shortcutLabel(root.actionIds[modelData])
                                     }
                                 }
                             }
@@ -314,8 +323,8 @@ Item {
                                                 checked: root.preferences.gameControlLayout.enabled.indexOf(modelData) >= 0
                                                 onToggled: root.setLayoutFlag("module", modelData, checked)
                                             }
-                                            AppButton { objectName: "layout_up_" + modelData; text: "上移"; implicitWidth: 54; padding: 6; enabled: index > 0; Accessible.name: root.moduleNames[modelData] + "上移"; onClicked: settingsService.moveControlModule(modelData, -1) }
-                                            AppButton { objectName: "layout_down_" + modelData; text: "下移"; implicitWidth: 54; padding: 6; enabled: index < root.preferences.gameControlLayout.order.length - 1; Accessible.name: root.moduleNames[modelData] + "下移"; onClicked: settingsService.moveControlModule(modelData, 1) }
+                                            AppButton { objectName: "layout_up_" + modelData; text: "上移"; implicitWidth: 54; padding: 6; enabled: root.layoutCanMove(index, -1); Accessible.name: root.moduleNames[modelData] + "上移"; onClicked: settingsService.moveControlModule(modelData, -1) }
+                                            AppButton { objectName: "layout_down_" + modelData; text: "下移"; implicitWidth: 54; padding: 6; enabled: root.layoutCanMove(index, 1); Accessible.name: root.moduleNames[modelData] + "下移"; onClicked: settingsService.moveControlModule(modelData, 1) }
                                         }
                                     }
                                 }
