@@ -388,8 +388,9 @@ jobs:
             'installer-reset' { $modules = @('test_addition_prepublication_recovery', 'test_linkless_package_publication', 'test_linkless_package_removal', 'test_linkless_download_adoption', 'test_download_cache_recovery', 'test_linkless_upgrade_reset', 'test_linkless_base_resources', 'test_resource_upgrade_reset', 'test_resource_reset_installer', 'test_resource_reset_snapshots', 'test_resource_reset_directory_history', 'test_resource_reset_legacy_protocol', 'test_upgrade_retirement', 'test_installer_committed_projection', 'test_installer_upgrade_journal', 'test_installer_upgrade_coordinator', 'test_installer_program_only', 'test_installer_coordinator_guards', 'test_installer_native_observation', 'test_installer_native_formats', 'test_installer_program_inventory', 'test_native_evidence_budget', 'test_resource_transaction', 'test_managed_base_absent_rollback', 'test_qt_installer_directory', 'test_qt_installer_reuse_guard', 'test_qt_installer_projection', 'test_qt_game_watcher_packaging', 'test_uninstall_data_wizard', 'test_qt_startup_failures', 'test_qt_startup_user_messages', 'test_client_resource_startup', 'test_client_resource_startup_recovery', 'test_client_author_snapshot_recovery') }
             # Generated pixels exercise real S0/S1 geometry; not real-game or end-to-end timing.
             'fit-simulation' { $modules = @(
-                # The donor has distinct default observation domains; P3's
-                # one-kernel default-domain optimization is not a requirement.
+                # Default map-open geometry and the no-override residual kernel
+                # read the same island, so that fit reuses one kernel too.
+                'test_observation_residual_reuse.ObservationResidualReuse.test_default_map_open_domain_reuses_only_within_each_fit',
                 'test_observation_residual_reuse.ObservationResidualReuse.test_full_solver_reuses_one_kernel_and_next_frame_recomputes',
                 'test_observation_residual_reuse.ObservationResidualReuse.test_sensor_success_without_visible_map_is_still_rejected',
                 'test_observation_residual_reuse.ObservationResidualReuse.test_local_room_additions_preserve_pose_without_relaxation',

@@ -39,15 +39,46 @@ class ObservationResidualReuse(unittest.TestCase):
                 self.assertEqual(kernel.call_count, count)
                 self.assertIsNone(self.host._observation_residual_cache)
 
+    def _host(self, mode, *, prior):
+        return _AlignmentHost(SimpleNamespace(pack=SimpleNamespace(mode=mode),
+            qt_adapters=SimpleNamespace(canonical_pack_id='synthetic'),
+            qt_shared_provider=lambda *args: self.reference),
+            pose_priors={('synthetic', '-3'): self.truth} if prior else None)
+
+    def _assert_residual_equal(self, left, right):
+        self.assertEqual(set(left), set(right))
+        for key in left:
+            actual, expected = left[key], right[key]
+            if isinstance(actual, dict) and isinstance(expected, dict):
+                self._assert_residual_equal(actual, expected)
+            elif isinstance(actual, np.ndarray) or isinstance(expected, np.ndarray):
+                np.testing.assert_array_equal(actual, expected)
+            else:
+                self.assertEqual(actual, expected, key)
+
     def test_default_map_open_domain_reuses_only_within_each_fit(self):
         original = nightmare_candidate.selected_route_current_frame_residual
-        with patch('fast_structure_alignment.load_prepared', return_value=prepare(self.source)), patch(
-                'nightmare_candidate.selected_route_current_frame_residual', wraps=original) as kernel:
-            for count in (1, 2):
-                fit = self.host.fit(self.frame, 'synthetic', '-3', lambda: False)
-                self.assertTrue(fit['success'], fit['reason'])
-                self.assertEqual(kernel.call_count, count)
-                self.assertIsNone(self.host._observation_residual_cache)
+        for mode in ('nightmare', 'difficult'):
+            for prior in (False, True):
+                for indexed in (False, True):
+                    with self.subTest(mode=mode, prior=prior, indexed=indexed):
+                        host = self._host(mode, prior=prior)
+                        prepared = prepare(self.source) if indexed else None
+                        with patch('fast_structure_alignment.load_prepared', return_value=prepared), patch(
+                                'nightmare_candidate.selected_route_current_frame_residual', wraps=original) as kernel:
+                            for count in (1, 2):
+                                fit = host.fit(self.frame, 'synthetic', '-3', lambda: False)
+                                self.assertTrue(fit['success'], fit['reason'])
+                                self.assertEqual(fit['strategy'],
+                                    'shared-fast-alignment' if indexed else 'shared-initial-structure')
+                                self.assertEqual(kernel.call_count, count)
+                                self.assertIsNone(host._observation_residual_cache)
+                            published = fit['selectedRouteCurrentFrameResidual']
+                            fresh = host._rendered_profile_current_frame_residual(
+                                self.frame, self.source, fit['matrixSourceToClient'],
+                                profile_id='shared-structure')
+                            self._assert_residual_equal(published, fresh)
+                            self.assertEqual(kernel.call_count, 3)
 
     def test_sensor_success_without_visible_map_is_still_rejected(self):
         self.frame = np.zeros_like(self.frame)
