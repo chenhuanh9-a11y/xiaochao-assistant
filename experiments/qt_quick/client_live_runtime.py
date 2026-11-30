@@ -4064,8 +4064,7 @@ class LiveRuntime:
                         _shared_display_bridge=lambda pref, mid, fl: prepare_route_reprojection(
                             engine, mid, fl, pref, variant_id=variant)["layer"]["matrixDisplayToReference"])
                     rebase_group_display_tracking(owner, staged_group, map_id, layer.get("effectiveProfileId", "shared-structure"))
-                pixels = np.ascontiguousarray(layer["pixels"][:, :, [2, 1, 0, 3]])
-                pixels.setflags(write=False)
+                pixels = self._display_rgba(layer)
             except Exception as error:
                 with self._lock:
                     if scope == (self._epoch, self._round, self._cycle, self._frame_id, self._engine,
@@ -4210,7 +4209,6 @@ class LiveRuntime:
 
     def _prepare_s1_static_reference(self, engine, pool, captured, floor, current):
         """Prepare a selected map's static floor, without requesting a pose."""
-        import numpy as np
         with self._lock:
             if not current() or self._s1_private_pool is not pool:
                 return
@@ -4224,8 +4222,7 @@ class LiveRuntime:
             variant = self._settings.get("zhan10CoffinVariantId", "variant-01")
         try:
             display = self._display_layer(engine, map_id, floor, profile, variant_id=variant)
-            pixels = np.ascontiguousarray(display["pixels"][:, :, [2, 1, 0, 3]])
-            pixels.setflags(write=False)
+            pixels = self._display_rgba(display)
         except (ValueError, KeyError, OSError):
             return  # Missing static resources cannot be replaced by old-floor pixels.
         with self._lock:
@@ -6321,7 +6318,7 @@ class LiveRuntime:
         if base is None:return None
         prepared=prepare_route_reprojection(engine,map_id,floor,profile,base,variant_id=variant)
         layer=prepared["layer"]
-        rgba=np.ascontiguousarray(layer["pixels"][:,:,[2,1,0,3]]);rgba.setflags(write=False)
+        rgba=self._display_rgba(layer)
         display_matrix=translated_source_matrix(prepared["matrixSourceToClient"],*offset)
         projected=translated_source_matrix(base,*offset)
         view=dict(overlay=rgba,matrixSourceToClient=display_matrix.tolist(),
@@ -6450,8 +6447,7 @@ class LiveRuntime:
         # Static reference follows the independently confirmed map and floor;
         # a failed pose solve must not also remove the player's reference map.
         display = self._display_layer(engine, map_id, floor, self._profile, variant_id=variant_id)
-        reference_pixels = np.ascontiguousarray(display["pixels"][:, :, [2, 1, 0, 3]])
-        reference_pixels.setflags(write=False)
+        reference_pixels = self._display_rgba(display)
         with self._lock:
             if display_generation != self._display_generation:
                 return self._receipt(action, payload, success=False, reason="stale-display-settings", stale=True)
@@ -6642,8 +6638,7 @@ class LiveRuntime:
             if token is None or not core.commit(token):
                 return self._receipt(action, payload, success=False, reason="core-commit-rejected")
             self._seed_group_core(core,target_group)
-            rgba = np.ascontiguousarray(display["pixels"][:, :, [2, 1, 0, 3]])
-            rgba.setflags(write=False)
+            rgba = self._display_rgba(display)
             live = self._evidence_kind == "live-client-capture"
             target_render = dict(token=uuid4().hex, epoch=epoch, authorizationId=token.authorization_id,
                 season=self._season, mode=self._mode, profileId=self._profile, mapId=map_id, floor=floor,
@@ -6819,6 +6814,11 @@ class LiveRuntime:
         self._recognition_diagnostic("map-floor-observation", result.get("reason", "reason-not-provided"),
             observation=result, floorRead=floor_read, elapsedMs=(time.monotonic()-started)*1000)
         return result, floor, floor_read
+
+    @staticmethod
+    def _display_rgba(display):
+        from shared_structure_display import readonly_display_rgba
+        return readonly_display_rgba(display)
 
     @staticmethod
     def _display_layer(engine, map_id, floor, profile, *, variant_id="variant-01"):
