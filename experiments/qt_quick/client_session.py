@@ -86,6 +86,12 @@ class _RuntimeWork(QRunnable):
                 state = self.runtime.snapshot()
             self.signals.done.emit(id(self), self.context, (receipt, state), None)
         except Exception as error:
+            if isinstance(error, InterruptedError) and (self.cancelled.is_set() or str(error) == "grid-cancelled"):
+                # Explicit cancellation (user closed map, newer frame, or scan budget):
+                # treat as a clean cancellation rather than a runtime error.
+                self.cancelled.set()
+                self.signals.done.emit(id(self), self.context, None, None)
+                return
             if grid is not None and grid.request_failed:
                 # A failed native search cannot leave a pose from an incomplete
                 # candidate pool authorized after this worker reports failure.

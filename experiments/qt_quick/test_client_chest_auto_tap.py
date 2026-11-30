@@ -195,6 +195,20 @@ class ChestTests(unittest.TestCase):
         root.deleteLater()
         APP.processEvents()
 
+    def test_disabled_configuration_error_does_not_emit_runtime_problem(self):
+        reported = []
+        self.adapter.errorReported.connect(reported.append)
+        self.service.state["error"] = "开箱连点已停用：触发按键冲突"
+        self.service.state["configurationError"] = "开箱连点已停用：触发按键冲突"
+        self.service.state["runtimeError"] = ""
+        self.adapter.pollOnce()
+        self.assertEqual(reported, [])
+        # A genuine runtime fault must still emit even while disabled.
+        self.service.state["runtimeError"] = "释放按键失败"
+        self.adapter.pollOnce()
+        self.assertEqual(len(reported), 1)
+        self.assertEqual(reported[0]["action"], "chest-auto-tap")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -107,12 +107,14 @@ class ChestAutoTapService(QObject):
     def _publish(self):
         state = self._snapshot()
         raw_error = state.get("rawError", "")
-        if not raw_error:
+        runtime_error = state.get("runtimeError", "")
+        reportable = runtime_error or (raw_error if (self._saved_enabled or self._armed or self._running) else "")
+        if not reportable:
             self._reported_error = ""
-        if raw_error and raw_error != self._reported_error:
-            self._reported_error = raw_error
+        if reportable and reportable != self._reported_error:
+            self._reported_error = reportable
             self.errorReported.emit(dict(title="开箱连点已停止", summary=state["message"],
-                raw=raw_error, action="chest-auto-tap", phase="input", kind="error"))
+                raw=reportable, action="chest-auto-tap", phase="input", kind="error"))
         if state != self._last:
             self._last = state
             self.changed.emit()

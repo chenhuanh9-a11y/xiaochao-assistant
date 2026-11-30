@@ -218,6 +218,33 @@ class S1FloorPixelObservation(unittest.TestCase):
         self.assertIsNone(detector._fill(np.zeros((0, 0), np.uint8),
                                         {"centerX": 0, "y": 0}, 1920))
 
+    def test_damage_tint_accepts_verified_signed_column_and_rejects_missing_column(self):
+        tinted_obs = dict(
+            shapeAccepted=True,
+            detected=False,
+            reason="tinted-map-controls-unlocalized",
+            detectionMode="damage-tint",
+            flatMapCanvas=True,
+            tintedMatchedAnchors=3,
+            backdropRatio=0.92,
+            requiredBackdropRatio=0.45,
+            ratios=dict(floorSwitch=0.0, closeButton=0.0, zoomControl=0.0, bottomControls=0.0),
+            tintedRatios=dict(floorSwitch=0.03, closeButton=0.05, zoomControl=0.015, bottomControls=0.03),
+        )
+        frame = mathematical_frame(selected=(-1,))
+        with patch.object(detector, "detect_map_interface", return_value=tinted_obs):
+            result = read(frame)
+        self.assertTrue(result["mapOpen"], result)
+        self.assertEqual(result["selectedFloor"], -1)
+        self.assertEqual(result["mapObservation"]["detectionMode"], "damage-tint")
+
+        # Without a valid signed floor column, damage-tint must still fail closed.
+        blank = np.full((1080, 1920, 3), (20, 20, 40), dtype=np.uint8)
+        with patch.object(detector, "detect_map_interface", return_value=tinted_obs):
+            rejected = read(blank)
+        self.assertFalse(rejected["mapOpen"])
+        self.assertEqual(rejected["reason"], "s1-floor-map-not-open")
+
 
 if __name__ == "__main__":
     unittest.main()

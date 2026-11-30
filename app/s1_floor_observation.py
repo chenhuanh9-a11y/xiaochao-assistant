@@ -137,7 +137,14 @@ def _detect_s1_floor_original(frame, *, season, mode, frame_id=None, expected_fr
     out.update(mapObservation=map_observation,
                mapOpen=map_observation.get("detected") is True)
     independent = None
-    if out["mapOpen"] is not True:
+    damage_tint_ready = (
+        map_observation.get("reason") == "tinted-map-controls-unlocalized"
+        and map_observation.get("detectionMode") == "damage-tint"
+        and map_observation.get("flatMapCanvas") is True
+        and map_observation.get("tintedMatchedAnchors", 0) >= 3
+        and map_observation.get("backdropRatio", 0.0) >= 0.80
+    )
+    if out["mapOpen"] is not True and not damage_tint_ready:
         # Preserve the cheap closed-frame exit. This is only a precheck; a
         # discovered column is masked and corroborated again below.
         independent = _s1_independent_map_evidence(frame, map_observation)
@@ -145,7 +152,22 @@ def _detect_s1_floor_original(frame, *, season, mode, frame_id=None, expected_fr
             return dict(out, reason="s1-floor-map-not-open")
     column = _observe_signed_column(frame, width, height)
     localized = column.get("localization") == "signed-column-position-scale"
-    if out["mapOpen"] is not True or localized:
+    if out["mapOpen"] is not True and damage_tint_ready:
+        # Mirror S0's damage-tint contract: strong flat dark map canvas + >=3
+        # tinted anchors + a complete verified signed vertical floor column
+        # (all 4 signed S1 floors + unique highlight) proves the map is open.
+        if (column.get("selectedFloor") is None
+                or not column.get("labelEvidence")
+                or localized):
+            # If localized (non-default position), still require independent UI geometry.
+            independent = _s1_independent_map_evidence(frame, map_observation,
+                floor_bounds=column.get("controlBounds"),
+                floor_scale=column.get("controlLocalScale") if localized else None)
+            if independent is None:
+                return dict(out, reason="s1-floor-map-not-open")
+        else:
+            independent = "damage-tint"
+    elif out["mapOpen"] is not True or localized:
         independent = _s1_independent_map_evidence(frame, map_observation,
             floor_bounds=column.get("controlBounds"),
             floor_scale=column.get("controlLocalScale") if localized else None)
@@ -160,7 +182,8 @@ def _detect_s1_floor_original(frame, *, season, mode, frame_id=None, expected_fr
         # consult identity, prior floors, or a floor-dependent map detector.
         map_observation = dict(map_observation, detected=True,
             reason="s1-map-interface-signed-controls",
-            detectionMode=independent)
+            detectionMode=independent,
+            tintedControlsLocalized=True if independent == "damage-tint" else map_observation.get("tintedControlsLocalized"))
         out.update(mapObservation=map_observation, mapOpen=True)
     if column.get("selectedFloor") is None:
         return dict(out, reason=column["reason"])

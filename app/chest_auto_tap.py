@@ -208,6 +208,14 @@ class ChestAutoTap:
         try:
             validate(current, self._reserved())
         except ValueError as error:
+            if not current.get("enabled") and not self.path.exists():
+                # Default key was chosen before assistant bindings loaded;
+                # silently re-pick a non-conflicting default while still disabled.
+                repaired = self._defaults()
+                with self._lock:
+                    self.settings = repaired
+                    self._configuration_error = ""
+                return dict(success=True, message="开箱连点按键检查通过。")
             disabled = self._disable()
             message = f"开箱连点已停用：{error}"
             try:

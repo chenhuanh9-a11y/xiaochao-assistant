@@ -532,6 +532,30 @@ class WindowTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             backend.configure({"one": "Ctrl", "two": "Ctrl+G"}, primary)
 
+    def test_grid_cancelled_interrupted_error_is_clean_cancellation(self):
+        invalidated = []
+        class FakeGrid:
+            request_failed = True
+            def request_scope(self, _cancelled):
+                from contextlib import nullcontext
+                return nullcontext(lambda: True)
+        runtime = Runtime()
+        runtime.grid_runtime = FakeGrid()
+        runtime.invalidate = lambda reason: invalidated.append(reason)
+        def raise_cancelled(action, payload, cancelled):
+            raise InterruptedError("grid-cancelled")
+        runtime.dispatch = raise_cancelled
+        session = SessionService(runtime)
+        try:
+            session.refreshRuntime()
+            session.dispatch("capture_now")
+            until(lambda: not session._jobs)
+            self.assertEqual(invalidated, [])
+            self.assertFalse(session.snapshot.get("lastReceipt", {}).get("error", False))
+        finally:
+            session.shutdown()
+            until(lambda: not session._jobs)
+
 
 if __name__ == "__main__":
     unittest.main()
