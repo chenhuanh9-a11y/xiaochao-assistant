@@ -86,6 +86,39 @@ def _activation_refs(row, season, mode):
     return tuple(refs)
 
 
+def _mode_name(mode):
+    from season_context import mode_label
+    return mode_label(mode)
+
+
+def _activatable_context_keys(row):
+    """Every complete base/controls pair on this version, including later seasons.
+
+    The four built-in contexts stay in their existing order. Package-declared
+    seasons are added only when the same pair check accepts them.
+    """
+    from season_context import is_valid_context_key
+    found, seen = [], set()
+    for season, mode in _ACTIVATION_CONTEXTS:
+        key = f'{season}:{mode}'
+        if _activation_refs(row, season, mode) is not None:
+            seen.add(key)
+            found.append(key)
+    extras = []
+    for component in row.get('components', ()):
+        for key in component.get('contexts', ()):
+            if key in seen or not is_valid_context_key(key):
+                continue
+            season, mode = key.split(':', 1)
+            if _activation_refs(row, season, mode) is None:
+                continue
+            seen.add(key)
+            extras.append((int(season[1:]), mode, key))
+    extras.sort()
+    found.extend(item[2] for item in extras)
+    return found
+
+
 def _display_options(row):
     from season_context import is_valid_context_key, mode_label
     options = []
@@ -139,7 +172,7 @@ class ImportedResourceService(QObject):
         self._rows, self._jobs = [], {}
         self._display_models = {}
         self._token, self._busy, self._closed = 0, False, False
-        self._kind, self._message, self._catalog_issue = '', '', ''
+        self._kind, self._message, self._message_error, self._catalog_issue = '', '', False, ''
         self._cancel = threading.Event()
         self._lease_provider = None
         self._lease = ''
@@ -188,6 +221,7 @@ class ImportedResourceService(QObject):
     operationStage = Property(str, lambda s: 'cancelling' if s._busy and s._cancel.is_set() else s._kind, notify=changed)
     operationGeneration = Property(int, lambda s: s._token, notify=changed)
     message = Property(str, lambda s: '\n'.join(filter(None, (s._startup_notice, s._message))), notify=changed)
+    hasError = Property(bool, lambda s: s._message_error, notify=changed)
     canCancel = Property(bool, lambda s: s._busy and s._kind != 'recover' and not s._cancel.is_set(), notify=changed)
     pendingWrites = Property(bool, lambda s: s._busy and s._kind in {
         'save', 'activate', 'remove', 'recover', 'migrate', 'cleanup-legacy'}, notify=changed)
@@ -230,6 +264,10 @@ class ImportedResourceService(QObject):
                                 if report.get('legacyPending') else '')
         self.changed.emit()
 
+    def _set_status(self, message, *, error=False):
+        self._message = message
+        self._message_error = error
+
     def _begin(self, kind, function):
         if (self._closed or self._busy or (self._activation_plan is not None and kind != 'activate')
                 or (self._removal_plan is not None and kind != 'remove')):
@@ -237,15 +275,15 @@ class ImportedResourceService(QObject):
         self._token += 1
         self._busy, self._kind = True, kind
         self._cancel = threading.Event()
-        self._message = {'list': '正在读取已保存版本…', 'refresh': '正在校验已保存文件…',
-                         'save': '正在校验并导入资源包…',
-                         'activate': '正在校验并启用所选资源…',
-                         'plan': '正在核对基础版本与已选作者的配套关系…',
-                         'inspect-remove': '正在核对删除范围与受影响资源…',
-                         'remove': '正在删除已确认的资源文件…',
-                         'migrate': '正在复制并校验旧版资源，原目录暂时保留…',
-                         'cleanup-legacy': '正在核对并清理已迁入的旧版资源副本…',
-                         'recover': '正在处理未完成的资源切换…'}[kind]
+        self._set_status({'list': '正在读取已保存版本…', 'refresh': '正在校验已保存文件…',
+                          'save': '正在校验并导入资源包…',
+                          'activate': '正在校验并启用所选资源…',
+                          'plan': '正在核对基础版本与已选作者的配套关系…',
+                          'inspect-remove': '正在核对删除范围与受影响资源…',
+                          'remove': '正在删除已确认的资源文件…',
+                          'migrate': '正在复制并校验旧版资源，原目录暂时保留…',
+                          'cleanup-legacy': '正在核对并清理已迁入的旧版资源副本…',
+                          'recover': '正在处理未完成的资源切换…'}[kind])
         job = _Work(self._token, lambda: function(self._cancel.is_set))
         self._jobs[self._token] = job
         job.signals.done.connect(self._complete, Qt.QueuedConnection)
@@ -413,9 +451,9 @@ class ImportedResourceService(QObject):
 
     def _activate_imported_base(self, contexts):
         if self.paths is None or self._lease_provider is None:
-            self._message = '资源版本已保存，但当前资源服务未配置启用入口。'
+            self._set_status('资源版本已保存，但当前资源服务未配置启用入口。', error=True)
             self._problem('resource-activation-unavailable')
-            self._message = '资源版本已保存，但未启用。' + self._message
+            self._set_status('资源版本已保存，但未启用。' + self._message, error=True)
             self._report_import('基础资源未启用')
             self.changed.emit()
             return
@@ -432,7 +470,7 @@ class ImportedResourceService(QObject):
             name = '作者路线' if self._automatic_import == 'display' else '基础资源'
             self._automatic_import = False
             if not success:
-                self._message = '新导入版本已保存，但未启用。' + self._message
+                self._set_status('新导入版本已保存，但未启用。' + self._message, error=True)
             self._report_import(name + ('已启用' if success else '未启用'))
             self.changed.emit()
 
@@ -442,7 +480,7 @@ class ImportedResourceService(QObject):
         if self._import_inventory_pending:
             # The normal activate worker owns the final full read. Early exits
             # (cancel, lease denial or an abandoned plan) need that read too.
-            self._import_report = (title, self._message)
+            self._import_report = (title, self._message, self._message_error)
             if self._begin('list', lambda cancelled: self._read_inventory()):
                 return
             self._import_report = None
@@ -461,8 +499,7 @@ class ImportedResourceService(QObject):
         plan = self._activation_plan
         if plan is not None and hasattr(plan, 'contexts'):
             return '基础资源配套更新'
-        return (f'{plan.season.upper()} ' + ('困难' if plan.mode == 'difficult' else '噩梦')
-                + '资源配套更新') if plan is not None else ''
+        return f'{plan.season.upper()} {_mode_name(plan.mode)}资源配套更新' if plan is not None else ''
 
     def _plan_complete(self):
         plan = self._activation_plan
@@ -473,8 +510,8 @@ class ImportedResourceService(QObject):
         if plan is None:
             return ''
         contexts = getattr(plan, 'contexts', (plan,))
-        lines = [f'{item.season.upper()} ' + ('困难' if item.mode == 'difficult' else '噩梦')
-                 + f'：基础结构 {item.base_ref.resource_version} · 楼层控件 {item.controls_ref.resource_version}'
+        lines = [f'{item.season.upper()} {_mode_name(item.mode)}'
+                 f'：基础结构 {item.base_ref.resource_version} · 楼层控件 {item.controls_ref.resource_version}'
                  for item in contexts]
         for row in plan.rows:
             selected = self._activation_choices.get(row.key)
@@ -489,7 +526,7 @@ class ImportedResourceService(QObject):
         self._activation_model.reconcile([dict(key=row.key, label=row.label, scope=row.scope,
             choices=[dict(key=choice.key, label=choice.label) for choice in row.choices], choice='')
             for row in plan.rows])
-        self._message = '请为受影响作者选择配套版本，或明确停用该组件；当前资源尚未改变。'
+        self._set_status('请为受影响作者选择配套版本，或明确停用该组件；当前资源尚未改变。')
         self.changed.emit()
 
     def _clear_activation_plan(self):
@@ -556,7 +593,7 @@ class ImportedResourceService(QObject):
         if self._activation_plan is None or plan_id != self._activation_plan_id:
             return False
         self._clear_activation_plan()
-        self._message = '已取消配套更新，当前资源选择未改变。'
+        self._set_status('已取消配套更新，当前资源选择未改变。')
         self._finish_automatic_import(False)
         self.changed.emit()
         return True
@@ -597,7 +634,7 @@ class ImportedResourceService(QObject):
             return False
         self._lease = self._lease_provider.acquireResourceLease()
         if not self._lease:
-            self._message = '请先结束本局，并等待后台任务完成，再修改资源。'
+            self._set_status('请先结束本局，并等待后台任务完成，再修改资源。', error=True)
             self.changed.emit()
             return False
 
@@ -688,7 +725,7 @@ class ImportedResourceService(QObject):
         if self._removal_plan is None or plan_id != self._removal_plan_id:
             return False
         self._clear_removal_plan()
-        self._message = '已取消删除，资源文件和启用状态未改变。'
+        self._set_status('已取消删除，资源文件和启用状态未改变。')
         self.changed.emit()
         return True
 
@@ -699,7 +736,7 @@ class ImportedResourceService(QObject):
             return
         self._lease = self._lease_provider.acquireResourceLease()
         if not self._lease:
-            self._message = '请先结束本局，并等待后台任务完成，再处理资源切换。'
+            self._set_status('请先结束本局，并等待后台任务完成，再处理资源切换。', error=True)
             self.changed.emit()
             return
         def recover(cancelled):
@@ -745,7 +782,7 @@ class ImportedResourceService(QObject):
             return
         if (kind in {'list', 'refresh'} and self._import_report is None and error is not None
                 and error['code'] in {'resource-inventory-cancelled', 'import-cancelled'}):
-            self._message = '检查已取消，保留上次已核对的资源状态。'
+            self._set_status('检查已取消，保留上次已核对的资源状态。')
             self.changed.emit()
             return
         if kind == 'plan':
@@ -753,7 +790,7 @@ class ImportedResourceService(QObject):
             if value is not None and 'inventory' in value:
                 self._apply_inventory(value)
             if self._cancel.is_set():
-                self._message = '已取消配套核对，当前资源选择未改变。'
+                self._set_status('已取消配套核对，当前资源选择未改变。')
                 self._finish_automatic_import(False)
                 self.changed.emit()
             elif error:
@@ -766,12 +803,12 @@ class ImportedResourceService(QObject):
             return
         if kind == 'inspect-remove':
             if self._cancel.is_set():
-                self._message = '已取消删除核对，资源文件未改变。'
+                self._set_status('已取消删除核对，资源文件未改变。')
             elif error:
                 self._problem(error['code'], operation=kind, failure=error)
             else:
                 self._removal_plan, self._removal_plan_id = value, str(token)
-                self._message = '请核对删除范围；确认前不会改变资源。'
+                self._set_status('请核对删除范围；确认前不会改变资源。')
             self.changed.emit()
             return
         if value is not None:
@@ -785,16 +822,17 @@ class ImportedResourceService(QObject):
                 self._set_available_contexts(())
             self._problem(error['code'], operation=kind, failure=error)
         else:
-            self._message = ('资源切换尚未完成，请处理后再使用。' if self.recoveryRequired else
-                             '资源选择记录无法读取；已保存的版本仍予保留。' if self._catalog_issue else
-                             '已读取保存版本。' if kind == 'list' else '文件完整性校验已完成。')
+            self._set_status(('资源切换尚未完成，请处理后再使用。' if self.recoveryRequired else
+                              '资源选择记录无法读取；已保存的版本仍予保留。' if self._catalog_issue else
+                              '已读取保存版本。' if kind == 'list' else '文件完整性校验已完成。'),
+                             error=bool(self.recoveryRequired or self._catalog_issue))
             summary = value.get('summary')
             if summary is not None:
                 contexts = value.get('baseContexts', ())
                 display_refs = value.get('displayRefs', ())
                 if contexts or display_refs:
                     if self._cancel.is_set():
-                        self._message = '资源版本已保存；已取消启用，当前资源选择未改变。'
+                        self._set_status('资源版本已保存；已取消启用，当前资源选择未改变。')
                         self._report_import('启用已取消')
                         self.changed.emit()
                     elif contexts:
@@ -803,21 +841,21 @@ class ImportedResourceService(QObject):
                         self._activate_imported_displays(display_refs)
                     return
                 duplicate = summary.status == 'already-saved'
-                self._message = ('该版本已经保存，启用状态未改变。' if duplicate else
+                self._set_status('该版本已经保存，启用状态未改变。' if duplicate else
                                  '资源版本已保存，尚未启用。')
                 if inventory is None:
-                    self._message += ' 列表暂时无法读取，请重新核对。'
+                    self._set_status(self._message + ' 列表暂时无法读取，请重新核对。', error=True)
                 self._report_import('版本已保存')
             if kind == 'recover':
-                self._message = '未完成的资源切换已处理，请重新核对可用资源。'
+                self._set_status('未完成的资源切换已处理，请重新核对可用资源。')
                 self.resourcesChanged.emit()
             if kind == 'remove':
                 outcome = value['activated']
-                self._message = ('资源包已部分删除；未知或改动过的文件已保留。'
+                self._set_status('资源包已部分删除；未知或改动过的文件已保留。'
                                  if outcome['status'] == 'version-partially-removed'
                                  else '资源包已删除。')
                 if inventory is None:
-                    self._message += ' 列表暂时无法读取，请重新核对。'
+                    self._set_status(self._message + ' 列表暂时无法读取，请重新核对。', error=True)
                 self.resourcesChanged.emit()
             if kind == 'activate':
                 outcome = value['activated']
@@ -825,15 +863,15 @@ class ImportedResourceService(QObject):
                 contexts = tuple(tuple(key.split(':')) for key in (outcome.get('contexts') or [outcome['context']]))
                 context = contexts[0]
                 display = value['activationRole'] == 'display'
-                name = f'{context[0].upper()} ' + ('困难' if context[1] == 'difficult' else '噩梦')
-                self._message = (f'{name}：此版本已经启用，资源选择未改变。' if duplicate
+                name = f'{context[0].upper()} {_mode_name(context[1])}'
+                self._set_status(f'{name}：此版本已经启用，资源选择未改变。' if duplicate
                                  else f'{name}作者显示组件已启用。' if display
                                  else _context_metadata(*context)['activatedMessage'])
                 if len(contexts) > 1 and not display:
-                    self._message = '基础结构与楼层控件已一并启用：' + '、'.join(
-                        item[0].upper() + (' 困难' if item[1] == 'difficult' else ' 噩梦') for item in contexts)
+                    self._set_status('基础结构与楼层控件已一并启用：' + '、'.join(
+                        f'{item[0].upper()} {_mode_name(item[1])}' for item in contexts))
                 if value['retryPreparation']:
-                    self._message = '此版本已重新校验，正在重新准备显示资源。'
+                    self._set_status('此版本已重新校验，正在重新准备显示资源。')
                 if display:
                     self._message += ' 配准由作者提供，尚未复核。'
                 elif any(item[0] == 's1' for item in contexts):
@@ -841,9 +879,9 @@ class ImportedResourceService(QObject):
                 if not display and ('s0', 'difficult') in contexts:
                     self._message += ' ' + _ACTIVATION_CONTEXTS[('s0', 'difficult')]['notice']
                 if inventory is None:
-                    self._message += ' 列表暂时无法读取，请重新核对。'
+                    self._set_status(self._message + ' 列表暂时无法读取，请重新核对。', error=True)
                 elif inventory.generation != outcome['generation']:
-                    self._message = '资源选择随后发生了变化，请重新核对当前版本。'
+                    self._set_status('资源选择随后发生了变化，请重新核对当前版本。', error=True)
                 if not duplicate or value['retryPreparation']:
                     self.resourcesChanged.emit()
                 self._finish_automatic_import(True)
@@ -855,18 +893,22 @@ class ImportedResourceService(QObject):
             if not error:
                 outcome = value['activated']
                 if kind == 'migrate':
-                    self._message = ('旧版资源已迁入软件目录。旧副本仍保留在原位置；'
-                                     '确认不再供其他旧安装使用后，可清理旧副本以释放空间。')
+                    message = ('旧版资源已迁入软件目录。旧副本仍保留在原位置；'
+                               '确认不再供其他旧安装使用后，可清理旧副本以释放空间。')
+                    failed = False
                 else:
                     removed = outcome.get('removedVersions', ())
                     count = len(removed) if isinstance(removed, (tuple, list)) else removed
-                    self._message = f'已清理 {count} 个旧版资源副本；未知、改动或未迁入的文件保留。'
+                    message = f'已清理 {count} 个旧版资源副本；未知、改动或未迁入的文件保留。'
                     if outcome.get('cancelled'):
-                        self._message += ' 清理已取消；已经完成的版本删除已保留，其余副本未清理。'
+                        message += ' 清理已取消；已经完成的版本删除已保留，其余副本未清理。'
                     if outcome.get('recoveryRequired'):
-                        self._message += ' 旧目录有未完成的删除操作，请先处理该目录的恢复记录。'
+                        message += ' 旧目录有未完成的删除操作，请先处理该目录的恢复记录。'
+                    failed = bool(outcome.get('cancelled') or outcome.get('recoveryRequired'))
                 if inventory is None:
-                    self._message += ' 列表暂时无法读取，请重新核对。'
+                    message += ' 列表暂时无法读取，请重新核对。'
+                    failed = True
+                self._set_status(message, error=failed)
             if kind == 'migrate':
                 # Also invalidate after a post-publication error: a committed
                 # directory must not remain hidden behind an empty-root cache.
@@ -874,20 +916,19 @@ class ImportedResourceService(QObject):
         if error and kind in {'activate', 'remove', 'recover'} and self.recoveryRequired:
             self.resourcesChanged.emit()
         if kind == 'list' and self._import_report is not None:
-            title, message = self._import_report
+            title, message, message_error = self._import_report
             self._import_report = None
             self._import_inventory_pending = False
-            self._message = message
+            self._set_status(message, error=message_error)
             if error or self._catalog_issue:
-                self._message += ' 列表暂时无法读取，请重新核对。'
+                self._set_status(self._message + ' 列表暂时无法读取，请重新核对。', error=True)
             self.importCompleted.emit(title, self._message)
         self.changed.emit()
 
     def _set_rows(self, rows):
         decorated = []
         for row in rows:
-            contexts = [f'{season}:{mode}' for season, mode in _ACTIVATION_CONTEXTS
-                       if _activation_refs(row, season, mode) is not None]
+            contexts = _activatable_context_keys(row)
             decorated.append(dict(row, canActivate=bool(contexts), activatableContexts=contexts))
         rows = decorated
         current_keys = {row['key'] for row in rows}
@@ -926,6 +967,7 @@ class ImportedResourceService(QObject):
             self._message = '楼层控件包与当前客户端版本不兼容，请使用配套版本的工具出包。'
         elif code.startswith('original-controls-'):
             self._message = '楼层控件校验未通过，请在帮助页查看具体错误码和资源校验详情。'
+        self._message_error = True
         self.errorReported.emit(dict(title='资源操作未完成', summary=self._message,
                                      raw=code, errorCode=code, action='resource:' + (operation or self._kind),
                                      errorDetails=(failure or {}).get('errorDetails', {}),

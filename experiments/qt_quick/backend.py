@@ -327,6 +327,15 @@ class Backend(QObject):
         return url.toString()
 
     def _apply_rows(self):
+        # A remembered floor can outlive a structure upgrade. Clear it only
+        # after the imported pack has actually loaded, so an in-flight context
+        # switch does not wipe the floor saved for the previous pack.
+        if (self.resource_resolver is not None and self.context is not None
+                and getattr(self.context, "pack", None) is not None and self._floor):
+            floors = {str(floor) for floor in self.context.pack.floors}
+            if self._floor not in floors:
+                self._floor = ""
+                self._context_floors[(self._season, self._mode)] = ""
         rows = []
         profile = next((p for p in self.context.profiles if p.profile_id == self._profile), None) if self.context else None
         if profile:

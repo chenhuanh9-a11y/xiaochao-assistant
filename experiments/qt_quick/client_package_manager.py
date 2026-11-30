@@ -53,6 +53,7 @@ class PackageManagerService(QObject):
     canCancel = Property(bool, lambda s: s._busy and not s._cancel.is_set(), notify=changed)
     recoveryRequired = Property(bool, lambda s: s._recovery, notify=changed)
     message = Property(str, lambda s: s._message, notify=changed)
+    hasError = Property(bool, lambda s: False, notify=changed)
 
     def setLeaseProvider(self, provider):
         if self._busy or self._pending is not None or self._lease_id is not None:
