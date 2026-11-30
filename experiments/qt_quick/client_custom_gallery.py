@@ -431,7 +431,7 @@ class CustomGalleryService(QObject):
             theme=store.theme(self._gallery),
             supportsTrueRooms=bool(getattr(self.library, "has_true_rooms", False)),
             drawnCount=len(drawn), mapCount=len(self._map_metadata),
-            selectedFloor=self._floor, floors=[], points=[], lines=[], markers=[], highlights=[],
+            selectedFloor=self._floor, floors=[], points=[], lines=[], markers=[], highlights=[], landmarks=[],
             routeLength=empty_route_length(), mapComparisons=[],
             routeLengthUnitDescription=UNIT_SHORT_DESCRIPTION,
             readonly=bool(self._data_error) or store.readonly(self._gallery),
@@ -509,6 +509,7 @@ class CustomGalleryService(QObject):
                     lines=lines,
                     markers=markers,
                     highlights=highlights,
+                    landmarks=self._landmarks(self._map, self._floor),
                     routeLength=current_route_length,
                     mapComparisons=comparisons,
                 )
@@ -600,6 +601,18 @@ class CustomGalleryService(QObject):
             return out_path
         except Exception:
             return src
+
+    def _landmarks(self, map_id, floor):
+        """S1 room names/minecarts on the editor art; display only, never saved or exported."""
+        binding = getattr(self.library, "landmark_binding", None)
+        if not callable(binding):
+            return []
+        try:
+            from map_landmarks import editor_items
+            value = binding(map_id, floor)
+            return editor_items(map_id, floor, value) if value else []
+        except (OSError, ValueError, KeyError, TypeError):
+            return []
 
     def _run(self, function, message="", *, galleries_changed=False, on_done=None):
         if self._closed or self._busy or self._pending:
