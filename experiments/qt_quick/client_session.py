@@ -45,16 +45,33 @@ class _ResultSignals(QObject):
 
 
 class _RuntimeWork(QRunnable):
-    def __init__(self, runtime, action, payload, context, cancelled):
+    def __init__(self, runtime, action, payload, context, cancelled, admit=None):
         super().__init__()
         self.runtime, self.action, self.payload = runtime, action, payload
         self.context, self.cancelled = context, cancelled
         self.diagnostics = getattr(runtime, "_diagnostics", None)
         self.signals = _ResultSignals()
         self.failure_diagnostics = {}
+        # None, or a predicate that is true when this cancelled job has a live successor.
+        self._admit = admit
+
+    def _superseded_before_dispatch(self):
+        return self._admit is not None and self._admit(self)
 
     def run(self):
         started = time.monotonic() if self.diagnostics is not None else 0
+        if self._superseded_before_dispatch():
+            # The completion slot still retires the token. Do not enter runtime
+            # dispatch: a queued end/close would otherwise mutate after the
+            # replacement command has already been admitted.
+            if self.diagnostics is not None:
+                self.diagnostics.record("worker-start", jobId=id(self), action=self.action,
+                    cancelled=True, skipped="superseded-before-dispatch",
+                    frameId=self.context.get("frameId"))
+                self.diagnostics.record("worker-end", jobId=id(self), action=self.action,
+                    cancelled=True, elapsedMs=(time.monotonic()-started)*1000)
+            self.signals.done.emit(id(self), self.context, None, None)
+            return
         if self.diagnostics is not None:
             self.diagnostics.record("worker-start", jobId=id(self), action=self.action,
                 cancelled=self.cancelled.is_set(), frameId=self.context.get("frameId"))
@@ -113,6 +130,9 @@ class SessionService(QObject):
         self._jobs = {}
         self._maintenance = {}
         self._pending = None
+        self._latest_id = None
+        self._latest_cancel = None
+        self._admit_lock = threading.Lock()
         self._leases = set()
         self._actions = ImmediateUiActionStateMachine()
         self._pool = QThreadPool(self)
@@ -187,6 +207,32 @@ class SessionService(QObject):
         for job in self._maintenance.values():
             job.cancelled.set()
         self._pending = None
+
+    def _publish_latest(self, key, work):
+        """Admit one replacement under the same lock the worker uses to skip."""
+        with self._admit_lock:
+            for job, _token in self._jobs.values():
+                if job is not work:
+                    job.cancelled.set()
+            for job in self._maintenance.values():
+                job.cancelled.set()
+            self._latest_id = key
+            self._latest_cancel = work.cancelled
+
+    def _should_skip_dispatch(self, work):
+        """True when this job was cancelled and a newer command is still live.
+
+        stop()/cancelPending mark every job cancelled and leave the latest one
+        responsible for its side effect. A replacement command publishes a new
+        uncancelled event first, so a queued end/close must not run after it.
+        """
+        with self._admit_lock:
+            if not work.cancelled.is_set():
+                return False
+            latest = self._latest_cancel
+            if latest is None or latest.is_set() or self._latest_id == id(work):
+                return False
+            return True
 
     def _unavailable_runtime_state(self):
         # Retain observed context and round locks, never identity/display grants
@@ -296,20 +342,36 @@ class SessionService(QObject):
             self._actions.begin(action, target_state=target, visual_state="requested")
             return
         pending = self._jobs.get(self._pending)
+        # Pull not-yet-started work off the single worker before the running
+        # command can finish and execute a command this call is replacing.
+        unstarted = [key for key, (job, _token) in list(self._jobs.items()) if self._pool.tryTake(job)]
         self._invalidate("superseded")
+        for key in unstarted:
+            item = self._jobs.pop(key, None)
+            if item is None:
+                continue
+            job, _token = item
+            self.stale_results += 1
+            if self._diagnostics is not None:
+                self._diagnostics.record("result-consumed", jobId=key, action=job.action,
+                    accepted=False, reason="superseded-before-start", cancelled=True)
+            if pending is None or job is not pending[0]:
+                self._context_finished(job, job.context)
         if pending:
             self._context_finished(pending[0], pending[0].context)
         context = self._context()
         decision = self._actions.begin(action, target_state=(context, dict(payload)), visual_state="requested")
         data = dict(payload)
         data.update(context)
-        work = _RuntimeWork(self._runtime, action, data, context, threading.Event())
+        work = _RuntimeWork(self._runtime, action, data, context, threading.Event(),
+                            admit=self._should_skip_dispatch)
         key = id(work)
         if self._diagnostics is not None:
             self._diagnostics.record("enqueue", jobId=key, action=action, frameId=context.get("frameId"),
                 generation=context.get("generation"), inputAt=payload.get("inputCreatedAt", payload.get("floorClickCreatedAt")))
         self._jobs[key] = (work, decision.token)
         self._pending = key
+        self._publish_latest(key, work)
         self._actions.mark_enqueued(decision.token)
         work.signals.done.connect(self._complete, Qt.QueuedConnection)
         self._message = f"Requested: {action}"
