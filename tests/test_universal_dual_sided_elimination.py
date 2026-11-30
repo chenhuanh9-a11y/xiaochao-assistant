@@ -109,6 +109,78 @@ class UniversalStructureEliminatorTests(unittest.TestCase):
         self.assertTrue(checks_by_id["map_b"]["explicitContradiction"])
         self.assertIn("interior", checks_by_id["map_b"]["contradictionKind"])
 
+    def test_hinted_scale_cannot_drop_a_map_the_full_search_still_supports(self):
+        engine, catalog, mask_a, _mask_b = self._build_two_map_engine()
+        eliminator = UniversalStructureEliminator(engine, catalog)
+        frame = np.zeros((320, 320, 3), dtype=np.uint8)
+        ctx = {"query": np.zeros((320, 320), np.uint8), "observationBounds": (40, 40, 260, 200),
+               "observed": np.zeros((320, 320), np.uint8)}
+        calls = []
+
+        def scripted(_frame, _context, ids, _floor, *_args, scale_hint, cancelled):
+            calls.append((scale_hint, tuple(ids)))
+            def row(mid, contradicted):
+                return dict(mapId=mid, explicitContradiction=contradicted,
+                            contradictionKind="wall" if contradicted else "none")
+            if scale_hint == 2.0:
+                # Stale zoom: the lookalike fits and the true map does not.
+                return (["map_b"], ["map_a"], [row("map_a", True), row("map_b", False)])
+            # Unrestricted search still supports the true map.
+            compatible = [mid for mid in ids if mid == "map_a"]
+            contradicted = [mid for mid in ids if mid != "map_a"]
+            return (compatible, contradicted,
+                    [row(mid, mid != "map_a") for mid in ids])
+
+        with patch("single_map_structure.current_geometry", return_value=ctx), \
+             patch("single_map_structure.current_part", return_value=ctx["observed"]), \
+             patch("structure_observation.observed_wall_fragment_edges", return_value=ctx["observed"]), \
+             patch("structure_observation.explored_interior_mask", return_value=np.zeros((320, 320), np.uint8)), \
+             patch("structure_observation.sample_interior_points", return_value=np.zeros((0, 2))), \
+             patch("fast_structure_alignment.sample_edges", return_value=np.zeros((40, 2), np.float32)), \
+             patch.object(eliminator, "_evaluate_pool", side_effect=scripted):
+            report = eliminator.prepare(frame, ("map_a", "map_b"), "1",
+                                        cancelled=lambda: False, scale_hint=2.0)
+
+        self.assertTrue(report["coordinateVerified"], report)
+        self.assertIn("map_a", report["unknownMapIds"])
+        self.assertNotIn("map_a", report["contradictedMapIds"])
+        self.assertEqual(calls[0][0], 2.0)
+        self.assertIn((None, ("map_a",)), calls)
+        # The hint-supported lookalike is not deleted by the rescue pass.
+        self.assertIn("map_b", report["unknownMapIds"])
+        self.assertEqual(report["contradictedMapIds"], [])
+
+    def test_hint_that_rejects_every_map_still_uses_one_full_retry(self):
+        engine, catalog, _mask_a, _mask_b = self._build_two_map_engine()
+        eliminator = UniversalStructureEliminator(engine, catalog)
+        frame = np.zeros((320, 320, 3), dtype=np.uint8)
+        ctx = {"query": np.zeros((320, 320), np.uint8), "observationBounds": (40, 40, 260, 200),
+               "observed": np.zeros((320, 320), np.uint8)}
+        calls = []
+
+        def scripted(_frame, _context, ids, _floor, *_args, scale_hint, cancelled):
+            calls.append((scale_hint, tuple(ids)))
+            if scale_hint == 2.0:
+                return ([], list(ids), [dict(mapId=mid, explicitContradiction=True) for mid in ids])
+            return (["map_a"], ["map_b"], [
+                dict(mapId="map_a", explicitContradiction=False),
+                dict(mapId="map_b", explicitContradiction=True),
+            ])
+
+        with patch("single_map_structure.current_geometry", return_value=ctx), \
+             patch("single_map_structure.current_part", return_value=ctx["observed"]), \
+             patch("structure_observation.observed_wall_fragment_edges", return_value=ctx["observed"]), \
+             patch("structure_observation.explored_interior_mask", return_value=np.zeros((320, 320), np.uint8)), \
+             patch("structure_observation.sample_interior_points", return_value=np.zeros((0, 2))), \
+             patch("fast_structure_alignment.sample_edges", return_value=np.zeros((40, 2), np.float32)), \
+             patch.object(eliminator, "_evaluate_pool", side_effect=scripted):
+            report = eliminator.prepare(frame, ("map_a", "map_b"), "1",
+                                        cancelled=lambda: False, scale_hint=2.0)
+
+        self.assertEqual(calls, [(2.0, ("map_a", "map_b")), (None, ("map_a", "map_b"))])
+        self.assertEqual(report["contradictedMapIds"], ["map_b"])
+        self.assertEqual(report["unknownMapIds"], ["map_a"])
+
     def test_full_pool_zero_compatible_stays_unknown_while_narrowed_pool_recovers(self):
         from fast_structure_alignment import prepare as prepare_fast
 

@@ -485,6 +485,24 @@ class S1AssistedManualLockTests(unittest.TestCase):
         self.assertEqual(rt._identity_fields()["s1AssistedPreviewMapId"], "107003")
         self.assertFalse(rt._identity_fields()["identityLocked"])
 
+        # An explicit id that just left the pool must not lock a different lookalike.
+        rejected = rt._lock_s1_candidate("lock_s1_candidate", {"mapId": "107001"}, None)
+        self.assertFalse(rejected["success"])
+        self.assertEqual(rejected["reason"], "candidate-not-in-remaining-pool")
+        self.assertEqual(pool.remaining, ("107002", "107003"))
+        self.assertEqual(pool.locked_id, "")
+        self.assertFalse(rt._identity_fields()["identityLocked"])
+        self.assertEqual(rt._s1_round_map_id, "")
+
+        # Omitting the id still locks the current preview, not the other member.
+        implied = rt._lock_s1_candidate("lock_s1_candidate", {}, None)
+        self.assertTrue(implied["success"], implied)
+        self.assertEqual(implied["mapId"], "107003")
+        self.assertEqual(pool.remaining, ("107003",))
+        unlock_implied = rt._unlock_s1_candidate("unlock_s1_candidate", {}, None)
+        self.assertTrue(unlock_implied["success"])
+        self.assertEqual(pool.remaining, ("107002", "107003"))
+
         # Lock 107003 -> locks round, hides assisted candidates, sets s1ManualRoundLocked
         lock_res = rt._lock_s1_candidate("lock_s1_candidate", {"mapId": "107003"}, None)
         self.assertTrue(lock_res["success"])
