@@ -652,16 +652,26 @@ class MapLocalEntryIdentity:
             continuous=[]
             for h in finalists:
                 pairs=np.asarray(h['pairs'])
+                # Least squares can lower RMS while moving a counted pair past
+                # the 3 px support used to admit the hypothesis. Same rule as
+                # the main-entry scorer: reject that step and keep the last
+                # pose that still has four unique in-tolerance correspondences.
+                s=float(h['scale']);t=np.asarray(h['translation'],float)
                 for _ in range(3):
                     src=source[pairs[:,1]];dst=q[pairs[:,0]]
                     centered=src-src.mean(axis=0)
-                    s=float(np.sum(centered*(dst-dst.mean(axis=0)))/np.sum(centered**2))
-                    t=dst.mean(axis=0)-s*src.mean(axis=0)
-                    hits=np.linalg.norm(oriented_query-(oriented_source*s+t),axis=1)<=3
+                    denom=float(np.sum(centered*centered))
+                    if not np.isfinite(denom) or denom<=0:break
+                    proposed_s=float(np.sum(centered*(dst-dst.mean(axis=0)))/denom)
+                    proposed_t=dst.mean(axis=0)-proposed_s*src.mean(axis=0)
+                    if not np.isfinite(proposed_s) or not np.isfinite(proposed_t).all():break
+                    hits=np.linalg.norm(oriented_query-(oriented_source*proposed_s+proposed_t),axis=1)<=3
                     hq,hs=oriented_qids[hits],oriented_sids[hits]
+                    if len(hq)==0:break
                     unique=(np.bincount(hq)[hq]==1)&(np.bincount(hs)[hs]==1)
                     updated=np.column_stack((hq[unique],hs[unique]))
                     if len(updated)<4:break
+                    s,t=proposed_s,proposed_t
                     pairs=updated
                 if not 8<=s*item['unit']<=min(frame.shape[:2])/4:continue
                 continuous.append(dict(h,scale=s,translation=t.tolist(),pairs=pairs.tolist(),
