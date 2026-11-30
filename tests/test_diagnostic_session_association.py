@@ -52,6 +52,7 @@ class DiagnosticSessionAssociationTests(unittest.TestCase):
     def test_non_sampling_ring_streams_never_authorize_failure_images(self):
         moment=datetime.fromisoformat(self.stamp).timestamp();span=(moment-60,moment+60)
         for name in ('events-qt-recognition-ring.jsonl','events-lifecycle-ring.jsonl',
+                     'events-qt-lifecycle-ring.jsonl','events-qt-lifecycle-ring-previous.jsonl',
                      'startup-error-ring.log','thread-stacks-ring.jsonl','events-unknown-ring.jsonl','EVENTS-QT-RING.JSONL'):
             for sid in ('a'*32,'b'*32):
                 self.assert_excluded(dict(eventPath=name,sessionId=sid,pid=123,buildFingerprint='SYNTHETIC'),

@@ -28,7 +28,8 @@ LOG_NAME=re.compile(r'(?:events(?:-[A-Za-z0-9_.-]+)?\.jsonl|startup-error-[A-Za-
 
 SLOT_NAMES=dict(problem='events-qt-ring.jsonl',recognition='events-qt-recognition-ring.jsonl',
     tk='events-tk-ring.jsonl',lifecycle='events-lifecycle-ring.jsonl',
-    startup='startup-error-ring.log',watchdog='thread-stacks-ring.jsonl')
+    startup='startup-error-ring.log',watchdog='thread-stacks-ring.jsonl',
+    boundary='events-qt-lifecycle-ring.jsonl')
 
 
 def slot_path(path,family):

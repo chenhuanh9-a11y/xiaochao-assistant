@@ -132,7 +132,7 @@ evaluated evaluatedAlongsideRegisteredIdentity evaluatedEntryCount evaluatedMain
 eventSource event_path events evidence evidenceFrameCount evidenceFrames evidenceKind evidenceLevel evidenceMode evidencePhase evidenceScope evidenceSource exact exactAncestors exactSeedEvaluations
 examined exception exceptionAction exceptionOrigin exceptionType exclude_capture exclusionMode exclusionRadius exclusion_radius exclusiveMs exclusivePixels executable executableAllowlist
 executableBytes executableName executablePathIncluded executableSha256 executableVerification executionMode exemplar exemplarCount exhaustiveConfirmedMapFallbackRequired exhaustiveSearchSkipped
-exist_ok existingBasePlane existingBoundary exit exitAnchor exitAnchorConflict exitAnchorConflictOverridden exitAnchoredEntry exitContradicted exitObserved exit_icon_path expand expand_control
+exist_ok existingBasePlane existingBoundary exit exitCode exitAnchor exitAnchorConflict exitAnchorConflictOverridden exitAnchoredEntry exitContradicted exitObserved exit_icon_path expand expand_control
 expanded expandedVisible expected expectedArchive expectedBytes expectedDirection expectedHwnd expectedLayerCount expectedLayout expectedLegacyProfileFloorCount expectedMapIds expectedPoseIds
 expectedProbeGeneration expectedSha256 expectedSize expected_archive_sha256 expected_binding expected_candidate_key expected_context expected_group expected_identity expected_layout
 expected_plan_sha256 expected_probe_generation expected_receipt_sha256 expected_scale expected_sources experimental experimentalAutoOverlay expires expiresAt expiresInMs expiresOnMapClose
@@ -290,7 +290,7 @@ press pressClient pressed presses preview previewBox previewOnly previewPath pre
 previousFrameGeneration previousGroup previousGroupId previousIndices previousLatestResidual previousLiveStairs previousMapId previousMemberId previousMidpoint previousMisses previousMode
 previousReachedPercent previousReceiptSha256 previousRepeatedCount previousScore previousSignature previousSize previousTreads previousTrustedAnchorPreserved previous_candidate primary
 primary_profile_to_canonical primary_row prior priorAttempts priorBinding priorHypotheses priorLocalFailures priorReason priority privacy privateBytes privateCompareMs privateContradictedMapIds
-privateCoordinateBasis privateCoordinateErrorPx privateCoordinateReason privateCoordinateVerified privateEliminatedMapIds privateExperimental privateExperimentalLocked privateFrameDigest privateGateMs
+privateCoordinateBasis privateCoordinateErrorPx privateCoordinateReason privateCoordinateVerified privateEliminatedMapIds privateExperimental privateExperimentalLocked privateEvidence privateFrameDigest privateGateMs
 privateGateReason privateGateStatus privateHypothesisCount privateLockMapId privateMaterialMs privateObservationCount privateObservationMs privatePoolAfter privatePoolBefore privatePoolId
 privatePoolMapIds privatePoolRevision privatePoseDomainNarrow privatePreviousLockMapId privateRecoveryPending privateRecoveryRevision privateResourceDigest privateResourceMs privateScaleRange
 privateScanMs privateStage privateStageState privateTotalMs privateUnknownMapIds probable probe probeDisplayEpoch probeError probeEvidence probeGeneration probeMisses probeMs probePending
@@ -451,7 +451,7 @@ wideAreaCandidates wideAreaCandidatesAreNamedRooms wideContextAnchorDescriptor w
 wideScore wideSearch wideSearchRadius wideSearches wide_first wide_recovery_evidence widget widgetClass width widthRatio winSize window windowCandidateCount windowClass windowEnvironment windowMode
 window_environment window_mode window_process_id window_text windowsBuild winerror winnerReference wins within3 within6 withinAuthorCrossFloorAttempts withinSixPixels withinThreePixels
 withinThreePixelsRatio withinTwoPixels witnesses workBounds workRect work_area work_area_px worker workerComputeMs workerFitSucceeded workerInvalidated workerQueueMs workerStarted workerToken
-workerTotal worker_wide_first workingSetBytes workingTreeVerification worstCos worstPoints worstRowIndex wrap wraplength writable write writeError writeRoot writer writerHadError x xl xs
+workerTotal worker_wide_first workingSetBytes workingTreeVerification worstCos worstPoints worstRowIndex wrap wraplength writable write writeError writeRoot writer writerActiveThreads writerHadError x xl xs
 xscrollcommand y yellowRatio yscrollcommand zeroExplorationDisplayAllowed zeroGeometryStaticSheetHandled zeroSheetOpacity zhan10CoffinVariantId zhanCanonicalConsensus zoomControl zoom_transform
 """.split())
 
@@ -480,7 +480,7 @@ a30779908582099378b287112585f019534f2e4d1db681b85b52e062e746b715 a336f469e06a9b5
 a5a5e67245c812d0229f01b97f999b80abd637483541ac61daa923819ac4756d a6c131ea1aa4a7f355077d8ba63a10db4aeb5434fab85a7fcba1cf645a67f748 a6dd1317a1326484183b7cd7fd1de0878d3d60c5e9479808371cafa2a3ca70db
 a70dc77c27def3eb557d0e1b8b9f46a667c1ec6cc4c248e3e1005794b873a566 a9092d28be69c4488ec0c57b7c7516ba1dcf298a9e72f69c55672b01b2b3cf1f a93a0d79136354b843e5689753f215809c9f6438640869ee88ed926ebea7bbe6
 a93af26f3be44cbc7508633482899d9d24df8df842690033d454177742a25007 a9a7285688450154af1a0d6f9248f8c380a79f0203109384068f15736c5052cf aab2d37a131b75cca6113fb6d62883e701535a316107ca26d94ac9b2ef3a36f6 ab
-ab9ba33c17efc5cda314516780dad9eaaf75b930e78b99114fe963e5d43a10e5 ab9f5b4eb77d40c8d93aff5a4d9a362a0c7dc33e0d905a5da8e9de9b6f5c1b8c absent absent: absolute-contrast
+ab9ba33c17efc5cda314516780dad9eaaf75b930e78b99114fe963e5d43a10e5 ab9f5b4eb77d40c8d93aff5a4d9a362a0c7dc33e0d905a5da8e9de9b6f5c1b8c absent absent: absolute-contrast about-to-quit
 ac35c6c81f8db58bcb1e7e513573214d97abd30211c4763e972de4f9117e0c4f acceptances accepted accepted-cross-validated-entrance accepted-exemplar-consensus accepted-exemplar-temporal-consensus
 accepted-full-map-registration accepted-full-map-shape accepted-human-labeled-live-exemplar accepted-live-exemplar accepted-marked-entrance accepted-prior accepted-prior-full-floor
 accepted-session-identity-retained accepted-side-door-topology accepted-spatial-live-consensus access accumulator acknowledge_render_material acknowledge_sibling acquire_prepared_use acquisition
@@ -522,7 +522,7 @@ all-common-chain-seeds all-managed all-map-cross-floor-review-20260827 all-map-r
 along0 along1 alpha_ already-active already-attempted-this-open-floor-transaction already-configured already-current already-current-floor already-editing already-foreground already-hidden
 already-installed already-managed already-preparing already-removed already-visible alternative ambiguous-clamp-only ambiguous-short-chord ambiguous_distinct_glyphs anchor anchor-disagreement
 anchor_floor anchor_pools anchor_rect anchors anisotropy annotated-map-layer annotated-map-mask-empty-or-excessive another-import-is-running another-pending-upgrade-recovery-required
-api.xingchenmap.cn app appearance applicable application-closed application-commit-after-native-call application-running-or-not-writable applied apply apply_hotkey apply_layout apply_widgets approach
+api.xingchenmap.cn app app-loop-return appearance applicable application-closed application-commit-after-native-call application-running-or-not-writable applied apply apply_hotkey apply_layout apply_widgets approach
 archive archive-expanded-size-limit archive-inventory-mismatch archive-size-limit area args arialbd.ttf array array-bound arrow ascii aspect assert_catalog_ready assert_current assert_layer_current
 assert_removal_ready asset asset-root assets assistant assistant-close assistant-close-requested assistant-closed assistant-started assistant: assistant_shell assistant_shell_connector
 assistant_shell_mode assumptions async-level-plus-latched-short-press at atomic-anchor-commit-rejected atomic-commit-failed atomic-current-frame-anchor atomic-current-frame-floor-relation-calibration
@@ -600,7 +600,7 @@ checkout-head-unbuilt chest chest-auto-tap chest-auto-tap-hotkey-conflict chest-
 circularity clam clamp_rect_to_work_area class classification clean clean-front-preview-coverage-invalid clean-front-preview-schema-unsupported clean-geometry clean-reference clean_distance
 clean_edge_5px clean_mask cleaning_up cleanup cleanup-complete cleanup-entry-limit cleanup-image-limit cleanup-object-changed cleanup-object-unknown cleanup-object-unwritable
 cleanup-write-or-validation-failed cleanupLegacyResources cleanup_migrated_resources clear clear-preview clear_aligned clear_game_intent clear_hotkey_candidate clear_reference client
-client-bounds-missing client-capture client-close-requested client-context client-dc-native-error client-dc-roi client-dimensions client-geometry-unavailable client-live-runtime client-region-pipeline
+client-bounds-missing client-capture client-close-requested client-created client-context client-dc-native-error client-dc-roi client-dimensions client-geometry-unavailable client-live-runtime client-region-pipeline
 client-resolution-outside-verified-range client-too-small-for-controls client-version-missing client-width-scale-plus-live-anchor-translation client.py client_capture.py client_chest_auto_tap.py
 client_coordinator.py client_failure_samples.py client_geometry_signature client_info.py client_input.py client_live_runtime.py client_map_input.py client_native_keys.py client_region_capture.py
 client_screen_bounds client_space_geometry.py client_window_binding.py close close-application-first close-draining close-failed close-input close-ready close-requested close-state-applied close_map
@@ -919,7 +919,7 @@ map-anchor-reopen-translation map-anchors-insufficient map-auto-pan-follow map-a
 map-auto-pan-suppressed-during-pose-settle map-auto-pan-unanchored-phase-rejected map-backdrop-insufficient map-canvas map-canvas-texture-mismatch map-capture map-capture-attempt
 map-capture-diagnostic map-capture-error map-close map-close-control map-close-control-edge-hidden map-closed map-closed-candidate-cached map-closed-late-result map-crop-unproven map-drag-settled
 map-drag-transient-visual-follow-settled map-drift map-drift-detected map-drift-profile-retained map-drift-revalidation map-evidence-insufficient map-fit-incomplete map-fit-retry map-fit-waiting
-map-floor-observation map-hotkey map-input map-input-accepted map-input-intent-invalid map-input-reset map-input-resources-busy map-input-sequence-expired map-interface-detected map-key
+MainThread map-floor-observation map-hotkey map-input map-input-accepted map-input-intent-invalid map-input-reset map-input-resources-busy map-input-sequence-expired map-interface-detected map-key
 map-key-capture-request map-key-open map-key-pressed map-key-visual-check map-key-visual-check-error map-key-visual-check-rejected map-key-visual-closed map-live-translation-rejected map-locked
 map-locked-pose-pending map-locked-pose-uninitialized map-motion-baseline-rebased map-not-confirmed map-not-observed map-not-open map-not-open-stale-ignored map-not-ready map-open map-open-auto-probe
 map-open-preparation map-open-preparation-deadline map-open-recognition-pending map-open-recovery map-open-recovery-exhausted map-open-recovery-pending map-open-recovery-waiting map-open-trigger
