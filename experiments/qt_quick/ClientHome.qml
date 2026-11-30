@@ -126,13 +126,26 @@ Item {
                         id: heroContents
                         anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
                         anchors.leftMargin: page.shortPage ? 18 : 28; anchors.rightMargin: page.shortPage ? 18 : 28; anchors.topMargin: page.shortPage ? 14 : 24; spacing: page.shortPage ? 6 : 10
-                        Label { text: "按你的路线来"; color: "#cddbff"; font.pixelSize: 12; font.bold: true }
+                        Label { objectName: "homeHeroKicker"; text: "按你的路线来"; color: "#ffffff"; font.pixelSize: 12; font.bold: true }
                         Label { objectName: "homeHeroTitle"; text: "地图与路线，\n随手查看。"; color: "white"; font.pixelSize: page.shortPage ? 24 : page.width >= 1200 ? 34 : hero.width >= 560 ? 30 : 26; font.bold: true; lineHeight: 1.15 }
-                        Label { text: "先打开游戏控件，再回到游戏按地图键查看小抄。"; color: "#e3ebff"; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                        // The hero brightens toward the right. Keep this sentence on the
+                        // darker side so 13px white text stays readable on the gradient.
+                        Label {
+                            objectName: "homeHeroSubtitle"
+                            text: "先打开游戏控件，再回到游戏按地图键查看小抄。"
+                            color: "#ffffff"; wrapMode: Text.WordWrap
+                            Layout.fillWidth: true
+                            Layout.maximumWidth: Math.max(168, hero.width * 0.56 - (page.shortPage ? 18 : 28))
+                        }
                         RowLayout {
                             Layout.topMargin: 10; spacing: 10
                             AppButton { objectName: "homeShowControls"; text: "打开游戏控件"; icon.source: "icons/panel.png"; icon.color: "transparent"; inverse: true; implicitHeight: 44; onClicked: clientCoordinator.showControls() }
-                            AppButton { text: "返回游戏"; onColor: true; implicitHeight: 44; enabled: clientCoordinator.boundWindow !== ""; onClicked: clientCoordinator.returnToGame() }
+                            AppButton {
+                                objectName: "homeReturnToGame"; text: "返回游戏"; inverse: true; implicitHeight: 44
+                                enabled: clientCoordinator.boundWindow !== ""
+                                ToolTip.visible: hovered && !enabled; ToolTip.delay: 300; ToolTip.text: "还没连上游戏窗口"
+                                onClicked: clientCoordinator.returnToGame()
+                            }
                         }
                     }
                 }
@@ -178,12 +191,19 @@ Item {
                                         {label: "楼层", value: session.snapshot.observedFloor ? page.floorLabel(session.snapshot.observedFloor, "") : "尚未确认"}]
                                 delegate: Rectangle {
                                     required property var modelData
-                                    Layout.fillWidth: true; Layout.preferredWidth: 1; implicitHeight: 68
+                                    Layout.fillWidth: true; Layout.preferredWidth: 1
+                                    implicitHeight: Math.max(68, statBody.implicitHeight + 24)
                                     radius: 12; color: "#f5f7fb"
                                     ColumnLayout {
-                                        anchors.fill: parent; anchors.margins: 12; spacing: 3
+                                        id: statBody
+                                        anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+                                        anchors.margins: 12; spacing: 3
                                         Label { text: modelData.label; font.pixelSize: 11; color: "#5c677d" }
-                                        Label { text: modelData.value; font.pixelSize: 14; font.bold: true; color: "#142035"; Layout.fillWidth: true; elide: Text.ElideRight }
+                                        Label {
+                                            objectName: "homeRoundValue"
+                                            text: modelData.value; font.pixelSize: 14; font.bold: true; color: "#142035"
+                                            Layout.fillWidth: true; wrapMode: Text.WordWrap; maximumLineCount: 3; elide: Text.ElideRight
+                                        }
                                     }
                                 }
                             }
@@ -199,7 +219,7 @@ Item {
                         RowLayout {
                             Layout.fillWidth: true
                             AppButton { objectName: "clientStartRound"; text: session.snapshot.roundActionText || (session.snapshot.roundActive ? "结束本局" : session.snapshot.roundPreparing ? "取消准备" : "开始本局"); primary: true; enabled: page.canRun(page.roundAction); onClicked: page.roundAction === "start_round" ? clientCoordinator.startRound() : session.dispatch(page.roundAction) }
-                            AppButton { text: "游戏连接设置"; onClicked: connectionDialog.open() }
+                            AppButton { objectName: "homeGameConnection"; text: "游戏连接设置"; onClicked: connectionDialog.open() }
                             Item { Layout.fillWidth: true }
                         }
                         HomeMapActions { Layout.fillWidth: true }
@@ -231,14 +251,28 @@ Item {
                                     }
                                     Layout.fillWidth: true; Layout.preferredWidth: 100; implicitHeight: 146
                                     Rectangle {
-                                        anchors.left: parent.left; anchors.right: parent.right; height: 116; radius: 9; color: "#f0f5fc"
-                                        border.width: previewOpen.activeFocus ? 2 : 0; border.color: "#2f66eb"
-                                        Image { anchors.fill: parent; anchors.margins: 9; objectName: "homeMapPreview"; source: modelData.imageUrl; asynchronous: true; fillMode: Image.PreserveAspectFit; sourceSize.width: 320; sourceSize.height: 220 }
+                                        anchors.left: parent.left; anchors.right: parent.right; height: 116; radius: 9
+                                        color: previewOpen.containsMouse ? "#e7effc" : "#f0f5fc"
+                                        border.width: previewOpen.containsMouse || previewOpen.activeFocus ? 2 : 0; border.color: "#2f66eb"
+                                        Image {
+                                            id: homePreviewImage
+                                            anchors.fill: parent; anchors.margins: 9; objectName: "homeMapPreview"
+                                            source: modelData.imageUrl; asynchronous: true; fillMode: Image.PreserveAspectFit
+                                            sourceSize.width: 320; sourceSize.height: 220
+                                        }
+                                        Label {
+                                            anchors.centerIn: parent; width: parent.width - 16
+                                            horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap
+                                            visible: homePreviewImage.status !== Image.Ready
+                                            text: !previewCard.modelData.imageUrl ? "暂无预览图" : homePreviewImage.status === Image.Error ? "无法显示预览" : "正在读取预览…"
+                                            color: "#526785"; font.pixelSize: 11
+                                        }
                                     }
                                     Label { anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom; text: modelData.title + " · " + page.floorLabel(modelData.floor, modelData.floorLabel || "") + (modelData.displayKind ? " · " + modelData.displayKind : modelData.structure ? " · 结构图" : ""); color: "#567096"; font.pixelSize: 11; elide: Text.ElideRight }
                                     MouseArea {
                                         id: previewOpen
                                         objectName: "homePreviewOpen"; anchors.fill: parent
+                                        hoverEnabled: true
                                         cursorShape: Qt.PointingHandCursor
                                         activeFocusOnTab: true
                                         Accessible.role: Accessible.Button
@@ -344,10 +378,20 @@ Item {
         contentItem: ColumnLayout {
             spacing: 12
             Label { text: "会自动连接唯一的第五人格窗口；有多个窗口或自动连接失败时，可在此选择。"; color: "#567096"; wrapMode: Text.WordWrap; Layout.fillWidth: true }
-            ComboBox { id: gameWindow; objectName: "gameWindowPicker"; Layout.fillWidth: true; model: clientCoordinator.gameWindows; textRole: "title"; valueRole: "hwnd"; displayText: currentIndex < 0 ? "选择游戏窗口" : currentText }
+            ComboBox {
+                id: gameWindow; objectName: "gameWindowPicker"; Layout.fillWidth: true
+                model: clientCoordinator.gameWindows; textRole: "title"; valueRole: "hwnd"
+                displayText: count === 0 ? "还没找到游戏窗口" : currentIndex < 0 ? "选择游戏窗口" : currentText
+            }
             RowLayout {
                 AppButton { text: "查找游戏"; onClicked: clientCoordinator.refreshGameWindows() }
-                AppButton { text: "连接窗口"; enabled: gameWindow.currentIndex >= 0 && !session.busy; onClicked: clientCoordinator.bindGameWindow(gameWindow.currentValue) }
+                AppButton {
+                    objectName: "homeBindGameWindow"; text: "连接窗口"
+                    enabled: gameWindow.currentIndex >= 0 && !session.busy
+                    ToolTip.visible: hovered && !enabled; ToolTip.delay: 300
+                    ToolTip.text: session.busy ? "正在连接，请稍候" : "先查找并选择游戏窗口"
+                    onClicked: clientCoordinator.bindGameWindow(gameWindow.currentValue)
+                }
                 Item { Layout.fillWidth: true }
             }
             AppCheckBox { text: "启用游戏内操作快捷键"; checked: clientCoordinator.inputEnabled; onClicked: clientCoordinator.setInputEnabled(checked) }

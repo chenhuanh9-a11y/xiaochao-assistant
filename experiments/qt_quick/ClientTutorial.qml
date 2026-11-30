@@ -65,7 +65,7 @@ Popup {
                     Label { objectName: "tutorialTitle"; text: root.chapter ? root.chapter.title : "使用教程"; color: "#142b4b"; font.pixelSize: 24; font.bold: true }
                     Note { text: root.chapter ? root.chapter.summary : root.chapters.length ? "跟着图一步步上手，看完的章节会标上“已看完”。" : "教程数据暂不可用，请到帮助页查看操作说明。" }
                 }
-                Label { visible: !!root.chapter; text: root.chapter ? (root.step + 1) + " / " + root.chapter.steps.length : ""; color: "#8a95a8"; font.pixelSize: 13 }
+                Label { visible: !!root.chapter; text: root.chapter ? (root.step + 1) + " / " + root.chapter.steps.length : ""; color: "#526785"; font.pixelSize: 13 }
             }
             StackLayout {
                 Layout.fillWidth: true; Layout.fillHeight: true
@@ -105,10 +105,12 @@ Popup {
                                     id: chapterCard
                                     required property var modelData
                                     objectName: "tutorialChapter-" + modelData.id
-                                    Layout.fillWidth: true; implicitHeight: 76
+                                    Layout.fillWidth: true
+                                    implicitHeight: Math.max(76, chapterBody.implicitHeight + 24)
                                     Accessible.name: modelData.title
                                     onClicked: root.openChapter(modelData.id)
                                     contentItem: RowLayout {
+                                        id: chapterBody
                                         spacing: 12
                                         Rectangle {
                                             Layout.preferredWidth: 36; Layout.preferredHeight: 36; radius: 10; color: "#e9effd"
@@ -117,12 +119,16 @@ Popup {
                                         ColumnLayout {
                                             Layout.fillWidth: true; spacing: 3
                                             Label { text: chapterCard.modelData.title; color: "#17365e"; font.bold: true; font.pixelSize: 14 }
-                                            Label { text: chapterCard.modelData.summary + " · " + chapterCard.modelData.steps.length + " 步"; color: "#8a95a8"; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                                            Label {
+                                                objectName: "tutorialChapterSummary"
+                                                text: chapterCard.modelData.summary + " · " + chapterCard.modelData.steps.length + " 步"
+                                                color: "#526785"; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true
+                                            }
                                         }
                                         Label { visible: chapterCard.modelData.done; text: "已看完"; color: "#17775a"; font.bold: true; font.pixelSize: 11 }
-                                        Label { text: "›"; color: "#8a95a8"; font.pixelSize: 18 }
+                                        Label { text: "›"; color: "#526785"; font.pixelSize: 18 }
                                     }
-                                    background: Rectangle { radius: 12; color: parent.hovered ? "#f7f9fe" : "white"; border.color: parent.activeFocus ? "#2f66eb" : "#e3e8f1"; border.width: parent.activeFocus ? 2 : 1 }
+                                    background: Rectangle { radius: 12; color: parent.down ? "#e7effc" : parent.hovered ? "#f7f9fe" : "white"; border.color: parent.activeFocus ? "#2f66eb" : "#e3e8f1"; border.width: parent.activeFocus ? 2 : 1 }
                                 }
                             }
                         }
@@ -199,7 +205,7 @@ Popup {
                                 implicitWidth: badge.implicitWidth + 16; implicitHeight: badge.implicitHeight + 6; radius: 4; color: "#e9effd"
                                 Label { id: badge; anchors.centerIn: parent; text: "第 " + (root.step + 1) + " 步"; color: "#1f50cc"; font.bold: true; font.pixelSize: 12 }
                             }
-                            Label { objectName: "tutorialSketch"; visible: !!root.current && root.current.sketch; text: "示意图 · 以实际画面为准"; color: "#8a95a8"; font.pixelSize: 12 }
+                            Label { objectName: "tutorialSketch"; visible: !!root.current && root.current.sketch; text: "示意图 · 以实际画面为准"; color: "#526785"; font.pixelSize: 12 }
                         }
                         Label { objectName: "tutorialStepTitle"; text: root.current ? root.current.title : ""; color: "#142b4b"; font.pixelSize: 19; font.bold: true; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                         Label { text: root.current ? root.current.text : ""; color: "#354f75"; font.pixelSize: 14; wrapMode: Text.WordWrap; Layout.fillWidth: true }
@@ -221,7 +227,7 @@ Popup {
                         }
                         RowLayout {
                             Layout.fillWidth: true; Layout.topMargin: 6; spacing: 8
-                            Label { text: "← → 键也能切换"; color: "#8a95a8"; font.pixelSize: 12; Layout.fillWidth: true }
+                            Label { text: "← → 键也能切换"; color: "#526785"; font.pixelSize: 12; Layout.fillWidth: true }
                             AppButton { objectName: "tutorialPage"; visible: root.last && !!root.chapter && !!root.chapter.pageAction; text: root.chapter ? root.chapter.pageAction + "  ›" : ""; onClicked: root.openPage() }
                             AppButton { objectName: "tutorialPrev"; text: "上一步"; enabled: root.step > 0; onClicked: root.go(root.step - 1) }
                             AppButton { objectName: "tutorialNext"; text: root.last ? "看完了" : "下一步"; primary: true; onClicked: root.next() }

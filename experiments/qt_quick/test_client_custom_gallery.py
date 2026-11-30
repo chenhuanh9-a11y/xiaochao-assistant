@@ -15,9 +15,10 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QUICK_BACKEND", "software")
 from PIL import Image
-from PySide6.QtCore import QUrl
+from PySide6.QtCore import QPointF, QUrl
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtQml import QQmlApplicationEngine
+from PySide6.QtQuick import QQuickItem
 
 from client_custom_gallery import CustomGalleryService, CustomMapLibrary, GalleryStore, GALLERY_SCHEMA
 from client_paths import WORK_ROOT, RuntimePaths
@@ -334,6 +335,81 @@ class CustomGalleryTests(unittest.TestCase):
         self.assertFalse(warnings)
         engine.deleteLater()
         APP.processEvents()
+
+    def test_editor_actions_keep_their_labels_at_minimum_width(self):
+        engine = QQmlApplicationEngine()
+        warnings = []
+        engine.warnings.connect(lambda rows: warnings.extend(str(row) for row in rows))
+        engine.rootContext().setContextProperty("customGalleryService", self.service)
+        engine.rootContext().setContextProperty("settingsService", self.settings)
+        engine.loadData(b'''import QtQuick
+import QtQuick.Controls.Basic
+ApplicationWindow { visible: true; width: 650; height: 470; font.family: "Microsoft YaHei UI"; font.pixelSize: 13
+ClientCustomGallery { anchors.fill: parent }
+}''', QUrl.fromLocalFile(str(Path(__file__).with_name("custom-editor-fit.qml"))))
+        self.assertTrue(engine.rootObjects(), warnings)
+        window = engine.rootObjects()[0]
+
+        def texts_of(item):
+            pending, found = list(item.childItems()), []
+            while pending:
+                node = pending.pop()
+                if node.metaObject().className() == "QQuickText":
+                    found.append(node)
+                pending.extend(node.childItems())
+            return found
+
+        try:
+            self.call("createGallery", "窄窗路线")
+            self.call("selectMap", "synthetic-map")
+            self.service.toggleNewStart()
+            until(lambda: window.findChild(QQuickItem, "customNewStart") is not None
+                  and window.findChild(QQuickItem, "customNewStart").property("text") == "取消新起点")
+            button = window.findChild(QQuickItem, "customNewStart")
+            label = texts_of(button)[0]
+            pad = float(button.property("leftPadding")) + float(button.property("rightPadding"))
+            self.assertGreaterEqual(button.width() + 1, label.implicitWidth() + pad)
+            self.assertGreaterEqual(button.height(), 36)
+            flow = window.findChild(QQuickItem, "customFloorChoice").parentItem()
+            swatches = [child for child in flow.childItems()
+                        if child.objectName() not in ("customFloorChoice", "customNewStart")
+                        and child.implicitWidth() >= 36 and child.implicitHeight() >= 36]
+            self.assertGreaterEqual(len(swatches), 5)
+            for swatch in swatches:
+                self.assertGreaterEqual(swatch.width(), 36)
+                self.assertGreaterEqual(swatch.height(), 36)
+            self.call("addPoint", 10., 10.)
+            self.call("addPoint", 40., 40.)
+            APP.processEvents()
+
+            def find_named(node, object_name):
+                if node.objectName() == object_name:
+                    return node
+                for child in node.childItems():
+                    found = find_named(child, object_name)
+                    if found is not None:
+                        return found
+                return None
+
+            point_list = find_named(window.contentItem(), "customPointList")
+            self.assertIsNotNone(point_list)
+            self.assertGreaterEqual(point_list.height(), 112)
+            move = find_named(point_list, "customPointDown_0")
+            self.assertIsNotNone(move)
+            move_label = texts_of(move)[0]
+            move_pad = float(move.property("leftPadding")) + float(move.property("rightPadding"))
+            self.assertGreaterEqual(move.width() + 1, move_label.implicitWidth() + move_pad)
+            self.assertGreaterEqual(move.height(), 36)
+            top = move.mapToItem(point_list, QPointF(0, 0)).y()
+            self.assertGreaterEqual(top, -0.5)
+            self.assertLessEqual(top + move.height(), point_list.height() + 0.5)
+            status = find_named(window.contentItem(), "customMapStatus")
+            until(lambda: status is not None and status.property("visible") is False)
+            self.assertFalse(warnings)
+        finally:
+            window.close()
+            engine.deleteLater()
+            APP.processEvents()
 
 
 
