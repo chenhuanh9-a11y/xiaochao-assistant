@@ -17,7 +17,7 @@ os.environ.setdefault("QT_QUICK_BACKEND", "software")
 from PIL import Image
 from PySide6.QtCore import QUrl
 from PySide6.QtGui import QGuiApplication
-from PySide6.QtQml import QQmlApplicationEngine
+from PySide6.QtQml import QQmlApplicationEngine, QQmlExpression
 
 from client_custom_gallery import CustomGalleryService, CustomMapLibrary, GalleryStore, GALLERY_SCHEMA
 from client_paths import WORK_ROOT, RuntimePaths
@@ -334,6 +334,123 @@ class CustomGalleryTests(unittest.TestCase):
         self.assertFalse(warnings)
         engine.deleteLater()
         APP.processEvents()
+
+    def test_repeat_click_recolors_without_claiming_a_new_target(self):
+        self.call("createGallery", "重复点")
+        self.call("selectMap", "synthetic-map")
+        changes = []
+        self.service.galleriesChanged.connect(lambda: changes.append(1))
+        self.call("addPoint", 20., 20.)
+        self.assertEqual(changes, [1])
+        changes.clear()
+        state = self.call("addPoint", 20., 20.)
+        self.assertEqual(len(state["points"]), 1)
+        self.assertEqual(state["points"][0]["color"], "#63CAFF")
+        self.assertIn("已经是路线上的目标", state["message"])
+        self.assertEqual(changes, [])
+        self.service.setColor("#FF6B81")
+        state = self.call("addPoint", 20., 20.)
+        self.assertEqual(len(state["points"]), 1)
+        self.assertEqual(state["points"][0]["color"], "#FF6B81")
+        self.assertEqual(changes, [1])
+        self.call("undo")
+        self.assertEqual(self.service.snapshot["points"][0]["color"], "#63CAFF")
+
+    def test_reordering_a_start_flag_does_not_split_or_revive_a_break(self):
+        self.call("createGallery", "顺序")
+        self.call("selectMap", "synthetic-map")
+        self.call("addPoint", 20., 20.)
+        self.call("addPoint", 60., 30.)
+        self.assertTrue(self.service.snapshot["lines"])
+        gid = self.service.snapshot["selectedGallery"]
+        points = self.service._store.route(gid, "synthetic-map")
+        points[0]["start"] = True
+        self.assertTrue(self.service._store.set_route(gid, "synthetic-map", points))
+        self.call("refresh")
+        self.assertTrue(self.service.snapshot["points"][0].get("start"))
+        self.call("movePoint", 0, 1)
+        self.assertFalse(any(point.get("start") for point in self.service.snapshot["points"]))
+        self.assertTrue(self.service.snapshot["lines"])
+        self.service.toggleNewStart()
+        self.call("addPoint", 90., 30.)
+        self.assertTrue(self.service.snapshot["points"][2].get("start"))
+        self.call("movePoint", 2, -1)
+        self.assertTrue(self.service.snapshot["points"][1].get("start"))
+        self.call("movePoint", 1, -1)
+        merged = self.service.snapshot
+        self.assertFalse(any(point.get("start") for point in merged["points"]))
+        self.assertGreaterEqual(len(merged["lines"]), 2)
+        order = [point["x"] for point in merged["points"]]
+        self.call("movePoint", 0, 1)
+        restored = self.service.snapshot["points"]
+        self.assertEqual([point["x"] for point in restored], [order[1], order[0], order[2]])
+        self.assertFalse(any(point.get("start") for point in restored))
+        self.assertTrue(self.service.snapshot["lines"])
+
+    def test_external_route_edit_discards_undo_instead_of_overwriting(self):
+        self.call("createGallery", "外部")
+        self.call("selectMap", "synthetic-map")
+        self.call("addPoint", 20., 20.)
+        self.call("addPoint", 60., 30.)
+        self.assertTrue(self.service.snapshot["canUndo"])
+        data = json.loads(self.service.path.read_text(encoding="utf-8"))
+        data["galleries"][0]["maps"]["synthetic-map"]["points"] = [
+            dict(floor="1", x=180, y=60, kind="via", room=None, color="#63CAFF")]
+        self.service.path.write_text(json.dumps(data), encoding="utf-8")
+        state = self.call("undo")
+        self.assertIn("修改", state["message"])
+        self.assertFalse(state["canUndo"])
+        self.assertEqual(state["points"][0]["x"], 180)
+        self.assertEqual(len(state["points"]), 1)
+        saved = json.loads(self.service.path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["galleries"][0]["maps"]["synthetic-map"]["points"][0]["x"], 180)
+        state = self.call("undo")
+        self.assertIn("没有可撤销", state["message"])
+        saved = json.loads(self.service.path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["galleries"][0]["maps"]["synthetic-map"]["points"][0]["x"], 180)
+
+    def test_refresh_keeps_undo_when_the_saved_route_is_unchanged(self):
+        self.call("createGallery", "刷新")
+        self.call("selectMap", "synthetic-map")
+        self.call("addPoint", 20., 20.)
+        self.call("addPoint", 60., 30.)
+        self.call("refresh")
+        self.assertTrue(self.service.snapshot["canUndo"])
+        self.call("undo")
+        self.assertEqual(len(self.service.snapshot["points"]), 1)
+
+    def test_point_captions_use_per_floor_numbers_and_hide_a_leading_start(self):
+        self.call("createGallery", "编号")
+        self.call("selectMap", "synthetic-map")
+        self.call("addPoint", 20., 20.)
+        self.call("selectFloor", "2")
+        self.call("addPoint", 30., 30.)
+        gid = self.service.snapshot["selectedGallery"]
+        points = self.service._store.route(gid, "synthetic-map")
+        points[0]["start"] = True
+        self.assertTrue(self.service._store.set_route(gid, "synthetic-map", points))
+        self.call("refresh")
+        engine = QQmlApplicationEngine()
+        warnings = []
+        engine.warnings.connect(lambda rows: warnings.extend(str(row) for row in rows))
+        engine.rootContext().setContextProperty("customGalleryService", self.service)
+        engine.rootContext().setContextProperty("settingsService", self.settings)
+        engine.load(QUrl.fromLocalFile(str(Path(__file__).with_name("ClientCustomGallery.qml"))))
+        self.assertEqual(len(engine.rootObjects()), 1, warnings)
+        root = engine.rootObjects()[0]
+        try:
+            def caption(index):
+                expr = QQmlExpression(engine.rootContext(), root,
+                                      f"pointCaption({index}, state.points[{index}])")
+                value = expr.evaluate()
+                self.assertFalse(expr.hasError(), expr.error().toString())
+                return value[0] if isinstance(value, tuple) else value
+            self.assertEqual(caption(0), "1. 一楼 房间")
+            self.assertEqual(caption(1), "2. 二楼 · 本层 1 房间")
+            self.assertFalse(warnings, warnings)
+        finally:
+            engine.deleteLater()
+            APP.processEvents()
 
 
 

@@ -334,6 +334,28 @@ class ImportedStructureRouteLibraryTests(unittest.TestCase):
             # Path must detour below the wall (max y > 62) instead of cutting straight through x=48, y=20.
             self.assertGreater(max(y for _x, y in path), 62.0)
 
+    def test_odd_cell_centers_route_around_walls_and_disconnected_pairs_fail(self):
+        from custom_maps import RouteError
+        from imported_structure_route_library import _WalkableFloor
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            around = folder / "around.png"
+            mask = np.zeros((28, 28), np.uint8)
+            mask[8:24, 4:8] = 255
+            mask[8:24, 20:24] = 255
+            mask[16:24, 4:24] = 255
+            cv2.imwrite(str(around), mask)
+            walked = _WalkableFloor((28, 28), around).shortest_path((6.0, 10.0), (22.0, 10.0))
+            self.assertGreater(max(y for _x, y in walked), 16.0)
+            self.assertTrue(all(x < 8 or x >= 20 or y >= 16 for x, y in walked))
+            blocked = folder / "blocked.png"
+            gap = np.zeros((24, 24), np.uint8)
+            gap[8:12, 4:8] = 255
+            gap[8:12, 12:16] = 255
+            cv2.imwrite(str(blocked), gap)
+            with self.assertRaises(RouteError):
+                _WalkableFloor((24, 24), blocked).shortest_path((6.0, 10.0), (14.0, 10.0))
+
     def test_dynamic_s2_scope_registration_and_season_options(self):
         from route_scopes import SCOPES, ensure_season_scope, scope_for, season_options
         scope = ensure_season_scope("s2", "nightmare", season_title="测试新赛季", floors=("-1", "-2", "-3", "-4"))

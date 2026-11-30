@@ -21,6 +21,20 @@ Item {
         for (var i=0; i<rows.length; ++i) if (rows[i].id === id) return rows[i].name
         return id + "层"
     }
+    function pointCaption(index, point) {
+        if (!point) return ""
+        var rows = root.state.points || []
+        var seen = 0
+        for (var i = 0; i <= index && i < rows.length; ++i)
+            if (rows[i].floor === point.floor) seen++
+        if (seen < 1) seen = 1
+        var kind = point.kind === "room" ? "房间" : "必经点"
+        // The map numbers each floor from 1. The first target is the route
+        // start; a start flag on it does not open a new segment.
+        var start = index > 0 && point.start ? "起点 · " : ""
+        var local = (index + 1) === seen ? "" : " · 本层 " + seen
+        return (index + 1) + ". " + root.floorLabel(point.floor) + local + " " + start + kind
+    }
     function askName(operation, initial) {
         nameDialog.operation = operation
         nameField.text = initial
@@ -277,7 +291,7 @@ Item {
                             required property int index
                             required property var modelData
                             width: points.width; spacing: 4
-                            Label { text: (parent.index+1)+". "+root.floorLabel(parent.modelData.floor)+" "+(parent.modelData.start ? "起点 · " : "")+(parent.modelData.kind === "room" ? "房间" : "必经点"); color: "#354f75"; Layout.fillWidth: true; elide: Text.ElideRight }
+                            Label { text: root.pointCaption(parent.index, parent.modelData); color: "#354f75"; Layout.fillWidth: true; elide: Text.ElideRight }
                             RowLayout {
                                 AppButton { text: "上移"; implicitWidth: 48; implicitHeight: 30; enabled: parent.parent.index>0 && !root.state.readonly && !root.state.busy; onClicked: customGalleryService.movePoint(parent.parent.index,-1) }
                                 AppButton { text: "下移"; implicitWidth: 48; implicitHeight: 30; enabled: parent.parent.index<root.state.points.length-1 && !root.state.readonly && !root.state.busy; onClicked: customGalleryService.movePoint(parent.parent.index,1) }
