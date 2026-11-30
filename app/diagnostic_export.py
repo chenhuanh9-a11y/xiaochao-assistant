@@ -28,7 +28,11 @@ def diagnostic_log_retention_status():
     import os
     return dict(legacyHistory="preserved-unowned-not-pruned", legacyGrowth="no-new-legacy-writes",
         newLogs="bounded-owned-fixed-slots" if os.name == "nt" else "bounded-owned-refuse-at-capacity",
-        budgetScope="new-managed-logs-only-not-all-historical-files")
+        budgetScope="new-managed-logs-only-not-all-historical-files",
+        boundaryJournal="events-qt-lifecycle-ring.jsonl",
+        boundaryPrevious="events-qt-lifecycle-ring-previous.jsonl",
+        boundaryFileBytes=1024 * 1024,
+        boundaryHistoricalPidFiles="retained-not-adopted")
 
 
 def safe_diagnostic_log_files(live_root: Path, limit: int = DIAGNOSTIC_LOG_LIMIT) -> list[Path]:

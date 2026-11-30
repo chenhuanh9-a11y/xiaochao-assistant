@@ -104,14 +104,15 @@ assert not s.pendingWrites and not s.writeError
  def test_stream_and_watchdog_slots_are_disjoint(self):
   with tempfile.TemporaryDirectory() as d:
    logical=Path(d)/'events-any.jsonl'
-   paths={storage.slot_path(logical,f) for f in ('problem','recognition','tk','lifecycle','startup','watchdog')}
-   self.assertEqual(len(paths),6)
+   paths={storage.slot_path(logical,f) for f in ('problem','recognition','tk','lifecycle','startup','watchdog','boundary')}
+   self.assertEqual(len(paths),7)
+   self.assertIn('events-qt-lifecycle-ring.jsonl', {p.name for p in paths})
    # The current identity/session envelope no longer fits in 256 bytes.
    # Keep a small bound that can hold one valid record and still rotates.
    limit=512
    for p in paths:
     for seq in range(30):storage.append_record(p,dict(event='capture-error',seq=seq),file_limit=limit)
-   self.assertEqual(len([p for p in Path(d).iterdir() if not p.name.startswith('.')]),12)
-   self.assertLessEqual(sum(p.stat().st_size for p in Path(d).iterdir() if not p.name.startswith('.')),12*limit)
+   self.assertEqual(len([p for p in Path(d).iterdir() if not p.name.startswith('.')]),14)
+   self.assertLessEqual(sum(p.stat().st_size for p in Path(d).iterdir() if not p.name.startswith('.')),14*limit)
 
 if __name__=='__main__':unittest.main()
