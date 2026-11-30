@@ -203,6 +203,81 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(len(self.runtime.calls), count)
         self.assertIn("Unavailable", self.session.message)
 
+    def test_superseded_queued_terminal_command_does_not_reach_runtime(self):
+        # Nightmare and difficult share this session ingress. A queued end must
+        # not run once a newer command has been admitted, or it tears the round
+        # down after that command.
+        for mode in ("nightmare", "difficult"):
+            runtime = Runtime()
+            runtime.state["mode"] = mode
+            runtime.state["roundActive"] = True
+            runtime.state["availableCommands"] = list(runtime.state["availableCommands"]) + [
+                "end_round", "next_candidate"]
+            session = SessionService(runtime)
+            ended = []
+
+            def dispatch(action, payload, cancelled, runtime=runtime, ended=ended):
+                runtime.calls.append((action, dict(payload), cancelled, QThread.currentThread()))
+                runtime.started.set()
+                runtime.release.wait(2)
+                if action == "end_round":
+                    ended.append(mode)
+                    runtime.state["roundActive"] = False
+                return dict(payload, action=action, success=True, message="fixture receipt")
+
+            runtime.dispatch = dispatch
+            try:
+                session.refreshRuntime()
+                runtime.release.clear()
+                session.dispatch("capture_now")
+                until(runtime.started.is_set)
+                session.dispatch("end_round")
+                session.dispatch("next_candidate")
+                self.assertEqual([call[0] for call in runtime.calls], ["capture_now"])
+                runtime.release.set()
+                until(lambda: not session._jobs)
+                self.assertEqual([call[0] for call in runtime.calls], ["capture_now", "next_candidate"])
+                self.assertEqual(ended, [])
+                self.assertNotEqual(runtime.calls[-1][3], APP.thread())
+                self.assertEqual(session.snapshot["lastReceipt"]["action"], "next_candidate")
+                self.assertTrue(session.snapshot["lastReceipt"]["success"])
+                self.assertEqual(session.currentMode, mode)
+                self.assertTrue(runtime.state["roundActive"])
+                self.assertTrue(session.snapshot["roundActive"])
+                self.assertEqual(session.stale_results, 2)
+            finally:
+                runtime.release.set()
+                session.shutdown()
+                until(lambda: not session._jobs)
+
+    def test_queued_terminal_without_successor_still_reaches_runtime(self):
+        self.runtime.state["availableCommands"] = list(self.runtime.state["availableCommands"]) + ["end_round"]
+        self.session.refreshRuntime()
+        ended = []
+        original = self.runtime.dispatch
+
+        def dispatch(action, payload, cancelled):
+            receipt = original(action, payload, cancelled)
+            if action == "end_round":
+                ended.append(action)
+                self.runtime.state["roundActive"] = False
+            return receipt
+
+        self.runtime.dispatch = dispatch
+        self.runtime.release.clear()
+        self.runtime.started.clear()
+        self.session.dispatch("capture_now")
+        until(self.runtime.started.is_set)
+        self.session.dispatch("end_round")
+        self.session.cancelPending("foreground-lost")
+        self.assertEqual([call[0] for call in self.runtime.calls], ["capture_now"])
+        self.runtime.release.set()
+        until(lambda: not self.session._jobs)
+        self.assertEqual([call[0] for call in self.runtime.calls], ["capture_now", "end_round"])
+        self.assertEqual(ended, ["end_round"])
+        self.assertTrue(self.runtime.calls[-1][2].is_set())
+        self.assertEqual(self.session.snapshot["lastReceipt"], {})
+
     def test_worker_is_off_ui_thread_completion_is_on_ui_thread_and_coalesces(self):
         self.runtime.release.clear()
         threads = []
