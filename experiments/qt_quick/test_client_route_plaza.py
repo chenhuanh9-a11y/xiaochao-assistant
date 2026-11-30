@@ -570,7 +570,7 @@ ClientAccount {}
             click("plazaDownload_ver-2")
             dialog = item(window, "plazaStructureRequired")
             until(lambda: dialog.property("opened"))
-            self.assertIn("灾厄之女 · 噩梦」结构包", dialog.property("message"))
+            self.assertIn("点「图库管理」，再点「导入资源包」，导入「厄运之女 · 噩梦」结构包", dialog.property("message"))
             self.assertFalse(self.service.snapshot["accountOpen"])
             QTest.keyClick(window, Qt.Key_Escape)
             until(lambda: not dialog.property("visible"))
@@ -710,6 +710,22 @@ ClientRoutePlaza { anchors.fill: parent; anchors.margins: 24 }
         self.assertEqual(len(self.server.calls), requests)
         self.assertEqual(self.galleries.scopeId, "legacy-nightmare")
 
+    def test_login_resumes_preview_and_dismiss_does_not(self):
+        self.load()
+        self.service.openPreview("ver-2")
+        self.service.loadPreview(False)
+        self.assertTrue(self.service.snapshot["accountOpen"])
+        self.assertEqual(self.service._pending_action, ("preview", False))
+        self.service.closeAccount()
+        self.assertIsNone(self.service._pending_action)
+        self.assertNotIn("image", self.service.previewState)
+        self.service.loadPreview(True)
+        self.service.submitAccount("alice", "", "", "", "secret1", "")
+        until(lambda: not self.service.snapshot["busy"])
+        self.assertFalse(self.service.snapshot["accountOpen"])
+        self.assertIn("image", self.service.previewState)
+        self.assertFalse(self.service.previewState.get("error"), self.service.previewState.get("message"))
+
     def test_preview_renders_route_without_import_and_revokes_stale_results(self):
         import base64
         import io
@@ -829,7 +845,7 @@ ClientRoutePlaza { anchors.fill: parent; anchors.margins: 24 }
         self.assertIn("困难", row["scopeLabel"])
         self.service.downloadRoute(row["key"])
         self.assertEqual(len(blocked), 1)
-        self.assertIn("灾厄之女 · 困难", blocked[0])
+        self.assertIn("点「图库管理」，再点「导入资源包」，导入「厄运之女 · 困难」结构包", blocked[0])
         self.assertEqual(calls, [])
         self.assertFalse(self.service.snapshot["accountOpen"])
         self.assertEqual(self.galleries.scopeId, "legacy-nightmare")
@@ -850,6 +866,46 @@ ClientRoutePlaza { anchors.fill: parent; anchors.margins: 24 }
         self.galleries.selectScope("legacy-nightmare")
         until(lambda: not self.galleries.busy)
         self.assertTrue(self.service.model.rows[0]["installed"])
+
+
+    def test_download_disables_discussion_and_s0_uses_catalog_name(self):
+        self.load()
+        names = [row["name"] for row in self.service.snapshot["seasonOptions"]]
+        self.assertIn("厄运之女", names)
+        self.assertNotIn("灾厄之女", names)
+        engine = QQmlApplicationEngine()
+        router = Router()
+        engine.rootContext().setContextProperty("routePlazaService", self.service)
+        engine.rootContext().setContextProperty("clientCoordinator", router)
+        engine.rootContext().setContextProperty("settingsService", self.settings)
+        engine.loadData(b'''import QtQuick
+import QtQuick.Controls.Basic
+ApplicationWindow { visible: true; width: 900; height: 640
+ClientRoutePlaza { anchors.fill: parent }
+}''', QUrl.fromLocalFile(str(HERE / "plaza-discussion-harness.qml")))
+        self.assertTrue(engine.rootObjects())
+        window = engine.rootObjects()[0]
+        try:
+            until(lambda: item(window, "plazaDetails_ver-2") is not None)
+            details = item(window, "plazaDetails_ver-2")
+            self.assertTrue(details.property("enabled"))
+            self.service._busy = True
+            self.service._download = "ver-2"
+            self.service.changed.emit()
+            APP.processEvents()
+            self.assertFalse(details.property("enabled"))
+            self.assertTrue(self.service.snapshot["downloading"])
+            click = details.mapToScene(QPointF(details.width() / 2, details.height() / 2)).toPoint()
+            QTest.mouseClick(window, Qt.LeftButton, Qt.NoModifier, click)
+            APP.processEvents()
+            self.assertFalse(self.service.snapshot["detailOpen"])
+        finally:
+            self.service._busy = False
+            self.service._download = ""
+            window.close()
+            engine.deleteLater()
+            QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+            APP.processEvents()
 
 
 class NavigationDownloadTests(unittest.TestCase):

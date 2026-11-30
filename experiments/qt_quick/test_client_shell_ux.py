@@ -151,6 +151,23 @@ class ShellUxTests(unittest.TestCase):
             self.assertFalse(item(client, "clientCloseChoice").property("visible"))
             self.assertEqual(client.warnings, [])
 
+    def test_leaving_gallery_cancels_a_pending_home_preview(self):
+        with fixture_client(probe=False) as (client, _calls):
+            dismiss_notice(client)
+            press(client, Qt.Key_2, Qt.ControlModifier)
+            self.assertEqual(client.main.property("page"), "gallery")
+            client.backend._busy = True
+            try:
+                client._home_preview_request = ("nightmare", "author", "s0", "s0/nightmare/author/map")
+                # Ctrl+5 and a rail click both call navigate(), which cancels a
+                # preview that has not finished. Repeater delegates are not
+                # visible to findChild here, so the check uses the shortcut.
+                press(client, Qt.Key_5, Qt.ControlModifier)
+                self.assertEqual(client.main.property("page"), "settings")
+                self.assertIsNone(client._home_preview_request)
+            finally:
+                client.backend._busy = False
+
 
 if __name__ == "__main__":
     unittest.main()
