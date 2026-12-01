@@ -118,21 +118,133 @@ class UniversalStructureEliminator:
         observed = observed_side_boundary(observations)
         if observed is None:
             return None
-        # Attach icon center from the matching reliable observation for passport checks.
+        # Attach icon center, doorway width, and terminal cell center from the
+        # matching reliable observation for door-anchored pose seeding & checks.
         icon_center = None
+        door_width = None
+        local_center = None
         for obs in observations:
             direction = obs.get("direction") or {}
             if obs.get("reliable") and direction.get("reliable") and direction.get("localRectangleAccepted"):
                 icon = obs.get("icon") or {}
                 if isinstance(icon.get("center"), (list, tuple)) and len(icon["center"]) == 2:
                     icon_center = [float(icon["center"][0]), float(icon["center"][1])]
-                    break
+                bounds = direction.get("rectangleBounds")
+                if isinstance(bounds, (list, tuple)) and len(bounds) == 4:
+                    x0, y0, x1, y1 = (float(v) for v in bounds)
+                    outward = observed.get("direction")
+                    w_px = (y1 - y0) if outward in ("E", "W") else (x1 - x0)
+                    if w_px >= 8.0:
+                        door_width = w_px
+                        local_center = {
+                            "W": [x0 + w_px / 2.0, (y0 + y1) / 2.0],
+                            "E": [x1 - w_px / 2.0, (y0 + y1) / 2.0],
+                            "N": [(x0 + x1) / 2.0, y0 + w_px / 2.0],
+                            "S": [(x0 + x1) / 2.0, y1 - w_px / 2.0],
+                        }.get(outward)
+                break
         result = dict(observed)
         if icon_center is not None:
             result["iconCenter"] = icon_center
         else:
             result["iconCenter"] = list(observed["center"])
+        if door_width is not None:
+            result["width"] = door_width
+        if local_center is not None:
+            result["localCenter"] = local_center
         return result
+
+    @staticmethod
+    def _door_direction_compatible(door_spec, observed_door):
+        """Fast O(1) pre-filter: True unless package door metadata contradicts observed direction."""
+        if not door_spec or not observed_door:
+            return True
+        obs_dir = observed_door.get("direction")
+        if not obs_dir:
+            return True
+        side_door = door_spec.get("side_door")
+        if side_door is not None:
+            return side_door.get("outwardDirection") == obs_dir
+        passports = door_spec.get("passports")
+        if passports:
+            for p in passports:
+                if (not p.get("directionKnown")) or (not p.get("outwardDirections")):
+                    return True
+                if obs_dir in p["outwardDirections"]:
+                    return True
+            return False
+        return True
+
+    @staticmethod
+    def _door_seeded_poses(door_spec, observed_door, prepared, points, *, scale_hint=None, cancelled):
+        """Seed and refine poses directly from observed doorway coordinates & width.
+
+        Extracted from the fast side-door lock path so any season/mode with door
+        metadata can lock in tens of milliseconds even when only 1 room is revealed.
+        """
+        if not door_spec or not observed_door:
+            return []
+        width = float(observed_door.get("width", 0.0) or 0.0)
+        hint_ok = isinstance(scale_hint, (int, float)) and 0.03 <= float(scale_hint) <= 6.0
+        if width < 8.0 and not hint_ok:
+            return []
+        obs_dir = observed_door.get("direction")
+        unit = float(door_spec.get("unit", 60.0) or 60.0)
+        anchors = []
+
+        side_door = door_spec.get("side_door")
+        if side_door is not None and side_door.get("outwardDirection") == obs_dir:
+            anchors.append((
+                np.asarray(side_door["boundaryCenter"], dtype=np.float64),
+                np.asarray(observed_door["center"], dtype=np.float64),
+                unit,
+            ))
+        else:
+            passports = door_spec.get("passports") or []
+            icon_center = np.asarray(
+                observed_door.get("iconCenter", observed_door["center"]), dtype=np.float64
+            )
+            local_center = (
+                np.asarray(observed_door["localCenter"], dtype=np.float64)
+                if observed_door.get("localCenter") is not None
+                else None
+            )
+            for p in passports:
+                if p.get("directionKnown") and p.get("outwardDirections"):
+                    if obs_dir not in p["outwardDirections"]:
+                        continue
+                p_unit = float(p.get("unit", unit) or unit)
+                if p_unit <= 0:
+                    continue
+                p_center = np.asarray(p["center"], dtype=np.float64)
+                anchors.append((p_center, icon_center, p_unit))
+                if local_center is not None and float(np.linalg.norm(local_center - icon_center)) > 2.0:
+                    anchors.append((p_center, local_center, p_unit))
+
+        if not anchors:
+            return []
+
+        from fast_structure_alignment import _distinct, refine
+
+        refined = []
+        for src_pt, live_pt, anchor_unit in anchors:
+            if cancelled():
+                return []
+            scales_to_try = []
+            if width >= 8.0:
+                base_scale = width / float(anchor_unit)
+                if 0.03 <= base_scale <= 6.0:
+                    scales_to_try.extend(base_scale * r for r in (1.0, 0.94, 1.06))
+            if hint_ok:
+                hs = float(scale_hint)
+                if not any(abs(hs - s) / max(hs, 1e-6) < 0.05 for s in scales_to_try):
+                    scales_to_try.append(hs)
+            for s in scales_to_try:
+                if cancelled():
+                    return []
+                t = live_pt - s * src_pt
+                refined.append(refine(points, prepared, s, t, lock_scale=False))
+        return _distinct(refined, minimum=10.0, maximum=4)
 
     @staticmethod
     def _door_matches(door_spec, observed_door, scale, translation):
@@ -309,9 +421,28 @@ class UniversalStructureEliminator:
         struct_compatible, struct_contradicted, struct_checks = [], [], []
         door_inventory = self._get_door_inventory() if observed_door is not None else {}
         fl = str(floor)
+        skipped_by_door_dir = False
         for mid in ids:
             if cancelled():
                 return None
+            door_spec = door_inventory.get((str(mid), fl)) if observed_door is not None else None
+            # Fast O(1) door-direction pre-filter: skip expensive full-floor pose search
+            # on maps whose registered door directions cannot match the observed doorway.
+            if door_spec is not None and not self._door_direction_compatible(door_spec, observed_door):
+                skipped_by_door_dir = True
+                contradicted.append(mid)
+                checks.append(dict(
+                    mapId=mid,
+                    unavoidableMissCount=0,
+                    sampleCount=len(wall_points),
+                    unavoidableSpanPx=[0.0, 0.0],
+                    interiorViolationCount=0,
+                    interiorSampleCount=len(interior_points),
+                    contradictionKind="door",
+                    explicitContradiction=True,
+                ))
+                continue
+
             ref = self.engine.qt_shared_provider("shared-structure", mid, floor)
             if ref is None:
                 return None
@@ -319,57 +450,88 @@ class UniversalStructureEliminator:
             if prepared is None:
                 return None
             void_entry = self._void_field(mid, floor, ref.clean_mask)
-            poses = self._candidate_poses(
-                frame, context, prepared, coarse, points,
-                scale_hint=scale_hint, cancelled=cancelled,
-            )
-            if cancelled():
-                return None
-            if not poses:
-                # No candidate pose could be seeded on this frame/floor (e.g. tiny
-                # newly revealed room on Floor 2). Lack of a pose seed is UNKNOWN,
-                # never an explicit structural contradiction that resets the pool.
-                entry_check = dict(
-                    mapId=mid,
-                    unavoidableMissCount=0,
-                    sampleCount=len(wall_points),
-                    unavoidableSpanPx=[0.0, 0.0],
-                    interiorViolationCount=0,
-                    interiorSampleCount=len(interior_points),
-                    contradictionKind="no-pose-unknown",
-                    explicitContradiction=False,
+
+            # Fast door-anchored direct pose seeding: when doorway coordinates & width
+            # are observed, seed directly at the door (~3ms/map) before full-floor search.
+            poses = []
+            used_door_seeds = False
+            if door_spec is not None and observed_door is not None:
+                poses = self._door_seeded_poses(
+                    door_spec, observed_door, prepared, points,
+                    scale_hint=scale_hint, cancelled=cancelled,
                 )
-                compatible.append(mid)
-                checks.append(entry_check)
-                struct_compatible.append(mid)
-                struct_checks.append(dict(entry_check))
-                continue
-            door_spec = door_inventory.get((str(mid), fl)) if observed_door is not None else None
+                if cancelled():
+                    return None
+                used_door_seeds = bool(poses)
+
+            def _score_poses(candidate_poses):
+                b_ok = False
+                b_stats = (len(wall_points), np.zeros(2), len(interior_points), "wall")
+                s_ok = False
+                s_stats = (len(wall_points), np.zeros(2), len(interior_points), "wall")
+                for _, s, t in candidate_poses:
+                    ok, wb, wspan, ib, kind = self._evaluate_pose(
+                        prepared, void_entry, wall_points, interior_points, s, t,
+                        door_spec=door_spec, observed_door=observed_door,
+                    )
+                    if ok or kind == "door":
+                        if not s_ok:
+                            s_ok = True
+                            s_stats = (wb, wspan, ib, "none")
+                    elif not s_ok and (wb + ib) < (s_stats[0] + s_stats[2]):
+                        s_stats = (wb, wspan, ib, kind)
+
+                    if ok:
+                        b_ok = True
+                        b_stats = (wb, wspan, ib, "none")
+                        break
+                    if kind == "door" and b_stats[3] != "door":
+                        b_stats = (wb, wspan, ib, "door")
+                    elif b_stats[3] != "door" and (wb + ib) < (b_stats[0] + b_stats[2]):
+                        b_stats = (wb, wspan, ib, kind)
+                return b_ok, b_stats, s_ok, s_stats
+
             best_ok = False
             best_stats = (len(wall_points), np.zeros(2), len(interior_points), "wall")
             struct_ok = False
             struct_stats = (len(wall_points), np.zeros(2), len(interior_points), "wall")
-            for _, s, t in poses:
-                ok, wb, wspan, ib, kind = self._evaluate_pose(
-                    prepared, void_entry, wall_points, interior_points, s, t,
-                    door_spec=door_spec, observed_door=observed_door,
-                )
-                # Track structure-only compatibility for safe fallback if live door icon is noisy.
-                if ok or kind == "door":
-                    if not struct_ok:
-                        struct_ok = True
-                        struct_stats = (wb, wspan, ib, "none")
-                elif not struct_ok and (wb + ib) < (struct_stats[0] + struct_stats[2]):
-                    struct_stats = (wb, wspan, ib, kind)
 
-                if ok:
-                    best_ok = True
-                    best_stats = (wb, wspan, ib, "none")
-                    break
-                if kind == "door" and best_stats[3] != "door":
-                    best_stats = (wb, wspan, ib, "door")
-                elif best_stats[3] != "door" and (wb + ib) < (best_stats[0] + best_stats[2]):
-                    best_stats = (wb, wspan, ib, kind)
+            if used_door_seeds:
+                best_ok, best_stats, struct_ok, struct_stats = _score_poses(poses)
+            if not best_ok:
+                fallback_poses = self._candidate_poses(
+                    frame, context, prepared, coarse, points,
+                    scale_hint=scale_hint, cancelled=cancelled,
+                )
+                if cancelled():
+                    return None
+                if fallback_poses:
+                    fb_ok, fb_stats, fb_s_ok, fb_s_stats = _score_poses(fallback_poses)
+                    if fb_ok or not used_door_seeds:
+                        best_ok, best_stats = fb_ok, fb_stats
+                    if fb_s_ok or not used_door_seeds:
+                        struct_ok, struct_stats = fb_s_ok, fb_s_stats
+                    poses = fallback_poses
+                elif not used_door_seeds:
+                    # No candidate pose could be seeded on this frame/floor (e.g. tiny
+                    # newly revealed room on Floor 2). Lack of a pose seed is UNKNOWN,
+                    # never an explicit structural contradiction that resets the pool.
+                    entry_check = dict(
+                        mapId=mid,
+                        unavoidableMissCount=0,
+                        sampleCount=len(wall_points),
+                        unavoidableSpanPx=[0.0, 0.0],
+                        interiorViolationCount=0,
+                        interiorSampleCount=len(interior_points),
+                        contradictionKind="no-pose-unknown",
+                        explicitContradiction=False,
+                    )
+                    compatible.append(mid)
+                    checks.append(entry_check)
+                    struct_compatible.append(mid)
+                    struct_checks.append(dict(entry_check))
+                    continue
+
             if best_ok:
                 compatible.append(mid)
             else:
@@ -399,10 +561,22 @@ class UniversalStructureEliminator:
                 explicitContradiction=not struct_ok,
             ))
 
-        # Safety witness fallback: if door check eliminated every structurally compatible
-        # candidate (e.g. noisy/false door icon detection), fall back to pure wall+interior.
-        if observed_door is not None and not compatible and struct_compatible:
-            return struct_compatible, struct_contradicted, struct_checks, True
+        # Safety witness fallback: if door check eliminated every candidate (e.g. noisy/false
+        # door icon detection), fall back to pure structural wall+interior over the full pool.
+        if observed_door is not None and not compatible:
+            if skipped_by_door_dir:
+                fallback = self._evaluate_pool(
+                    frame, context, ids, floor, wall_points, interior_points,
+                    coarse, points, scale_hint=scale_hint, cancelled=cancelled,
+                    observed_door=None,
+                )
+                if fallback is None:
+                    return None
+                fb_compat, fb_contra, fb_checks, _ = fallback
+                if fb_compat:
+                    return fb_compat, fb_contra, fb_checks, True
+            elif struct_compatible:
+                return struct_compatible, struct_contradicted, struct_checks, True
         return compatible, contradicted, checks, False
 
     def prepare(self, frame, pool_ids, floor, *, cancelled, stage=None, scale_hint=None):

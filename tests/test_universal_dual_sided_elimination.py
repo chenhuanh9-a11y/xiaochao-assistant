@@ -375,6 +375,102 @@ class UniversalStructureEliminatorTests(unittest.TestCase):
             self.assertTrue(report["coordinateEvidence"]["doorCheckUsed"])
             self.assertEqual(report["coordinateEvidence"]["doorObservedDirection"], "S")
 
+    def test_door_direction_prefilter_and_direct_seeding_locks_without_full_search(self):
+        """Door-direction pre-filter skips incompatible maps and door-anchored seeding
+        locks the true map even when chain/grid _candidate_poses returns empty."""
+        from fast_structure_alignment import prepare as prepare_fast
+        from universal_structure_eliminator import UniversalStructureEliminator
+
+        # map_good has an E-facing room matching the query; map_same_dir_bad has a
+        # different room shape with an E door; map_wrong_dir has a W door.
+        mask_good = np.zeros((260, 260), dtype=np.uint8)
+        mask_good[80:140, 120:200] = 255
+        mask_bad_same_dir = np.zeros((260, 260), dtype=np.uint8)
+        mask_bad_same_dir[20:240, 180:200] = 255  # vertical bar, clashes with horizontal query
+        mask_wrong_dir = np.zeros((260, 260), dtype=np.uint8)
+        mask_wrong_dir[80:140, 120:200] = 255
+
+        refs = {
+            "map_good": SimpleNamespace(clean_mask=mask_good),
+            "map_same_dir_bad": SimpleNamespace(clean_mask=mask_bad_same_dir),
+            "map_wrong_dir": SimpleNamespace(clean_mask=mask_wrong_dir),
+        }
+        provider_calls = []
+
+        def tracked_provider(profile, mid, floor):
+            provider_calls.append(mid)
+            return refs.get(mid)
+
+        # Observed doorway: East-facing, corridor height 60px (matches unit=60 -> scale=1.0),
+        # rectangleBounds=(140, 100, 220, 160) -> right edge center [220, 130], icon [210, 130].
+        live_obs = [
+            dict(
+                icon=dict(center=[210.0, 130.0], size=[24, 24], score=0.92),
+                reliable=True,
+                direction=dict(
+                    reliable=True,
+                    localRectangleAccepted=True,
+                    direction="右",
+                    rectangleBounds=(140, 100, 220, 160),
+                ),
+            )
+        ]
+        side_identity = SimpleNamespace(
+            entries=[],
+            side_doors={},
+            passports=[
+                {"mapId": "map_good", "floor": "1", "center": [190.0, 110.0], "unit": 60.0,
+                 "directionKnown": True, "outwardDirections": ["E"]},
+                {"mapId": "map_same_dir_bad", "floor": "1", "center": [190.0, 110.0], "unit": 60.0,
+                 "directionKnown": True, "outwardDirections": ["E"]},
+                {"mapId": "map_wrong_dir", "floor": "1", "center": [190.0, 110.0], "unit": 60.0,
+                 "directionKnown": True, "outwardDirections": ["W"]},
+            ],
+            _entry_observations=lambda frame, context=None: list(live_obs),
+        )
+        engine = SimpleNamespace(
+            pack=SimpleNamespace(mode="difficult", floors=("1",), by_id={k: SimpleNamespace(name=k) for k in refs}),
+            qt_season="s0",
+            qt_shared_provider=tracked_provider,
+            qt_fast_structure_source=None,
+            qt_resource_read_scope=None,
+            _qt_grid_runtime=None,
+            side_entry_identity=side_identity,
+        )
+        catalog = StructureCatalog("s0", "difficult", "test-door-fast", tuple(refs.keys()), ("1",))
+        eliminator = UniversalStructureEliminator(engine, catalog)
+
+        frame = np.zeros((320, 320, 3), dtype=np.uint8)
+        query = np.zeros((320, 320), dtype=np.uint8)
+        query[20:280, 20:280] = (mask_good > 0).astype(np.uint8)  # scale=1.0, tx=20, ty=20
+        edge = (cv2.morphologyEx(query, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8)) > 0)
+        ctx = {"query": query, "observationBounds": (140, 100, 220, 160), "observed": edge}
+
+        candidate_pose_calls = []
+
+        def empty_candidate_poses(*args, **kwargs):
+            candidate_pose_calls.append(True)
+            return []
+
+        with patch("single_map_structure.current_geometry", return_value=ctx), \
+             patch("single_map_structure.current_part", return_value=edge), \
+             patch("structure_observation.observed_wall_fragment_edges", return_value=edge), \
+             patch("fast_structure_alignment.load_prepared",
+                   side_effect=lambda ref, **kw: prepare_fast(ref.clean_mask)), \
+             patch.object(eliminator, "_candidate_poses", side_effect=empty_candidate_poses):
+            report = eliminator.prepare(
+                frame, tuple(refs.keys()), "1", cancelled=lambda: False, scale_hint=None
+            )
+            self.assertTrue(report["coordinateVerified"], report)
+            # Locks map_good alone even though _candidate_poses returned []!
+            self.assertEqual(report["unknownMapIds"], ["map_good"])
+            self.assertEqual(set(report["contradictedMapIds"]), {"map_same_dir_bad", "map_wrong_dir"})
+            # map_wrong_dir was skipped before even loading its structure reference!
+            self.assertNotIn("map_wrong_dir", provider_calls)
+            # map_good matched via door seed directly, so _candidate_poses was NOT called for map_good
+            # (only once for map_same_dir_bad fallback).
+            self.assertEqual(len(candidate_pose_calls), 1)
+
 
 class S0UniversalRuntimeActivationTests(unittest.TestCase):
     def test_s0_activates_universal_pool_only_when_engine_exposes_universal_hooks_and_auto_mode(self):
