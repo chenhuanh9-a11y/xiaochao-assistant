@@ -106,15 +106,16 @@ def build_upgrade_support(output, packages, config, ifw_bin, *, compression=9):
         name, version = package.findtext("Name"), package.findtext("Version")
         for archive in filter(None, (package.findtext("DownloadableArchives") or "").split(",")):
             archive = archive.strip()
-            if name not in {PACKAGE, DATA_PACKAGE} or archive != "program.7z" or not version:
+            if name not in {PACKAGE, DATA_PACKAGE} or archive not in {"program.7z", "_installer-support.7z"} or not version:
                 raise ValueError("Unexpected native repository program archive")
             compiled = build._local_file(repository, name + "/" + version + archive)
             data = packages / name / "data"
             # These are this invocation's new staged inputs. Frozen sources
             # can be hard-linked: remove only the staged directory entries.
-            program = data / "program"
+            staged_subdir = archive.removesuffix(".7z")
+            program = data / staged_subdir
             if program.exists():
-                if program.resolve() != (output / "packages" / name / "data/program").resolve():
+                if program.resolve() != (output / "packages" / name / "data" / staged_subdir).resolve():
                     raise ValueError("Staged program directory escaped this build")
                 shutil.rmtree(program)
             shutil.copy2(compiled, data / archive)
