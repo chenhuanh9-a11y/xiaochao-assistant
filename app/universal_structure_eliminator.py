@@ -116,42 +116,79 @@ class UniversalStructureEliminator:
             return None
         from side_entry_geometry import observed_side_boundary
         observed = observed_side_boundary(observations)
+        icon_only = False
         if observed is None:
-            return None
-        # Attach icon center, doorway width, and terminal cell center from the
-        # matching reliable observation for door-anchored pose seeding & checks.
-        icon_center = None
-        door_width = None
-        local_center = None
-        for obs in observations:
-            direction = obs.get("direction") or {}
-            if obs.get("reliable") and direction.get("reliable") and direction.get("localRectangleAccepted"):
+            # Main doors (正门/大门) often open into wide lobbies or T-junctions where
+            # the narrow side-door rectangle check does not trigger. If a single
+            # high-confidence door icon is visible, keep it for door-anchored lock!
+            cardinal = {"左": "W", "右": "E", "上": "N", "下": "S"}
+            strong = []
+            for obs in observations:
                 icon = obs.get("icon") or {}
-                if isinstance(icon.get("center"), (list, tuple)) and len(icon["center"]) == 2:
-                    icon_center = [float(icon["center"][0]), float(icon["center"][1])]
-                bounds = direction.get("rectangleBounds")
-                if isinstance(bounds, (list, tuple)) and len(bounds) == 4:
-                    x0, y0, x1, y1 = (float(v) for v in bounds)
-                    outward = observed.get("direction")
-                    w_px = (y1 - y0) if outward in ("E", "W") else (x1 - x0)
-                    if w_px >= 8.0:
-                        door_width = w_px
-                        local_center = {
-                            "W": [x0 + w_px / 2.0, (y0 + y1) / 2.0],
-                            "E": [x1 - w_px / 2.0, (y0 + y1) / 2.0],
-                            "N": [(x0 + x1) / 2.0, y0 + w_px / 2.0],
-                            "S": [(x0 + x1) / 2.0, y1 - w_px / 2.0],
-                        }.get(outward)
-                break
-        result = dict(observed)
-        if icon_center is not None:
-            result["iconCenter"] = icon_center
+                score = float(icon.get("score", 0.0) or 0.0)
+                center = icon.get("center")
+                if (obs.get("reliable") and score >= 0.78
+                        and isinstance(center, (list, tuple)) and len(center) == 2):
+                    direction = obs.get("direction") or {}
+                    dir_name = (
+                        cardinal.get(direction.get("direction"))
+                        if direction.get("reliable") else None
+                    )
+                    strong.append(dict(
+                        center=[float(center[0]), float(center[1])],
+                        iconCenter=[float(center[0]), float(center[1])],
+                        direction=dir_name,
+                        iconScore=score,
+                        iconOnly=True,
+                    ))
+            if len(strong) != 1:
+                return None
+            result = strong[0]
+            icon_only = True
         else:
-            result["iconCenter"] = list(observed["center"])
-        if door_width is not None:
-            result["width"] = door_width
-        if local_center is not None:
-            result["localCenter"] = local_center
+            # Attach icon center, doorway width, and terminal cell center from the
+            # matching reliable observation for door-anchored pose seeding & checks.
+            icon_center = None
+            door_width = None
+            local_center = None
+            for obs in observations:
+                direction = obs.get("direction") or {}
+                if obs.get("reliable") and direction.get("reliable") and direction.get("localRectangleAccepted"):
+                    icon = obs.get("icon") or {}
+                    if isinstance(icon.get("center"), (list, tuple)) and len(icon["center"]) == 2:
+                        icon_center = [float(icon["center"][0]), float(icon["center"][1])]
+                    bounds = direction.get("rectangleBounds")
+                    if isinstance(bounds, (list, tuple)) and len(bounds) == 4:
+                        x0, y0, x1, y1 = (float(v) for v in bounds)
+                        outward = observed.get("direction")
+                        w_px = (y1 - y0) if outward in ("E", "W") else (x1 - x0)
+                        if w_px >= 8.0:
+                            door_width = w_px
+                            local_center = {
+                                "W": [x0 + w_px / 2.0, (y0 + y1) / 2.0],
+                                "E": [x1 - w_px / 2.0, (y0 + y1) / 2.0],
+                                "N": [(x0 + x1) / 2.0, y0 + w_px / 2.0],
+                                "S": [(x0 + x1) / 2.0, y1 - w_px / 2.0],
+                            }.get(outward)
+                    break
+            result = dict(observed)
+            if icon_center is not None:
+                result["iconCenter"] = icon_center
+            else:
+                result["iconCenter"] = list(observed["center"])
+            if door_width is not None:
+                result["width"] = door_width
+            if local_center is not None:
+                result["localCenter"] = local_center
+        # Estimate observed room wall pitch once for scale seeding when no narrow width is available.
+        if (icon_only or "width" not in result) and context is not None and context.get("observed") is not None:
+            try:
+                from fast_structure_alignment import _pitch
+                pitch_px = float(_pitch(context["observed"]) or 0.0)
+                if pitch_px > 0:
+                    result["pitchPx"] = pitch_px
+            except Exception:
+                pass
         return result
 
     @staticmethod
@@ -185,18 +222,27 @@ class UniversalStructureEliminator:
         if not door_spec or not observed_door:
             return []
         width = float(observed_door.get("width", 0.0) or 0.0)
+        pitch_px = float(observed_door.get("pitchPx", 0.0) or 0.0)
+        pitch_scale = (
+            pitch_px / float(prepared.pitch)
+            if pitch_px > 0 and getattr(prepared, "pitch", 0) > 0 else 0.0
+        )
+        pitch_ok = 0.03 <= pitch_scale <= 6.0
         hint_ok = isinstance(scale_hint, (int, float)) and 0.03 <= float(scale_hint) <= 6.0
-        if width < 8.0 and not hint_ok:
+        if width < 8.0 and not hint_ok and not pitch_ok:
             return []
         obs_dir = observed_door.get("direction")
         unit = float(door_spec.get("unit", 60.0) or 60.0)
         anchors = []
 
         side_door = door_spec.get("side_door")
-        if side_door is not None and side_door.get("outwardDirection") == obs_dir:
+        if side_door is not None and (not obs_dir or side_door.get("outwardDirection") == obs_dir):
             anchors.append((
                 np.asarray(side_door["boundaryCenter"], dtype=np.float64),
-                np.asarray(observed_door["center"], dtype=np.float64),
+                np.asarray(
+                    observed_door["iconCenter"] if observed_door.get("iconOnly") else observed_door["center"],
+                    dtype=np.float64,
+                ),
                 unit,
             ))
         else:
@@ -210,7 +256,7 @@ class UniversalStructureEliminator:
                 else None
             )
             for p in passports:
-                if p.get("directionKnown") and p.get("outwardDirections"):
+                if obs_dir and p.get("directionKnown") and p.get("outwardDirections"):
                     if obs_dir not in p["outwardDirections"]:
                         continue
                 p_unit = float(p.get("unit", unit) or unit)
@@ -235,6 +281,11 @@ class UniversalStructureEliminator:
                 base_scale = width / float(anchor_unit)
                 if 0.03 <= base_scale <= 6.0:
                     scales_to_try.extend(base_scale * r for r in (1.0, 0.94, 1.06))
+            if pitch_ok:
+                for r in (1.0, 0.95, 1.05):
+                    ps = pitch_scale * r
+                    if 0.03 <= ps <= 6.0 and not any(abs(ps - s) / max(ps, 1e-6) < 0.05 for s in scales_to_try):
+                        scales_to_try.append(ps)
             if hint_ok:
                 hs = float(scale_hint)
                 if not any(abs(hs - s) / max(hs, 1e-6) < 0.05 for s in scales_to_try):
@@ -256,23 +307,32 @@ class UniversalStructureEliminator:
         s = float(scale)
         t = np.asarray(translation, dtype=np.float64)
         unit = float(door_spec.get("unit", 60.0) or 60.0)
+        icon_only = bool(observed_door.get("iconOnly"))
+        obs_dir = observed_door.get("direction")
 
         side_door = door_spec.get("side_door")
         if side_door is not None:
-            return bool(boundary_matches(side_door, observed_door, s, t, unit))
+            if not icon_only:
+                return bool(boundary_matches(side_door, observed_door, s, t, unit))
+            if obs_dir and side_door.get("outwardDirection") != obs_dir:
+                return False
+            obs_center = np.asarray(observed_door.get("iconCenter", observed_door["center"]), dtype=np.float64)
+            dist = float(np.linalg.norm(s * np.asarray(side_door["boundaryCenter"], dtype=np.float64) + t - obs_center))
+            return dist <= max(18.0, s * unit * 0.65)
 
         passports = door_spec.get("passports")
         if passports:
-            obs_dir = observed_door.get("direction")
             obs_center = np.asarray(observed_door.get("iconCenter", observed_door["center"]), dtype=np.float64)
+            tol_ratio = 0.45 if icon_only else 0.35
+            tol_min = 12.0 if icon_only else 10.0
             for p in passports:
                 p_unit = float(p.get("unit", unit) or unit)
-                if p.get("directionKnown") and p.get("outwardDirections"):
+                if obs_dir and p.get("directionKnown") and p.get("outwardDirections"):
                     if obs_dir not in p["outwardDirections"]:
                         continue
                 p_center = np.asarray(p["center"], dtype=np.float64)
                 dist = float(np.linalg.norm(s * p_center + t - obs_center))
-                if dist <= max(10.0, s * p_unit * 0.35):
+                if dist <= max(tol_min, s * p_unit * tol_ratio):
                     return True
             return False
 

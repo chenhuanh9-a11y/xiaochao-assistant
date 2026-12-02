@@ -471,6 +471,82 @@ class UniversalStructureEliminatorTests(unittest.TestCase):
             # (only once for map_same_dir_bad fallback).
             self.assertEqual(len(candidate_pose_calls), 1)
 
+    def test_main_door_icon_without_narrow_rectangle_still_locks_via_door_seeding(self):
+        """A single high-confidence main-door icon (localRectangleAccepted=False) still
+        triggers door-direction pre-filter and direct door-anchored pose seeding."""
+        from fast_structure_alignment import prepare as prepare_fast
+        from universal_structure_eliminator import UniversalStructureEliminator
+
+        mask_good = np.zeros((260, 260), dtype=np.uint8)
+        mask_good[80:160, 100:200] = 255
+        mask_wrong_dir = np.zeros((260, 260), dtype=np.uint8)
+        mask_wrong_dir[80:160, 100:200] = 255
+
+        refs = {
+            "map_main_south": SimpleNamespace(clean_mask=mask_good),
+            "map_main_north": SimpleNamespace(clean_mask=mask_wrong_dir),
+        }
+        provider_calls = []
+
+        def tracked_provider(profile, mid, floor):
+            provider_calls.append(mid)
+            return refs.get(mid)
+
+        # Wide lobby main door: localRectangleAccepted=False, icon score=0.88, direction='下' (S).
+        live_obs = [
+            dict(
+                icon=dict(center=[170.0, 170.0], size=[24, 24], score=0.88),
+                reliable=True,
+                direction=dict(
+                    reliable=True,
+                    localRectangleAccepted=False,
+                    direction="下",
+                ),
+            )
+        ]
+        side_identity = SimpleNamespace(
+            entries=[],
+            side_doors={},
+            passports=[
+                {"mapId": "map_main_south", "floor": "1", "center": [150.0, 150.0], "unit": 60.0,
+                 "family": "main", "directionKnown": True, "outwardDirections": ["S"]},
+                {"mapId": "map_main_north", "floor": "1", "center": [150.0, 150.0], "unit": 60.0,
+                 "family": "main", "directionKnown": True, "outwardDirections": ["N"]},
+            ],
+            _entry_observations=lambda frame, context=None: list(live_obs),
+        )
+        engine = SimpleNamespace(
+            pack=SimpleNamespace(mode="nightmare", floors=("1",), by_id={k: SimpleNamespace(name=k) for k in refs}),
+            qt_season="s0",
+            qt_shared_provider=tracked_provider,
+            qt_fast_structure_source=None,
+            qt_resource_read_scope=None,
+            _qt_grid_runtime=None,
+            side_entry_identity=side_identity,
+        )
+        catalog = StructureCatalog("s0", "nightmare", "test-main-door-icon", tuple(refs.keys()), ("1",))
+        eliminator = UniversalStructureEliminator(engine, catalog)
+
+        frame = np.zeros((320, 320, 3), dtype=np.uint8)
+        query = np.zeros((320, 320), dtype=np.uint8)
+        query[20:280, 20:280] = (mask_good > 0).astype(np.uint8)  # scale=1.0, tx=20, ty=20
+        edge = (cv2.morphologyEx(query, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8)) > 0)
+        ctx = {"query": query, "observationBounds": (120, 100, 220, 180), "observed": edge}
+
+        with patch("single_map_structure.current_geometry", return_value=ctx), \
+             patch("single_map_structure.current_part", return_value=edge), \
+             patch("structure_observation.observed_wall_fragment_edges", return_value=edge), \
+             patch("fast_structure_alignment.load_prepared",
+                   side_effect=lambda ref, **kw: prepare_fast(ref.clean_mask)), \
+             patch.object(eliminator, "_candidate_poses", return_value=[]):
+            report = eliminator.prepare(
+                frame, tuple(refs.keys()), "1", cancelled=lambda: False, scale_hint=1.0
+            )
+            self.assertTrue(report["coordinateVerified"], report)
+            self.assertEqual(report["unknownMapIds"], ["map_main_south"])
+            self.assertEqual(report["contradictedMapIds"], ["map_main_north"])
+            self.assertNotIn("map_main_north", provider_calls)
+
 
 class S0UniversalRuntimeActivationTests(unittest.TestCase):
     def test_s0_activates_universal_pool_only_when_engine_exposes_universal_hooks_and_auto_mode(self):
