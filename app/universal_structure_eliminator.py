@@ -779,12 +779,29 @@ class UniversalStructureEliminator:
 
             if not compatible:
                 if len(ids) < len(self.catalog.map_ids):
-                    return fail(
-                        "coordinate-or-catalogue-conflict",
-                        candidateChecks=checks,
-                        observationMs=obs_ms,
-                        elapsedMs=cmp_ms,
-                    )
+                    # Guard against noisy/partial single frames wiping a narrowed or locked
+                    # pool: only report coordinate-or-catalogue-conflict (which resets the
+                    # pool) when at least one map OUTSIDE the narrowed pool is genuinely
+                    # structurally compatible with this frame.
+                    ids_set = set(ids)
+                    outside = tuple(mid for mid in self.catalog.map_ids if mid not in ids_set)
+                    outside_compat = []
+                    if outside and not cancelled():
+                        outside_outcome = self._evaluate_pool(
+                            frame, ctx, outside, str(floor), wall_points, interior_points,
+                            coarse, points, scale_hint=None, cancelled=cancelled,
+                            observed_door=None,
+                        )
+                        if outside_outcome is None or cancelled():
+                            return fail("coordinate-work-obsolete", observationMs=obs_ms)
+                        outside_compat = outside_outcome[0]
+                    if outside_compat:
+                        return fail(
+                            "coordinate-or-catalogue-conflict",
+                            candidateChecks=checks,
+                            observationMs=obs_ms,
+                            elapsedMs=cmp_ms,
+                        )
                 return fail(
                     "universal-no-compatible-candidate",
                     candidateChecks=checks,

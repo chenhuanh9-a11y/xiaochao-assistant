@@ -203,7 +203,23 @@ class UniversalStructureEliminatorTests(unittest.TestCase):
             full_report = eliminator.prepare(frame, ("map_a", "map_b"), "1", cancelled=lambda: False)
             self.assertFalse(full_report["coordinateVerified"])
             self.assertEqual(full_report["reason"], "universal-no-compatible-candidate")
-            # Narrowed pool with 0 compatible signals contradiction recovery.
+            # Noisy frame where NO map in the catalog matches must NOT roll back a narrowed pool.
+            noisy_narrow = eliminator.prepare(frame, ("map_b",), "1", cancelled=lambda: False)
+            self.assertFalse(noisy_narrow["coordinateVerified"])
+            self.assertEqual(noisy_narrow["reason"], "universal-no-compatible-candidate")
+
+        # Genuine conflict: frame actually matches map_a (outside narrowed pool ("map_b",)).
+        query_a = np.zeros((320, 320), dtype=np.uint8)
+        query_a[20:280, 20:280] = (mask_a > 0).astype(np.uint8)
+        edge_a = (cv2.morphologyEx(query_a, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8)) > 0)
+        ctx_a = {"query": query_a, "observationBounds": (60, 60, 240, 240), "observed": edge_a}
+        with patch("single_map_structure.current_geometry", return_value=ctx_a), \
+             patch("single_map_structure.current_part", return_value=edge_a), \
+             patch("structure_observation.observed_wall_fragment_edges", return_value=edge_a), \
+             patch("fast_structure_alignment.load_prepared",
+                   side_effect=lambda ref, **kw: prepare_fast(ref.clean_mask)), \
+             patch.object(eliminator, "_candidate_poses",
+                          return_value=[(0.95, 1.0, np.array([20.0, 20.0], dtype=np.float64))]):
             narrow_report = eliminator.prepare(frame, ("map_b",), "1", cancelled=lambda: False)
             self.assertFalse(narrow_report["coordinateVerified"])
             self.assertEqual(narrow_report["reason"], "coordinate-or-catalogue-conflict")

@@ -1060,6 +1060,13 @@ class LiveRuntime:
                 raw_mat = proposal["fit"].get("matrixSourceToClient")
                 matrix = isotropic_matrix(raw_mat)
                 fit_ok = verified_pose(proposal["fit"])
+                if matrix is not None and not fit_ok:
+                    res = proposal["fit"].get("selectedRouteCurrentFrameResidual") or {}
+                    fit_ok = bool(
+                        proposal["fit"].get("success") is True
+                        and res.get("verified") is True
+                        and res.get("poseVerifiedAgainstSharedStructure") is True
+                    )
                 if matrix is None and raw_mat is not None:
                     # S0 partial_wall_geometry can return a near-isotropic refined affine
                     # matrix (e.g. sx/sy differing by ~1e-4). Project to clean isotropic
