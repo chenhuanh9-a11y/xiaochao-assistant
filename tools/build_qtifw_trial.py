@@ -15,6 +15,7 @@ import subprocess
 import sys
 import uuid
 import xml.etree.ElementTree as ET
+import zipfile
 
 import build_qt_client as build
 from rebuild_qt_installer import validate_managed_runtime_reuse
@@ -199,6 +200,10 @@ def main():
     parser.add_argument("--reuse-archive-from", type=Path, help="Reuse program archive from a hash-verified prior trial Setup; rebuild scripts/helper")
     parser.add_argument("--upgrade-capable", action="store_true",
         help="Compatibility flag: releases always contain native offline maintenance upgrade support")
+    parser.add_argument("--seed-resource-packages", type=Path, action="append", default=[],
+        help="Optional .xingtu-map base resource package(s) bundled into _installer-support/seed-resources/ for out-of-the-box seeding on install")
+    parser.add_argument("--setup-name", type=str, default="",
+        help="Optional custom Setup executable filename (e.g. 星图-1.1.13-内置全模式结构图-Setup.exe)")
     args = parser.parse_args()
     if args.upgrade_capable and not args.release:
         parser.error("--upgrade-capable requires --release")
@@ -220,11 +225,40 @@ def main():
         archive_from=args.reuse_archive_from, ifw_bin=args.ifw_bin)
     if args.release and compiled != installer_source["commit"]:
         raise ValueError("Release Setup and frozen program must use the same final source commit")
+    seed_packages = []
+    if args.seed_resource_packages:
+        seed_dir = output / "packages" / PACKAGE / "data" / "_installer-support" / "seed-resources"
+        seed_dir.mkdir(parents=True, exist_ok=True)
+        for idx, raw_src in enumerate(args.seed_resource_packages):
+            src = Path(raw_src).resolve(strict=True)
+            if not src.is_file():
+                raise ValueError(f"seed-resource-package-missing: {src}")
+            with zipfile.ZipFile(src, "r") as zf:
+                manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+            pkg_id = str(manifest["packageId"])
+            res_ver = str(manifest["resourceVersion"])
+            contexts = []
+            for comp in manifest.get("components", []):
+                if comp.get("type") == "recognition-base":
+                    for ctx in comp.get("contexts", []):
+                        contexts.append(f"{ctx['season']}:{ctx['mode']}")
+            ascii_name = f"seed-{idx:02d}-{pkg_id}.xingtu-map"
+            dst = seed_dir / ascii_name
+            shutil.copy2(src, dst)
+            seed_packages.append(dict(
+                path=f"_installer-support/seed-resources/{ascii_name}",
+                bytes=dst.stat().st_size,
+                sha256=build.sha256(dst),
+                packageId=pkg_id,
+                resourceVersion=res_ver,
+                contexts=sorted(set(contexts)),
+            ))
     instance = uuid.uuid4().hex
     (output / "targets").mkdir()
     (output / ".qtifw-trial-scope").write_text(instance + "\n", encoding="ascii")
     policy = dict(scope=str(output), instance=instance, payloadSource=compiled, allowNewTargets=True, fullUninstall=True,
-                  files=inventory["files"], faultsAllowed=not args.release, portable=args.release, mapPackages=packages)
+                  files=inventory["files"], faultsAllowed=not args.release, portable=args.release,
+                  mapPackages=packages, seedResourcePackages=seed_packages)
     policy["localCacheDir"] = "xingtu-setup" if args.release else "xingtu-trial-" + instance
     if args.release:
         policy.pop("scope")
@@ -315,7 +349,8 @@ def main():
         ET.SubElement(translations, "Translation").text = name
     ET.indent(tree)
     tree.write(config / "config.xml", encoding="utf-8", xml_declaration=True)
-    setup = output / ("星图-" + record["version"]["version"] + "-Setup.exe" if args.release else "Xingtu-QtIFW-Local-Trial-Setup.exe")
+    default_setup_name = "星图-" + record["version"]["version"] + "-Setup.exe" if args.release else "Xingtu-QtIFW-Local-Trial-Setup.exe"
+    setup = output / (args.setup_name.strip() if args.setup_name.strip() else default_setup_name)
     native_setup_record = None
     upgrade_files = []
     if args.upgrade_capable:
