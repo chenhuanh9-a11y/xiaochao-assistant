@@ -272,8 +272,9 @@ def attach_original_s1_scanner(engine, native, bundle):
                 fallback = universal_fallback.prepare(
                     frame, pool_ids, floor, cancelled=cancelled, stage=stage, scale_hint=scale_hint)
                 if (isinstance(fallback, dict)
-                        and fallback.get("coordinateVerified") is True
-                        and fallback.get("contradictedMapIds")):
+                        and ((fallback.get("coordinateVerified") is True
+                              and fallback.get("contradictedMapIds"))
+                             or fallback.get("reason") == "coordinate-or-catalogue-conflict")):
                     return fallback
             return report
         private_coordinate_prepare._accepts_scale_hint = True

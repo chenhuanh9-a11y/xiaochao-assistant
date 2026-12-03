@@ -175,9 +175,9 @@ class PrivateCoordinateObserver:
                     if chain_count >= 6:
                         contexts.append(context)
                     elif gate_located and chain_count >= 2:
-                        ys, xs = np.nonzero(visible)
-                        if (len(xs) and xs.min() - 80 <= gate_center[0] <= xs.max() + 80
-                                and ys.min() - 80 <= gate_center[1] <= ys.max() + 80):
+                        vx0, vy0, vx1, vy1 = context["observationBounds"]
+                        if (vx0 - 80 <= gate_center[0] <= vx1 + 80
+                                and vy0 - 80 <= gate_center[1] <= vy1 + 80):
                             contexts.append(context)
         run_stage("extract", extract)
         if cancelled():
