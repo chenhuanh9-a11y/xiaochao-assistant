@@ -605,7 +605,7 @@ def _precision_refine(observation, prepared, seed_scale, seed_offset, lock_scale
     return finish('budget' if expired() else 'converged')
 
 
-def _bootstrap(observation, prepared, scale, *, cancelled=None, lock_scale=True, trusted_map=False) -> dict:
+def _bootstrap(observation, prepared, scale, *, cancelled=None, lock_scale=True, trusted_map=False, prior_offset=None) -> dict:
     """The numerical FastBootstrap stage; the public solve owns the wrapper."""
     started = time.perf_counter()
     diagnostics = dict(algorithm='idvb0059-fast-bootstrap', scaleLocked=lock_scale,
@@ -702,6 +702,43 @@ def _bootstrap(observation, prepared, scale, *, cancelled=None, lock_scale=True,
                 diagnostics['trustedBestEffort'] = True
                 diagnostics['trustedBypassedReason'] = strict_reason
                 return finish('', best, runner)
+            # Cross-floor / previous-view prior tie-breaker: when a locked map has two
+            # lookalike rooms far apart (e.g. Floor -3 symmetry), break the tie if one
+            # unique high-score candidate is near prior_offset and all rivals are far away.
+            if strict_reason == 'ApertureMarginBelowThreshold' and prior_offset is not None and runner is not None:
+                try:
+                    prior_vec = np.asarray(prior_offset, np.float64).reshape(-1)
+                except (TypeError, ValueError):
+                    prior_vec = np.empty(0)
+                if prior_vec.shape == (2,) and np.isfinite(prior_vec).all():
+                    floor_score = max(0.45, best['globalScore'] - 0.04)
+                    distinct_top = []
+                    for cand in candidates:
+                        if (cand['globalScore'] >= floor_score
+                                and cand['weightedScore'] >= 0.48
+                                and cand.get('hitPoints', 0) >= 16
+                                and all(np.linalg.norm(cand['offset'] - prev['offset']) >= MIN_DISTINCT
+                                        for prev in distinct_top)):
+                            distinct_top.append(cand)
+                    near_radius = max(180.0, 260.0 * float(scale))
+                    scored_dist = [(float(np.linalg.norm(c['offset'] - prior_vec)), c) for c in distinct_top]
+                    near = [(d, c) for d, c in scored_dist if d <= near_radius]
+                    far = [(d, c) for d, c in scored_dist if d > near_radius]
+                    if len(near) == 1 and far:
+                        near_d, chosen = near[0]
+                        min_far_d = min(d for d, _ in far)
+                        if min_far_d >= max(260.0, near_d + 180.0, 2.0 * near_d):
+                            c_lo = (np.asarray(observation.origin) - chosen['offset']) / chosen['scale']
+                            c_hi = (np.asarray(observation.origin) + np.array([w, h]) - chosen['offset']) / chosen['scale']
+                            c_ov = np.minimum(c_hi, prepared.shape[::-1]) - np.maximum(c_lo, 0.)
+                            if np.all(c_ov >= 30):
+                                chosen_rival = min(far, key=lambda item: item[0])[1]
+                                diagnostics['trustedBestEffort'] = True
+                                diagnostics['priorTieBreaker'] = True
+                                diagnostics['priorDistancePx'] = near_d
+                                diagnostics['rivalDistancePx'] = min_far_d
+                                diagnostics['trustedBypassedReason'] = strict_reason
+                                return finish('', chosen, chosen_rival)
         return finish(strict_reason, best, runner)
     return finish('', best, runner)
 
@@ -893,7 +930,8 @@ def solve(frame, reference, scale, *, cancelled=None, coverage_state=None,
             wrapper['priorFastVerify'] = True
         else:
             wrapper['priorFastVerify'] = False
-            result = _bootstrap(observation, prepared, scale, cancelled=cancelled, trusted_map=trusted_map)
+            result = _bootstrap(observation, prepared, scale, cancelled=cancelled,
+                                trusted_map=trusted_map, prior_offset=prior_offset)
     else:
         wrapper['priorFastVerify'] = False
         result = _fresh_scale_solve(observation, prepared, cancelled)

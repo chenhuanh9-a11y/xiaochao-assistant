@@ -613,5 +613,63 @@ class S0UniversalRuntimeActivationTests(unittest.TestCase):
         self.assertFalse(rt._s1_provisional_enabled())
 
 
+class SteadyPriorTieBreakerTests(unittest.TestCase):
+    def test_prior_offset_breaks_symmetric_room_tie_only_when_trusted_and_unambiguous(self):
+        import idvb0059_steady as steady
+
+        # Build a map with TWO identical L-shaped rooms 500px apart (symmetric Floor -3).
+        mask = np.zeros((400, 960), dtype=np.uint8)
+        # Room A around x=80..240, y=100..280
+        mask[100:220, 80:220] = 255
+        mask[200:280, 140:240] = 255
+        # Room B identical, shifted +500px in x (x=580..740, y=100..280)
+        mask[100:220, 580:720] = 255
+        mask[200:280, 640:740] = 255
+        ref = SimpleNamespace(clean_mask=mask, unknown_mask=None, metadata={"mapId": "sym", "floor": "-3"})
+
+        # Build an observation matching Room A at scale=1.0, offset=(120, 80) -> Room A sits at x=200..360, y=180..360
+        obs_mask = np.zeros((600, 800), dtype=np.uint8)
+        obs_mask[180:300, 200:340] = 255
+        obs_mask[280:360, 260:360] = 255
+        edges = cv2.Canny(obs_mask, 50, 150)
+        ys, xs = np.nonzero(edges)
+        idx = np.linspace(0, len(xs) - 1, min(120, len(xs)), dtype=int)
+        pts = np.stack([xs[idx] - 180, ys[idx] - 160], axis=1).astype(np.int32)
+        valid_mask = np.full((240, 240), 255, dtype=np.uint8)
+        obs_edges = np.zeros((240, 240), dtype=np.uint8)
+        obs_edges[ys - 160, xs - 180] = 255
+        obs = steady.Observation(
+            origin=(180, 160),
+            valid_mask=valid_mask,
+            observed_edges=obs_edges,
+            proposal_edges=obs_edges,
+            points=pts,
+        )
+        prep = steady.prepare(ref)
+        # Room A true offset is (120, 80); Room B lookalike offset is (-380, 80) (500px away).
+        off_a = np.array([120.0, 80.0])
+        off_b = np.array([-380.0, 80.0])
+
+        # 1) Without prior_offset -> tied symmetry must reject with ApertureMarginBelowThreshold.
+        r_no_prior = steady._bootstrap(obs, prep, 1.0, trusted_map=True, prior_offset=None)
+        self.assertFalse(r_no_prior["accepted"])
+        self.assertEqual(r_no_prior["reason"], "ApertureMarginBelowThreshold")
+
+        # 2) With prior_offset 50px from Room A + trusted_map=True -> breaks tie and accepts Room A!
+        r_near = steady._bootstrap(obs, prep, 1.0, trusted_map=True, prior_offset=off_a + np.array([40.0, -30.0]))
+        self.assertTrue(r_near["accepted"], r_near)
+        self.assertTrue(r_near["diagnostics"].get("priorTieBreaker"))
+        chosen_off = np.array([r_near["matrixSourceToClient"][0, 2], r_near["matrixSourceToClient"][1, 2]])
+        self.assertLess(float(np.linalg.norm(chosen_off - off_a)), 5.0)
+
+        # 3) With prior_offset near Room A but trusted_map=False -> must STILL reject.
+        r_untrusted = steady._bootstrap(obs, prep, 1.0, trusted_map=False, prior_offset=off_a + np.array([40.0, -30.0]))
+        self.assertFalse(r_untrusted["accepted"])
+
+        # 4) With equidistant prior_offset -> must STILL reject.
+        r_mid = steady._bootstrap(obs, prep, 1.0, trusted_map=True, prior_offset=0.5 * (off_a + off_b))
+        self.assertFalse(r_mid["accepted"])
+
+
 if __name__ == "__main__":
     unittest.main()
