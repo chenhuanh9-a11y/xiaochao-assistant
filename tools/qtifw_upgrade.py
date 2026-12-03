@@ -518,7 +518,8 @@ def materialize_repository(support, setup):
     for row in layout:
         package, archive, relative = row.get("package"), row.get("archive"), row.get("repository")
         if (package not in {PACKAGE, DATA_PACKAGE} or not isinstance(archive, str)
-                or "/" in archive or "\\" in archive or not archive.endswith("program.7z")
+                or "/" in archive or "\\" in archive
+                or not (archive.endswith("program.7z") or archive.endswith("_installer-support.7z"))
                 or relative != package + "/" + archive):
             raise ValueError("native-repository-layout-invalid")
         source = _safe(dump / "metadata" / package / archive)
