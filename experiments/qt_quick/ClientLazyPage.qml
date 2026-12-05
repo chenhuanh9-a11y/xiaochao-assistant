@@ -11,7 +11,7 @@ Loader {
     Component.onCompleted: if (selected) visited = true
     // First visit creates the page once. Leaving it never destroys drafts,
     // selection, scroll or the connections owned by that page.
-    ProgressBar {
+    AppProgressBar {
         anchors.centerIn: parent
         width: Math.min(320, Math.max(100, parent.width - 48))
         visible: loader.selected && loader.status === Loader.Loading

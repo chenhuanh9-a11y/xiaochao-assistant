@@ -140,9 +140,10 @@ class ControlStabilityTests(unittest.TestCase):
                     self.assertEqual(shiboken6.getCppPointer(button)[0], pointers[identity])
                     self.assertEqual(button.property('selected'), selected)
                     self.assertEqual(button.isEnabled(), not locked)
-                    self.assertEqual(QQmlProperty.read(button, 'background.border.width'), 1 if selected else 0)
+                    # Disabled buttons carry a hairline so they read as hollow, not available.
+                    self.assertEqual(QQmlProperty.read(button, 'background.border.width'), 1 if selected or locked else 0)
                     color = button.property('background').property('color').name()
-                    self.assertEqual(color, '#eef1f6' if locked else '#dce8ff' if selected else '#eaf0fd')
+                    self.assertEqual(color, '#f2f4f8' if locked else '#d9e5ff' if selected else '#e9effd')
         self.assertFalse(self.warnings, '\n'.join(self.warnings))
 
     def test_manual_member_header_only_follows_committed_phase_not_pending_target(self):

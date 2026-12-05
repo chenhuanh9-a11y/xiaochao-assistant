@@ -46,8 +46,8 @@ Rectangle {
         id: contents
         anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
         anchors.margins: 12; spacing: 6
-        Label { text: card.phase; font.bold: true; font.pixelSize: 15; color: "#17365e"; Layout.fillWidth: true; wrapMode: Text.Wrap }
-        ProgressBar {
+        Label { text: card.phase; font.bold: true; font.pixelSize: 15; color: "#183a73"; Layout.fillWidth: true; wrapMode: Text.Wrap }
+        AppProgressBar {
             objectName: "packageProgressBar"
             Layout.fillWidth: true
             from: 0; to: 100; value: card.percent

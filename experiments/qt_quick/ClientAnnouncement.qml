@@ -80,11 +80,29 @@ Item {
         title: releaseData.announcementId
             ? (releaseData.updateAvailable ? "发现新版本 v" : "更新公告 v") + (releaseData.version || "")
             : "公告"
-        header: Label {
-            objectName: "startupAnnouncementTitle"
-            text: dialog.title; textFormat: Text.PlainText
-            padding: 16; font.pixelSize: 16; font.bold: true; color: "#17365e"
-            wrapMode: Text.Wrap; maximumLineCount: 2; elide: Text.ElideRight
+        padding: 22; topPadding: 6; bottomPadding: 20
+        Overlay.modal: Rectangle { color: "#440f172a" }
+        header: Item {
+            implicitHeight: headerRow.implicitHeight + 34
+            RowLayout {
+                id: headerRow
+                anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+                anchors.leftMargin: 22; anchors.rightMargin: 22; anchors.topMargin: 20
+                spacing: 10
+                Rectangle {
+                    visible: !!dialog.releaseData.updateAvailable
+                    implicitWidth: badgeText.implicitWidth + 14; implicitHeight: 22; radius: 11; color: "#2f66eb"
+                    Layout.alignment: Qt.AlignTop; Layout.topMargin: 1
+                    Label { id: badgeText; anchors.centerIn: parent; text: "新版本"; color: "white"; font.family: "Microsoft YaHei UI"; font.pixelSize: 11; font.bold: true }
+                }
+                Label {
+                    objectName: "startupAnnouncementTitle"
+                    Layout.fillWidth: true
+                    text: dialog.title; textFormat: Text.PlainText
+                    font.family: "Microsoft YaHei UI"; font.pixelSize: 17; font.bold: true; color: "#142b4b"
+                    wrapMode: Text.Wrap; maximumLineCount: 2; elide: Text.ElideRight
+                }
+            }
         }
         closePolicy: Popup.CloseOnEscape
         function resetScroll() {
@@ -103,16 +121,20 @@ Item {
             manualRequest = false
             Qt.callLater(notice.reconcilePresentation)
         }
-        background: Rectangle { radius: 12; color: "white"; border.color: "#d5e2f5" }
+        background: Rectangle { radius: 16; color: "white"; border.color: "#d6e0ef" }
         contentItem: ColumnLayout {
             spacing: 14
-            Label { visible: !!dialog.releaseData.announcementId; text: "当前 " + infoService.version + " · " + (dialog.releaseData.published_date || ""); color: "#567096"; Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
-            ScrollView {
-                id: bodyScroll; objectName: "startupAnnouncementBody"
+            Label { visible: !!dialog.releaseData.announcementId; text: "当前版本 " + infoService.version + (dialog.releaseData.published_date ? " · 发布于 " + dialog.releaseData.published_date : ""); color: "#526785"; font.family: "Microsoft YaHei UI"; font.pixelSize: 12; Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText }
+            Rectangle {
                 visible: !!dialog.releaseData.announcementId
-                Layout.fillWidth: true; Layout.preferredHeight: Math.min(220, notice.hostWindow ? notice.hostWindow.height - 240 : 220)
-                clip: true; contentWidth: availableWidth
-                Label { objectName: "startupAnnouncementNotes"; width: parent.width; text: dialog.releaseData.notes || "本次发布暂无公告正文。"; wrapMode: Text.Wrap; textFormat: Text.PlainText; color: "#354f75" }
+                Layout.fillWidth: true; Layout.preferredHeight: Math.min(240, notice.hostWindow ? notice.hostWindow.height - 240 : 240)
+                radius: 12; color: "#f6f9fe"; border.color: "#e3eaf5"
+                ScrollView {
+                    id: bodyScroll; objectName: "startupAnnouncementBody"
+                    anchors.fill: parent; anchors.margins: 1; padding: 13
+                    clip: true; contentWidth: availableWidth
+                    Label { objectName: "startupAnnouncementNotes"; width: parent.width; text: dialog.releaseData.notes || "本次发布暂无公告正文。"; wrapMode: Text.Wrap; textFormat: Text.PlainText; color: "#354f75"; font.family: "Microsoft YaHei UI"; font.pixelSize: 13; lineHeight: 1.35 }
+                }
             }
             BusyIndicator {
                 objectName: "announcementLoading"
@@ -122,13 +144,14 @@ Item {
             Label {
                 objectName: "announcementLoadStatus"
                 visible: dialog.waitingForRelease
-                Layout.fillWidth: true; wrapMode: Text.Wrap; textFormat: Text.PlainText; color: "#567096"
+                Layout.fillWidth: true; wrapMode: Text.Wrap; textFormat: Text.PlainText; color: "#526785"
                 text: infoService.checking ? "正在读取公告…"
                     : infoService.updatePhase === "error" ? infoService.message.replace("检查更新失败：", "公告读取失败：")
                     : "正在等待读取公告…"
             }
+            // Right-aligned action row; the first (primary) action sits rightmost.
             Flow {
-                Layout.fillWidth: true; spacing: 8
+                Layout.fillWidth: true; spacing: 8; layoutDirection: Qt.RightToLeft
                 AppButton { objectName: "startupAnnouncementQuark"; text: "夸克网盘下载"; primary: true; visible: !!dialog.releaseData.updateAvailable && !!(dialog.releaseData.pages && dialog.releaseData.pages.quark); onClicked: { infoService.openAnnouncementDownload(dialog.releaseData.announcementId, "quark"); dialog.close() } }
                 AppButton { objectName: "startupAnnouncementUc"; text: "UC 网盘下载"; visible: !!dialog.releaseData.updateAvailable && !!(dialog.releaseData.pages && dialog.releaseData.pages.uc); onClicked: { infoService.openAnnouncementDownload(dialog.releaseData.announcementId, "uc"); dialog.close() } }
                 AppButton { objectName: "announcementRetry"; text: "重试"; visible: dialog.waitingForRelease && infoService.updatePhase === "error"; enabled: !infoService.checking; onClicked: infoService.openAnnouncement() }

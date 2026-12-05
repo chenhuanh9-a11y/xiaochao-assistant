@@ -36,20 +36,24 @@ Flow {
         objectName: "homeMapMore"; text: "更多"
         Accessible.name: "更多本局操作"
         onClicked: moreMenu.open()
-        Menu {
+        AppMenu {
             id: moreMenu
             objectName: "homeMapMoreMenu"
-            y: moreButton.height
+            y: moreButton.height + 4
             closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
-            MenuItem {
+            AppMenuItem {
                 objectName: "homeRecapture"; text: "回游戏并重新识别"
                 enabled: actions.available("capture_now")
                 onTriggered: clientCoordinator.recaptureFromMain()
             }
-            MenuSeparator { visible: actions.floors.length > 0 }
+            MenuSeparator {
+                visible: actions.floors.length > 0
+                topPadding: 4; bottomPadding: 4
+                contentItem: Rectangle { implicitHeight: 1; color: "#e6ecf5" }
+            }
             Instantiator {
                 model: actions.floors
-                delegate: MenuItem {
+                delegate: AppMenuItem {
                     required property string modelData
                     objectName: "homeFloor_" + modelData
                     text: actions.floorText(modelData)

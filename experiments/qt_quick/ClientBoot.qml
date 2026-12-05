@@ -22,14 +22,14 @@ ApplicationWindow {
             ColumnLayout {
                 spacing: 2
                 Label { text: "星图"; font.pixelSize: 22; font.bold: true; color: "#183a73" }
-                Label { text: boot.failed ? "这一步没有完成" : "马上就好"; color: "#526785"; font.pixelSize: 12 }
+                Label { text: boot.failed ? "准备没有完成" : "马上就好"; color: "#526785"; font.pixelSize: 12 }
             }
         }
         Label {
             text: boot.statusText; Layout.fillWidth: true; wrapMode: Text.WordWrap
             color: boot.failed ? "#b8364a" : "#354f75"
         }
-        ProgressBar {
+        AppProgressBar {
             Layout.fillWidth: true
             indeterminate: !boot.failed
             visible: !boot.failed

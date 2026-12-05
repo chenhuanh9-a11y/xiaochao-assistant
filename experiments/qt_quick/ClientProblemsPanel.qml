@@ -16,17 +16,17 @@ Rectangle {
         RowLayout {
             Layout.fillWidth: true
             Label { text: "最近问题"; font.pixelSize: 18; font.bold: true; color: "#142b4b" }
-            Label { text: problemService.recent.length + " 项"; color: "#526785" }
+            Label { visible: problemService.recent.length > 0; text: problemService.recent.length + " 项"; color: "#526785" }
             Item { Layout.fillWidth: true }
-            AppButton { objectName: "helpProblemsToggle"; text: panel.expanded ? "收起" : "查看详情"; onClicked: panel.expanded = !panel.expanded }
+            AppButton { objectName: "helpProblemsToggle"; visible: problemService.recent.length > 0; text: panel.expanded ? "收起" : "查看详情"; onClicked: panel.expanded = !panel.expanded }
         }
         Label {
             Layout.fillWidth: true; wrapMode: Text.WordWrap; color: "#526785"
-            text: problemService.recent.length ? "点「查看详情」可以看原因。需要原文时，再展开技术详情。" : "最近没有需要处理的问题。"
+            text: problemService.recent.length ? "点「查看详情」看每个问题的原因；需要原始记录时，再点问题标题展开，可以选中复制。" : "最近没有需要处理的问题。"
         }
         Label { visible: !!problemService.writeError; text: problemService.writeError; Layout.fillWidth: true; wrapMode: Text.WordWrap; color: "#b8364a" }
         ColumnLayout {
-            visible: panel.expanded; Layout.fillWidth: true; spacing: 10
+            visible: panel.expanded && problemService.recent.length > 0; Layout.fillWidth: true; spacing: 10
             Repeater {
                 model: problemService.recent
                 delegate: ColumnLayout {
@@ -38,7 +38,8 @@ Rectangle {
                         Layout.fillWidth: true
                         text: modelData.localTime + " · " + modelData.phaseLabel + " · " + modelData.title + (modelData.count > 1 ? "（" + modelData.count + "次）" : "")
                         onClicked: panel.openedId = panel.openedId === modelData.id ? "" : modelData.id
-                        contentItem: Text { text: parent.text; textFormat: Text.PlainText; wrapMode: Text.WordWrap; color: "#183a73"; font.bold: true }
+                        // The ▸/▾ marker shows the title opens the raw record.
+                        contentItem: Text { text: (panel.openedId === modelData.id ? "▾  " : "▸  ") + parent.text; textFormat: Text.PlainText; wrapMode: Text.WordWrap; color: "#183a73"; font.bold: true }
                         background: Rectangle { radius: 8; color: parent.hovered ? "#e7effc" : "transparent"; border.width: parent.activeFocus ? 2 : 0; border.color: "#2f66eb" }
                     }
                     Label { text: modelData.summary; textFormat: Text.PlainText; color: "#354f75"; Layout.fillWidth: true; wrapMode: Text.WordWrap }
@@ -53,7 +54,8 @@ Rectangle {
                             wrapMode: TextEdit.WrapAnywhere; textFormat: TextEdit.PlainText
                             color: "#354f75"; selectionColor: "#dce8ff"; selectedTextColor: "#142b4b"
                             Accessible.name: "技术详情，可选中复制原始错误"
-                            background: Rectangle { color: "#f3f6fc"; radius: 6 }
+                            padding: 10
+                            background: Rectangle { color: "#f3f6fc"; radius: 8; border.color: "#e3eaf5" }
                         }
                     }
                 }
