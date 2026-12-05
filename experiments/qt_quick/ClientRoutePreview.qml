@@ -109,7 +109,7 @@ Dialog {
             visible: !!text
             text: root.preview.message || root.preview.notice || ""
             textFormat: Text.PlainText; wrapMode: Text.Wrap
-            color: root.preview.error ? "#b91c1c" : "#526785"
+            color: root.preview.error ? "#b8364a" : "#526785"
         }
     }
 }

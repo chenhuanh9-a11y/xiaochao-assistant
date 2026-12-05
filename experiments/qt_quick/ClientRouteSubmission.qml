@@ -73,7 +73,7 @@ Dialog {
                 from: 0; to: root.state.progress.total || 1; value: root.state.progress.sent || 0
                 indeterminate: !root.state.progress.total
             }
-            Label { objectName: "submissionStatus"; text: root.state.message; color: root.state.error ? "#b91c1c" : "#526785"; Layout.fillWidth: true; wrapMode: Text.WordWrap }
+            Label { objectName: "submissionStatus"; text: root.state.message; color: root.state.error ? "#b8364a" : "#526785"; Layout.fillWidth: true; wrapMode: Text.WordWrap }
             RowLayout {
                 Layout.fillWidth: true
                 AppButton { objectName: "submissionClose"; text: "关闭"; onClicked: root.close() }

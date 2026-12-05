@@ -173,7 +173,7 @@ Item {
             visible: typeof gameStartupService !== "undefined"
             Layout.fillWidth: true
             spacing: 4
-            CheckBox {
+            AppCheckBox {
                 objectName: "gameStartupToggle"
                 text: "游戏启动时启动星图"
                 checked: typeof gameStartupService !== "undefined" && gameStartupService.enabled
@@ -306,7 +306,7 @@ Item {
                                             visible: !root.automaticMapSelection || (modelData !== "manual_map" && modelData !== "recognition")
                                             enabled: visible
                                             Layout.fillWidth: true
-                                            CheckBox {
+                                            AppCheckBox {
                                                 objectName: "layout_enabled_" + modelData
                                                 text: root.moduleNames[modelData]
                                                 Layout.fillWidth: true
@@ -324,7 +324,7 @@ Item {
                                     spacing: 8
                                     Repeater {
                                         model: [{key: "alignedOpacity", title: "贴合不透明度控件"}, {key: "referenceOpacity", title: "定点不透明度控件"}, {key: "referencePosition", title: "定点位置编辑控件"}]
-                                        delegate: CheckBox {
+                                        delegate: AppCheckBox {
                                             required property var modelData
                                             objectName: "layout_display_" + modelData.key
                                             text: modelData.title
@@ -415,7 +415,7 @@ Item {
                                         {key: "reduceMotion", title: "减弱动态效果"},
                                         {key: "uiSoundEnabled", title: "界面提示音"}
                                     ]
-                                    delegate: CheckBox {
+                                    delegate: AppCheckBox {
                                         required property var modelData
                                         objectName: "setting_" + modelData.key
                                         text: modelData.title
@@ -477,7 +477,7 @@ Item {
                         onClicked: root.saveMapSelectionMode("manual")
                     }
                 }
-                CheckBox {
+                AppCheckBox {
                     objectName: "setting_manualMapLock"
                     // S0 automatic recognition supports manual confirmation; S1 does not.
                     // automaticMapSelection above means S1, not the chosen S0 mode.
