@@ -15,7 +15,11 @@ class OnboardingService(QObject):
         self._trial = dict(shown=False, hidden=False, shownSource="", hiddenSource="", mouseUsed=False)
         settings.saved.connect(self._saved)
         settings.changed.connect(self._settings_changed)
-        windows.changed.connect(self.changed)
+        # Only the controls panel's visibility feeds `trial`; relaying every
+        # window change re-evaluated all onboarding bindings (each of which
+        # deep-copies settings) on unrelated overlay show/hide/opacity updates.
+        self._panel_visible = self._controls_visible()
+        windows.changed.connect(self._windows_changed)
         coordinator.controlVisibilityChanged.connect(self._observe)
         coordinator.changed.connect(self._closing_changed)
 
@@ -23,18 +27,31 @@ class OnboardingService(QObject):
     step = Property(int, lambda s: s._step, notify=changed)
     message = Property(str, lambda s: s._message or s.settings.message if s._pending else s._message, notify=changed)
 
-    def _control_binding(self):
-        keys = self.settings.persistedValues.get("actionHotkeys") or []
+    def _control_binding(self, persisted=None):
+        if persisted is None:
+            persisted = self.settings.persistedValues
+        keys = persisted.get("actionHotkeys") or []
         return keys[0] if keys else ""
 
+    def _controls_visible(self):
+        return bool(self.windows.snapshot.get("controls", {}).get("visible"))
+
+    def _windows_changed(self):
+        visible = self._controls_visible()
+        if visible != self._panel_visible:
+            self._panel_visible = visible
+            self.changed.emit()
+
     def _snapshot(self):
-        visible = bool(self.windows.snapshot.get("controls", {}).get("visible"))
+        visible = self._controls_visible()
         available = not (self.coordinator.closing or self.settings.shortcutRecording or self.settings.busy)
-        return dict(self._trial, panelVisible=visible, keyText=self._control_binding(),
+        persisted = self.settings.persistedValues  # one copy per read, not three
+        binding = self._control_binding(persisted)
+        return dict(self._trial, panelVisible=visible, keyText=binding,
                     canShow=available and not visible, canHide=available and visible,
                     keyboardReady=self._trial["shownSource"] == self._trial["hiddenSource"] == "keyboard",
-                    canFinish=available and bool(self.settings.persistedValues.get("hotkey"))
-                    and bool(self._control_binding()) and self._trial["shown"] and self._trial["hidden"])
+                    canFinish=available and bool(persisted.get("hotkey"))
+                    and bool(binding) and self._trial["shown"] and self._trial["hidden"])
 
     trial = Property("QVariantMap", _snapshot, notify=changed)
 
@@ -66,7 +83,8 @@ class OnboardingService(QObject):
             self._saving_observed = False
             self._message = self.settings.message
             fields = ["onboardingCompleted"] if self._pending == "finish" else ["hotkey", "actionHotkeys"]
-            if any(self.settings.values.get(k) != self.settings.persistedValues.get(k) for k in fields):
+            values, persisted = self.settings.values, self.settings.persistedValues
+            if any(values.get(k) != persisted.get(k) for k in fields):
                 self._pending = ""
         self.changed.emit()
 

@@ -1,6 +1,5 @@
 """Qt ingress for the existing bounded map transport; no startup requests."""
 from copy import deepcopy
-from pathlib import Path
 import sys
 import threading
 

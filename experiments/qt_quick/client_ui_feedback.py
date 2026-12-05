@@ -66,6 +66,11 @@ class UiFeedback(QObject):
         self.play("expand" if visible else "collapse")
 
     def _session_changed(self):
+        if not (self._allowed and self._enabled):
+            # Sounds are off (the default): skip the session snapshot deep copy
+            # this would otherwise make on every runtime update.
+            self._confirm_pending = False
+            return
         state = self.session.snapshot
         if state.get("busy"):
             self._confirm_pending = state.get("pendingAction") == "confirm_route"

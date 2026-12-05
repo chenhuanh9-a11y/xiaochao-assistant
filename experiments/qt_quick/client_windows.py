@@ -28,15 +28,32 @@ def overlay_extended_style(style, click_through=False):
     return style | WS_EX_TRANSPARENT if click_through else style & ~WS_EX_TRANSPARENT
 
 
+_OVERLAY_USER32 = None
+
+
+def _overlay_user32():
+    """One private user32 handle with fixed signatures, built on first use.
+
+    Overlay styles are re-applied on every route publish (show/click-through),
+    so loading the library and resetting argtypes each call was wasted work.
+    The handle is private to this module and never shares argtypes with others.
+    """
+    global _OVERLAY_USER32
+    if _OVERLAY_USER32 is None:
+        user = ctypes.WinDLL("user32", use_last_error=True)
+        user.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+        user.GetWindowLongW.restype = wintypes.LONG
+        user.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.LONG]
+        user.SetWindowLongW.restype = wintypes.LONG
+        _OVERLAY_USER32 = user
+    return _OVERLAY_USER32
+
+
 def _native_overlay_style(window, click_through):
     if (os.name != "nt" or not isinstance(window, QWindow)
             or QGuiApplication.platformName() in ("offscreen", "minimal")):
         return
-    user = ctypes.WinDLL("user32", use_last_error=True)
-    user.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
-    user.GetWindowLongW.restype = wintypes.LONG
-    user.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.LONG]
-    user.SetWindowLongW.restype = wintypes.LONG
+    user = _overlay_user32()
     # winId comes exclusively from a Qt window registered by this controller.
     handle = int(window.winId())
     ctypes.set_last_error(0)
@@ -174,8 +191,12 @@ class WindowController(QObject):
         window = self._window(name)
         if window is not None:
             window.hide()
+            # visibleChanged has normally reported the transition already;
+            # an already-hidden window (repeated per-publish hides) stays quiet.
+            changed = self._state[name]["visible"]
             self._state[name]["visible"] = False
-            self._notify(name)
+            if changed:
+                self._notify(name)
 
     @Slot(str, bool)
     def setClickThrough(self, name, enabled):

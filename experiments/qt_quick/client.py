@@ -188,7 +188,8 @@ class QtClient:
         self.backend = Backend(self.sandbox, resource_resolver=self.resource_resolver,
                                gallery_images=self.gallery_images, defer_loading=True)
         self.backend.setContextAvailability(self.resources.contextAvailable)
-        self.route_choices = Backend(self.sandbox, resource_resolver=self.resource_resolver)
+        self.route_choices = Backend(self.sandbox, resource_resolver=self.resource_resolver,
+                                     season=season, mode=mode)
         self.resources.resourcesChanged.connect(self.route_choices.refresh)
         self.resources.resourcesChanged.connect(self._schedule_resource_preparation)
         self.resources.resourcesChanged.connect(self.custom_galleries.refresh)
