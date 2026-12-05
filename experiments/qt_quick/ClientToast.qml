@@ -17,8 +17,9 @@ Window {
     property var deferredNotice: null
     property var availableArea: ({x: 0, y: 0, width: 1, height: 1})
     readonly property real inset: Math.min(14, Math.max(0, (width - 1) / 4))
-    width: Math.max(1, Math.min(480, Math.max(180, Math.max(titleMetrics.width, messageMetrics.width) + 58), availableArea.width - 32))
-    height: Math.max(1, Math.min(Math.max(20, textBlock.implicitHeight) + 20, availableArea.height - 32))
+    // +4 covers advance-width rounding so a line that fits is not wrapped early.
+    width: Math.max(1, Math.min(480, Math.max(180, Math.ceil(Math.max(titleMetrics.advanceWidth, messageMetrics.advanceWidth)) + 62), availableArea.width - 32))
+    height: Math.max(1, Math.min(Math.max(20, textBlock.implicitHeight) + 24, availableArea.height - 32))
     x: Math.round(availableArea.x + Math.max(0, (availableArea.width - width) / 2))
     y: Math.round(availableArea.y + Math.max(0, Math.min(16, availableArea.height - height)))
 
@@ -89,6 +90,12 @@ Window {
 
     Rectangle {
         anchors.fill: parent; radius: 12; color: "#ffffff"; border.color: "#d6e0ef"; clip: true
+        // Faint status wash behind the icon column ties the color to the
+        // message without tinting the text area.
+        Rectangle {
+            width: Math.min(parent.width, toast.inset + 34); height: parent.height
+            color: toast.statusColor; opacity: .07
+        }
         Rectangle {
             objectName: "toastStatusAccent"
             width: 4; height: parent.height; color: toast.statusColor
@@ -132,7 +139,7 @@ Window {
             width: Math.max(1, parent.width - x - toast.inset)
             spacing: titleLabel.visible && messageLabel.visible ? 3 : 0
             Label { id: titleLabel; objectName: "toastTitle"; width: parent.width; visible: text !== ""; text: toast.notificationTitle; textFormat: Text.PlainText; color: "#142b4b"; font.family: "Microsoft YaHei UI"; font.pixelSize: 13; font.bold: true; wrapMode: Text.WordWrap }
-            Label { id: messageLabel; objectName: "toastMessage"; width: parent.width; visible: text !== ""; text: toast.notificationMessage; textFormat: Text.PlainText; color: "#142b4b"; font.family: "Microsoft YaHei UI"; font.pixelSize: 13; wrapMode: Text.WordWrap }
+            Label { id: messageLabel; objectName: "toastMessage"; width: parent.width; visible: text !== ""; text: toast.notificationMessage; textFormat: Text.PlainText; color: titleLabel.visible ? "#354f75" : "#142b4b"; font.family: "Microsoft YaHei UI"; font.pixelSize: 13; wrapMode: Text.WordWrap }
         }
     }
 }

@@ -1,6 +1,5 @@
 """Opt-in local timing metadata. No images, raw input, UI or network transport."""
 from collections import deque
-import json
 import math
 import os
 from pathlib import Path

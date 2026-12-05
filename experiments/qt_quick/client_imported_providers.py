@@ -4,9 +4,7 @@ An empty store is ordinary unavailable data. In particular, a component root
 must not enter a legacy loader that assumes trusted IDs and nested paths.
 Presence is reported separately from algorithm readiness.
 """
-from copy import deepcopy
 import re
-import threading
 from contextlib import ExitStack
 
 from season_context import SeasonContext, context_key, is_retired_mode

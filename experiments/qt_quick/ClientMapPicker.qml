@@ -15,6 +15,12 @@ Window {
     color: "transparent"
     flags: Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowDoesNotAcceptFocus
 
+    // Contact shadow inside the transparent margin: the picker floats over
+    // the game, so a soft edge separates it from busy game art.
+    Rectangle {
+        anchors.fill: parent; anchors.margins: 3; anchors.topMargin: 6
+        radius: 16; color: "#2a0f172a"
+    }
     Rectangle {
         anchors.fill: parent; anchors.margins: 5
         radius: 14; color: "#f7faff"
@@ -84,24 +90,40 @@ Window {
                                 sourceSize.width: 200
                                 sourceSize.height: 116
                             }
-                            Text {
-                                width: parent.width
-                                text: optionButton.text
-                                color: optionButton.enabled ? "#1f50cc" : "#8491a7"
-                                font: optionButton.font
-                                horizontalAlignment: Text.AlignHCenter
-                                elide: Text.ElideRight
+                            // Key badge + name: the badge is the shortcut the
+                            // player presses, so it reads as a keycap.
+                            Row {
+                                anchors.horizontalCenter: parent.horizontalCenter
+                                width: Math.min(parent.width, implicitWidth)
+                                spacing: 8
+                                Rectangle {
+                                    width: Math.max(22, keyText.implicitWidth + 10); height: 22; radius: 6
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    color: optionButton.enabled ? "white" : "#f2f4f8"
+                                    border.color: optionButton.enabled ? "#b9c9e4" : "#d6e0ef"
+                                    Text { id: keyText; anchors.centerIn: parent; text: String(optionButton.modelData.key); color: optionButton.enabled ? "#1f50cc" : "#8491a7"; font.family: "Microsoft YaHei UI"; font.pixelSize: 12; font.bold: true }
+                                }
+                                Text {
+                                    width: Math.min(implicitWidth, optionButton.width - 16 - 30 - 8)
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: optionButton.modelData.label
+                                          + (optionButton.modelData.kind === "group" ? "（" + optionButton.modelData.count + " 张）" : "")
+                                    color: optionButton.enabled ? "#142b4b" : "#8491a7"
+                                    font.family: "Microsoft YaHei UI"; font.pixelSize: 13; font.bold: true
+                                    elide: Text.ElideRight
+                                }
                             }
                         }
                         background: Rectangle {
-                            radius: 8
-                            color: !optionButton.enabled ? "#edf1f6"
+                            radius: 10
+                            color: !optionButton.enabled ? "#f2f4f8"
                                    : optionButton.down ? "#dce6fc"
-                                   : optionButton.hovered ? "#dce6fc" : "#e9effd"
+                                   : optionButton.hovered ? "#eef3fe" : "white"
                             border.width: optionButton.activeFocus || optionButton.down ? 2 : 1
-                            border.color: !optionButton.enabled ? "#d6e0ef"
+                            border.color: !optionButton.enabled ? "#e1e6ef"
                                           : optionButton.activeFocus || optionButton.down ? "#2f66eb"
-                                          : optionButton.hovered ? "#8da4c4" : "#cad8ee"
+                                          : optionButton.hovered ? "#8eaaf0" : "#d6e0ef"
+                            Behavior on color { ColorAnimation { duration: 110 } }
                         }
                         onClicked: pickerService.choose(index)
                     }

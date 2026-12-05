@@ -2,13 +2,12 @@
 from __future__ import annotations
 
 from pathlib import Path
-import json
 import sys
 import threading
 from PySide6.QtCore import (QAbstractListModel, QObject, Property, QRunnable,
                             QThreadPool, Qt, Signal, Slot, QUrl)
 
-from client_paths import RESOURCE_ROOT as ROOT, WORK_ROOT, runtime_paths, bundled_author_root
+from client_paths import RESOURCE_ROOT as ROOT, runtime_paths, bundled_author_root
 sys.path.insert(0, str(ROOT / "app"))
 from season_context import SEASONS, season_label, is_retired_mode
 from map_resource_context import load_browse_context
@@ -103,7 +102,8 @@ class Backend(QObject):
     overlayRequested = Signal()
     clickThroughRequested = Signal(bool)
 
-    def __init__(self, sandbox, *, resource_resolver=None, gallery_images=None, defer_loading=False):
+    def __init__(self, sandbox, *, resource_resolver=None, gallery_images=None, defer_loading=False,
+                 season=None, mode=None):
         super().__init__()
         self.paths = runtime_paths(sandbox)
         self.resource_resolver = resource_resolver
@@ -120,6 +120,12 @@ class Backend(QObject):
         self.context = None
         self._season = "s0"
         self._mode, self._profile, self._floor, self._query = "nightmare", "", "", ""
+        # Start directly in the caller's saved context (same validity rules as
+        # setContext) instead of reading S0/nightmare first and then switching:
+        # the discarded first read competed with startup for disk and the GIL.
+        if (season is not None and mode is not None and season in SEASONS
+                and mode in browse_modes(season) and not is_retired_mode(mode, season=season)):
+            self._season, self._mode = season, mode
         self._busy, self._importing, self._message = False, False, "正在读取实验资源…"
         self._click_through = False
         self._selected = ""

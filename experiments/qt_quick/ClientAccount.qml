@@ -87,7 +87,7 @@ Dialog {
         font.family: "Microsoft YaHei UI"
         font.pixelSize: 13
         color: "#142b4b"
-        placeholderTextColor: "#94a3b8"
+        placeholderTextColor: "#62738c"
         selectByMouse: true
         background: Rectangle {
             radius: 10
@@ -165,11 +165,11 @@ Dialog {
                     onClicked: root.close()
                     background: Rectangle {
                         radius: 8
-                        color: closeBtn.down ? "#e2e8f0" : closeBtn.hovered ? "#f1f5f9" : "transparent"
+                        color: closeBtn.down ? "#dce6fc" : closeBtn.hovered ? "#edf3fd" : "transparent"
                     }
                     contentItem: Text {
                         text: "✕"
-                        color: closeBtn.hovered ? "#142b4b" : "#64748b"
+                        color: closeBtn.hovered ? "#142b4b" : "#526785"
                         font.pixelSize: 13
                         horizontalAlignment: Text.AlignHCenter
                         verticalAlignment: Text.AlignVCenter
@@ -271,7 +271,7 @@ Dialog {
                             font.family: "Microsoft YaHei UI"
                             font.pixelSize: 12
                             font.bold: true
-                            color: backToLoginBtn.hovered ? "#1d4ed8" : "#2f66eb"
+                            color: backToLoginBtn.hovered ? "#1f50cc" : "#2f66eb"
                         }
                     }
                 }
@@ -396,7 +396,7 @@ Dialog {
                                     text: "忘记密码？恢复码找回"
                                     font.family: "Microsoft YaHei UI"
                                     font.pixelSize: 12
-                                    color: forgotBtn.hovered ? "#1d4ed8" : "#2f66eb"
+                                    color: forgotBtn.hovered ? "#1f50cc" : "#2f66eb"
                                 }
                             }
                         }
@@ -470,7 +470,7 @@ Dialog {
                     Layout.rightMargin: 22
                     visible: !root.state.hasRecoveryCode
                     wrapMode: Text.WordWrap
-                    color: "#64748b"
+                    color: "#526785"
                     font.family: "Microsoft YaHei UI"
                     font.pixelSize: 12
                     text: root.state.accountMode === "注册"
@@ -494,8 +494,8 @@ Dialog {
                         var m = root.state.accountMessage || ""
                         return m.indexOf("失败") >= 0 || m.indexOf("错误") >= 0 || m.indexOf("无效") >= 0 || m.indexOf("不一致") >= 0 || m.indexOf("为空") >= 0 || m.indexOf("请输入") >= 0
                     }
-                    color: isError ? "#fef2f2" : "#f0f6ff"
-                    border.color: isError ? "#fecaca" : "#bfdbfe"
+                    color: isError ? "#fdf1f3" : "#f0f6ff"
+                    border.color: isError ? "#f0c3cb" : "#c8dafb"
 
                     Label {
                         id: msgLabel
@@ -503,7 +503,7 @@ Dialog {
                         anchors.fill: parent
                         anchors.margins: 7
                         text: root.state.accountMessage || ""
-                        color: parent.isError ? "#b91c1c" : "#1e40af"
+                        color: parent.isError ? "#b8364a" : "#1f50cc"
                         font.family: "Microsoft YaHei UI"
                         font.pixelSize: 12
                         wrapMode: Text.WordWrap
@@ -519,7 +519,7 @@ Dialog {
                     implicitHeight: recoveryCol.implicitHeight + 24
                     radius: 12
                     color: "#f0f6ff"
-                    border.color: "#bfdbfe"
+                    border.color: "#c8dafb"
 
                     ColumnLayout {
                         id: recoveryCol

@@ -24,8 +24,7 @@ from session_state_machine import global_key_is_allowed
 from floor_observation_policy import MANUAL_FLOOR_HOLD_SECONDS
 from client_map_input import OrderedMapInput
 from client_problem_messages import input_message
-from client_native_keys import MOUSE_SHORTCUT_VKS
-from client_manual_map import MANUAL_PICKER_ACTION, PICKER_KEY_NAMES, PICKER_KEY_VKS
+from client_manual_map import MANUAL_PICKER_ACTION, PICKER_KEY_VKS
 
 # Shift/Ctrl/Alt/Win (generic and left/right): any held one means the press is
 # a chord for someone else, not a picker choice.

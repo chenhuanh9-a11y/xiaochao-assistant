@@ -12,7 +12,6 @@ import json
 from pathlib import Path
 import sys
 import threading
-import time
 from types import MappingProxyType
 from client_paths import APP_ROOT, PRODUCTION, runtime_paths
 
@@ -21,7 +20,7 @@ if APP not in sys.path:
     sys.path.insert(0, APP)
 
 
-from season_context import (CONTEXTS, SEASONS, RUNTIME_MODES, all_context_keys, all_season_ids,
+from season_context import (all_context_keys, all_season_ids,
                             get_context, modes_for_season, known_modes_for_season, is_retired_mode,
                             context_key, normalize_season, SeasonContext)
 
@@ -294,7 +293,6 @@ class SharedReferenceProvider:
     def _rendered_neutral_display(self, reference, bundle, reader):
         """Return bundled rendered map layer from neutralDisplay if present, else None."""
         import cv2
-        import json
         import numpy as np
         neutral_rel = (getattr(bundle, 'interfaces', None) or {}).get('neutralDisplay')
         if not neutral_rel:
