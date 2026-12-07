@@ -16,6 +16,9 @@ class OnboardingService(QObject):
         self._is_upgrade = bool(is_upgrade)
         self._active = (startup_enabled and not self._is_upgrade
                         and not settings.persistedValues.get("onboardingCompleted", False))
+        self._has_structure = True
+        self._has_route = True
+        self._refresh_resource_presence()
         self._plan = self._build_plan()
         self._step, self._message, self._pending = 1, "", ""
         self._route_prompted = False
@@ -28,43 +31,41 @@ class OnboardingService(QObject):
         coordinator.controlVisibilityChanged.connect(self._observe)
         coordinator.changed.connect(self._closing_changed)
         if resources is not None:
-            if hasattr(resources, "changed"):
-                resources.changed.connect(self._resources_updated)
-            if hasattr(resources, "resourcesChanged"):
-                resources.resourcesChanged.connect(self._resources_updated)
+            for sig_name in ("changed", "resourcesChanged", "inventoryChanged", "availabilityChanged"):
+                sig = getattr(resources, sig_name, None)
+                if sig is not None:
+                    sig.connect(self._resources_updated)
         if custom_galleries is not None and hasattr(custom_galleries, "changed"):
             custom_galleries.changed.connect(self._resources_updated)
 
     def _detect_structure(self):
         if self.resources is None and self.resource_resolver is None:
             return True
-        if self.resource_resolver is not None:
-            try:
-                snap = self.resource_resolver.snapshot()
-                for ctx in (getattr(snap, "contexts", None) or {}).values():
-                    if getattr(ctx, "recognition_base", None) is not None:
-                        return True
-            except (OSError, ValueError, RuntimeError):
-                pass
         if self.resources is not None:
+            if getattr(self.resources, "_available_contexts", ()):
+                return True
             for row in getattr(self.resources, "_rows", ()) or ():
                 if row.get("status") == "damaged":
                     continue
                 for comp in row.get("components") or ():
                     if isinstance(comp, dict) and comp.get("type") == "recognition-base":
                         return True
+        if self.resource_resolver is not None:
+            try:
+                snap = self.resource_resolver.snapshot()
+                for ctx in (getattr(snap, "contexts", None) or {}).values():
+                    if isinstance(ctx, dict) or hasattr(ctx, "get"):
+                        if ctx.get("recognitionBase") is not None:
+                            return True
+                    if getattr(ctx, "recognition_base", None) is not None:
+                        return True
+            except (OSError, ValueError, RuntimeError):
+                pass
         return False
 
     def _detect_route(self):
         if self.resources is None and self.resource_resolver is None and self.custom_galleries is None:
             return True
-        if self.resource_resolver is not None:
-            try:
-                snap = self.resource_resolver.snapshot()
-                if getattr(snap, "displays", ()):
-                    return True
-            except (OSError, ValueError, RuntimeError):
-                pass
         if self.resources is not None:
             for row in getattr(self.resources, "_rows", ()) or ():
                 if row.get("status") == "damaged":
@@ -72,6 +73,13 @@ class OnboardingService(QObject):
                 for comp in row.get("components") or ():
                     if isinstance(comp, dict) and comp.get("type") == "display":
                         return True
+        if self.resource_resolver is not None:
+            try:
+                snap = self.resource_resolver.snapshot()
+                if getattr(snap, "displays", ()):
+                    return True
+            except (OSError, ValueError, RuntimeError):
+                pass
         if self.custom_galleries is not None:
             snap = getattr(self.custom_galleries, "snapshot", None) or {}
             for row in snap.get("galleries") or ():
@@ -80,28 +88,51 @@ class OnboardingService(QObject):
                         return True
         return False
 
+    def _refresh_resource_presence(self):
+        self._has_structure = self._detect_structure()
+        self._has_route = self._detect_route()
+
     def _build_plan(self):
-        plan = []
-        if not self._detect_structure():
+        # Put shortcut & controls trial first so background resource loading
+        # completes while the user interacts, then only show missing resource steps.
+        plan = ["hotkey", "controls"]
+        if not self._has_structure:
             plan.append("structure")
-        if not self._detect_route():
+        if not self._has_route:
             plan.append("route")
-        plan.extend(["hotkey", "controls"])
         return plan
+
+    def _sync_plan_preserving_current(self):
+        current_kind = self._step_kind()
+        new_plan = self._build_plan()
+        if current_kind in ("structure", "route") and current_kind not in new_plan:
+            # Keep the step the user is currently viewing so it doesn't vanish mid-click.
+            insert_at = len(new_plan) if current_kind == "route" else 2
+            new_plan.insert(insert_at, current_kind)
+        if new_plan != self._plan:
+            self._plan = new_plan
+            if current_kind in self._plan:
+                self._step = self._plan.index(current_kind) + 1
+            else:
+                self._step = min(self._step, len(self._plan))
 
     def _step_kind(self):
         if 1 <= self._step <= len(self._plan):
             return self._plan[self._step - 1]
         return "hotkey"
 
+    def _is_last_step(self):
+        return self._step >= len(self._plan)
+
     active = Property(bool, lambda s: s._active, notify=changed)
     step = Property(int, lambda s: s._step, notify=changed)
     stepCount = Property(int, lambda s: len(s._plan), notify=changed)
     stepKind = Property(str, lambda s: s._step_kind(), notify=changed)
-    hasStructurePackage = Property(bool, lambda s: s._detect_structure(), notify=changed)
-    hasRoutePackage = Property(bool, lambda s: s._detect_route(), notify=changed)
+    isLastStep = Property(bool, lambda s: s._is_last_step(), notify=changed)
+    hasStructurePackage = Property(bool, lambda s: s._has_structure, notify=changed)
+    hasRoutePackage = Property(bool, lambda s: s._has_route, notify=changed)
     routePrompted = Property(bool, lambda s: s._route_prompted, notify=changed)
-    canDismiss = Property(bool, lambda s: s._step_kind() != "structure" or s._detect_structure(), notify=changed)
+    canDismiss = Property(bool, lambda s: s._step_kind() != "structure" or s._has_structure, notify=changed)
     resourceBusy = Property(bool, lambda s: bool(getattr(s.resources, "busy", False)), notify=changed)
     resourceMessage = Property(str, lambda s: str(getattr(s.resources, "message", "") or ""), notify=changed)
     message = Property(str, lambda s: s._message or s.settings.message if s._pending else s._message, notify=changed)
@@ -122,12 +153,15 @@ class OnboardingService(QObject):
     trial = Property("QVariantMap", _snapshot, notify=changed)
 
     def _resources_updated(self):
+        prev_structure, prev_route = self._has_structure, self._has_route
+        self._refresh_resource_presence()
         if not self._active:
             return
+        self._sync_plan_preserving_current()
         kind = self._step_kind()
-        if kind == "structure" and self._detect_structure():
+        if kind == "structure" and self._has_structure and not prev_structure:
             self._message = ""
-        elif kind == "route" and self._detect_route():
+        elif kind == "route" and self._has_route and not prev_route:
             self._message = ""
             self._route_prompted = False
         self.changed.emit()
@@ -136,6 +170,7 @@ class OnboardingService(QObject):
     def open(self):
         if self.coordinator.closing or self.coordinator._closed:
             return
+        self._refresh_resource_presence()
         self._plan = self._build_plan()
         self._active, self._step, self._message = True, 1, ""
         self._route_prompted = False
@@ -143,7 +178,11 @@ class OnboardingService(QObject):
 
     @Slot()
     def dismiss(self):
-        if not self.coordinator.closing and self._step_kind() == "structure" and not self._detect_structure():
+        if not self.coordinator.closing and not self._has_structure:
+            if self._step_kind() != "structure":
+                self._sync_plan_preserving_current()
+                if "structure" in self._plan:
+                    self._step = self._plan.index("structure") + 1
             self._message = "尚未检测到基础结构包，请先导入结构包再开始使用。"
             self.changed.emit()
             return
@@ -179,13 +218,27 @@ class OnboardingService(QObject):
         if hasattr(self.coordinator, "pageRequested"):
             self.coordinator.pageRequested.emit("plaza")
 
+    def _finish_onboarding(self):
+        persisted = self.settings.persistedValues
+        self._pending = "finish"
+        if persisted.get("onboardingCompleted") is True:
+            self._pending = ""
+            self._active = False
+        elif not (self.settings.setValue("onboardingCompleted", True)
+                  and self.settings.saveFields(["onboardingCompleted"])):
+            self._pending = ""
+            self._message = self.settings.message
+
     @Slot()
     def skipRouteStep(self):
         if not self._active or self._step_kind() != "route" or self.coordinator.closing:
             return
-        self._step += 1
         self._message = ""
         self._route_prompted = False
+        if self._is_last_step():
+            self._finish_onboarding()
+        else:
+            self._step += 1
         self.changed.emit()
 
     def _closing_changed(self):
@@ -241,8 +294,10 @@ class OnboardingService(QObject):
         if kind == "structure":
             if getattr(self.resources, "busy", False):
                 self._message = "正在导入结构包，请稍候…"
-            elif not self._detect_structure():
+            elif not self._has_structure:
                 self._message = "尚未检测到基础结构包，请先点击“导入结构包”导入后再继续。"
+            elif self._is_last_step():
+                self._finish_onboarding()
             else:
                 self._step += 1
                 self._message = ""
@@ -251,9 +306,11 @@ class OnboardingService(QObject):
         if kind == "route":
             if getattr(self.resources, "busy", False):
                 self._message = "正在导入路线包，请稍候…"
-            elif not self._detect_route():
+            elif not self._has_route:
                 self._route_prompted = True
                 self._message = "尚未导入路线包，建议点击“前往路线广场”挑选路线，或导入本地路线包。"
+            elif self._is_last_step():
+                self._finish_onboarding()
             else:
                 self._step += 1
                 self._message = ""
@@ -285,15 +342,11 @@ class OnboardingService(QObject):
             self._message = ""
         elif not self._snapshot()["canFinish"]:
             self._message = "请用已确认的控件键显示一次，再隐藏一次；鼠标兜底会单独记录。"
+        elif not self._is_last_step():
+            self._step += 1
+            self._message = ""
         else:
-            self._pending = "finish"
-            if persisted.get("onboardingCompleted") is True:
-                self._pending = ""
-                self.dismiss()
-            elif not (self.settings.setValue("onboardingCompleted", True)
-                      and self.settings.saveFields(["onboardingCompleted"])):
-                self._pending = ""
-                self._message = self.settings.message
+            self._finish_onboarding()
         self.changed.emit()
 
     def _saved(self):
@@ -306,5 +359,6 @@ class OnboardingService(QObject):
         elif pending == "bindings":
             self._message = "快捷键已保存，请用新的控件键重新显示、隐藏各一次。"
         elif pending == "finish" and self.settings.persistedValues.get("onboardingCompleted") is True:
-            self.dismiss()
+            self.settings.cancelShortcutCapture()
+            self._active = False
         self.changed.emit()

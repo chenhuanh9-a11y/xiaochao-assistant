@@ -38,9 +38,10 @@ Popup {
     function advanceText() {
         if (settingsService.busy) return "正在保存…"
         if (onboardingService.resourceBusy) return "正在导入…"
-        if (onboardingService.stepKind === "structure") return "下一步"
-        if (onboardingService.stepKind === "route") return onboardingService.hasRoutePackage ? "下一步" : "检查路线包"
         if (onboardingService.stepKind === "hotkey") return "下一步：试用控件"
+        if (onboardingService.stepKind === "controls") return onboardingService.isLastStep ? "完成，进入页面" : "下一步"
+        if (onboardingService.stepKind === "structure") return onboardingService.isLastStep ? "完成，进入页面" : "下一步"
+        if (onboardingService.stepKind === "route") return onboardingService.hasRoutePackage ? "完成，进入页面" : "检查路线包"
         return "完成，进入页面"
     }
     FileDialog {

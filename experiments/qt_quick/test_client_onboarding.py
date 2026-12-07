@@ -136,7 +136,7 @@ class OnboardingTests(unittest.TestCase):
         self.assertEqual(cleanup_stderr.getvalue(), "")
         self.assertEqual(warnings, [])
 
-    def test_smart_onboarding_requires_structure_and_guides_route_plaza(self):
+    def test_smart_onboarding_hotkey_first_then_structure_and_route_plaza(self):
         resources = Fake()
         resources.busy = False
         resources.message = ""
@@ -149,9 +149,16 @@ class OnboardingTests(unittest.TestCase):
                                     coordinator=self.coordinator, resources=resources)
         self.assertTrue(service.active)
         self.assertEqual(service.stepCount, 4)
+        self.assertEqual(service.stepKind, "hotkey")
+        # Step 1 -> Step 2 (controls)
+        service.advance()
+        self.assertEqual(service.stepKind, "controls")
+        self.assertFalse(service.isLastStep)
+        self.toggle("keyboard"); self.toggle("keyboard")
+        # Step 2 -> Step 3 (mandatory structure)
+        service.advance()
         self.assertEqual(service.stepKind, "structure")
         self.assertFalse(service.canDismiss)
-        # Cannot dismiss or advance while structure package is missing
         service.dismiss()
         self.assertTrue(service.active)
         service.advance()
@@ -165,32 +172,40 @@ class OnboardingTests(unittest.TestCase):
         self.assertTrue(service.canDismiss)
         service.advance()
         self.assertEqual(service.stepKind, "route")
+        self.assertTrue(service.isLastStep)
         # Advancing without route package prompts Route Plaza guidance
         service.advance()
         self.assertEqual(service.stepKind, "route")
         self.assertTrue(service.routePrompted)
         self.assertIn("路线广场", service.message)
-        # Skipping route moves to hotkey
-        service.skipRouteStep()
-        self.assertEqual(service.stepKind, "hotkey")
-        # Going back and clicking openRoutePlaza jumps to plaza and closes popup
-        service.back()
-        self.assertEqual(service.stepKind, "route")
+        # Clicking openRoutePlaza jumps to plaza and closes popup
         service.openRoutePlaza()
         self.assertFalse(service.active)
         self.assertEqual(pages, ["plaza"])
 
-    def test_smart_onboarding_skips_existing_structure_and_route(self):
+    def test_smart_onboarding_fast_catalog_detection_and_background_skip(self):
+        class CatalogSnap:
+            contexts = {"s0:nightmare": {"recognitionBase": object(), "controls": object()}}
+            displays = ()
+        class FastResolver:
+            def snapshot(self):
+                return CatalogSnap()
         resources = Fake()
         resources.busy = False
         resources.message = ""
-        resources._rows = [
-            dict(status="ok", components=[dict(type="recognition-base")]),
-            dict(status="ok", components=[dict(type="display")]),
-        ]
+        resources._rows = []
         service = OnboardingService(settings=self.settings, windows=self.windows,
-                                    coordinator=self.coordinator, resources=resources)
-        self.assertTrue(service.active)
+                                    coordinator=self.coordinator, resources=resources,
+                                    resource_resolver=FastResolver())
+        # Instant catalog.json recognitionBase detection skips structure right away
+        self.assertTrue(service.hasStructurePackage)
+        self.assertFalse(service.hasRoutePackage)
+        self.assertEqual(service.stepCount, 3)
+        self.assertEqual(service.stepKind, "hotkey")
+        # Background inventory finishes while user is on hotkey -> route also skipped dynamically
+        resources._rows = [dict(status="ok", components=[dict(type="display")])]
+        resources.resourcesChanged.emit()
+        self.assertTrue(service.hasRoutePackage)
         self.assertEqual(service.stepCount, 2)
         self.assertEqual(service.stepKind, "hotkey")
 
