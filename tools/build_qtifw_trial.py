@@ -306,6 +306,7 @@ def main():
     (meta / "component.js").write_text(component_script.replace("__PROGRAM_COPIES__", json.dumps(program_copies)), encoding="utf-8")
     shutil.copy2(scripts / "install-location.ui", meta / "install-location.ui")
     shutil.copy2(scripts / "existing-update.ui", meta / "existing-update.ui")
+    shutil.copy2(scripts / "maintenance-repair.ui", meta / "maintenance-repair.ui")
     if args.release:
         for path in (config / "controller.js", meta / "component.js", meta / "install-location.ui"):
             text = path.read_text(encoding="utf-8").replace("星图试用版", "星图").replace("星图（试用版）", "星图")
@@ -320,6 +321,7 @@ def main():
     interfaces = ET.SubElement(package_tree.getroot(), "UserInterfaces")
     ET.SubElement(interfaces, "UserInterface").text = "install-location.ui"
     ET.SubElement(interfaces, "UserInterface").text = "existing-update.ui"
+    ET.SubElement(interfaces, "UserInterface").text = "maintenance-repair.ui"
     ET.indent(package_tree)
     package_tree.write(meta / "package.xml", encoding="utf-8", xml_declaration=True)
     data_meta = output / "packages" / DATA_PACKAGE / "meta"

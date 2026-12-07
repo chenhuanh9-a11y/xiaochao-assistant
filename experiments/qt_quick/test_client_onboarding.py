@@ -21,6 +21,8 @@ from client_onboarding import OnboardingService
 class Fake(QObject):
     changed = Signal()
     controlVisibilityChanged = Signal(bool, str)
+    pageRequested = Signal(str)
+    resourcesChanged = Signal()
 
 
 class OnboardingTests(unittest.TestCase):
@@ -133,6 +135,71 @@ class OnboardingTests(unittest.TestCase):
         self.assertEqual(destroyed, [True])
         self.assertEqual(cleanup_stderr.getvalue(), "")
         self.assertEqual(warnings, [])
+
+    def test_smart_onboarding_requires_structure_and_guides_route_plaza(self):
+        resources = Fake()
+        resources.busy = False
+        resources.message = ""
+        resources._rows = []
+        imported = []
+        resources.importArchive = lambda url: imported.append(url)
+        pages = []
+        self.coordinator.pageRequested.connect(pages.append)
+        service = OnboardingService(settings=self.settings, windows=self.windows,
+                                    coordinator=self.coordinator, resources=resources)
+        self.assertTrue(service.active)
+        self.assertEqual(service.stepCount, 4)
+        self.assertEqual(service.stepKind, "structure")
+        self.assertFalse(service.canDismiss)
+        # Cannot dismiss or advance while structure package is missing
+        service.dismiss()
+        self.assertTrue(service.active)
+        service.advance()
+        self.assertEqual(service.stepKind, "structure")
+        # Import structure package -> unlocks next step
+        service.importStructurePackage("file:///D:/s0-base.xingtu-map")
+        self.assertEqual(imported, ["file:///D:/s0-base.xingtu-map"])
+        resources._rows = [dict(status="ok", components=[dict(type="recognition-base")])]
+        resources.resourcesChanged.emit()
+        self.assertTrue(service.hasStructurePackage)
+        self.assertTrue(service.canDismiss)
+        service.advance()
+        self.assertEqual(service.stepKind, "route")
+        # Advancing without route package prompts Route Plaza guidance
+        service.advance()
+        self.assertEqual(service.stepKind, "route")
+        self.assertTrue(service.routePrompted)
+        self.assertIn("路线广场", service.message)
+        # Skipping route moves to hotkey
+        service.skipRouteStep()
+        self.assertEqual(service.stepKind, "hotkey")
+        # Going back and clicking openRoutePlaza jumps to plaza and closes popup
+        service.back()
+        self.assertEqual(service.stepKind, "route")
+        service.openRoutePlaza()
+        self.assertFalse(service.active)
+        self.assertEqual(pages, ["plaza"])
+
+    def test_smart_onboarding_skips_existing_structure_and_route(self):
+        resources = Fake()
+        resources.busy = False
+        resources.message = ""
+        resources._rows = [
+            dict(status="ok", components=[dict(type="recognition-base")]),
+            dict(status="ok", components=[dict(type="display")]),
+        ]
+        service = OnboardingService(settings=self.settings, windows=self.windows,
+                                    coordinator=self.coordinator, resources=resources)
+        self.assertTrue(service.active)
+        self.assertEqual(service.stepCount, 2)
+        self.assertEqual(service.stepKind, "hotkey")
+
+    def test_upgrade_install_skips_startup_onboarding_popup(self):
+        service = OnboardingService(settings=self.settings, windows=self.windows,
+                                    coordinator=self.coordinator, is_upgrade=True)
+        self.assertFalse(service.active)
+        service.open()
+        self.assertTrue(service.active)
 
 
 if __name__ == "__main__":

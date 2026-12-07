@@ -8,6 +8,10 @@
     <property name="text"><string>可以直接使用推荐位置，或点“浏览”选择其他磁盘和文件夹。</string></property>
     <property name="wordWrap"><bool>true</bool></property>
    </widget></item>
+   <item><layout class="QHBoxLayout" name="RepairActionRow">
+    <item><widget class="QPushButton" name="CleanRegistrationsButton"><property name="text"><string>清理旧登记并继续</string></property></widget></item>
+    <item><spacer name="RepairActionSpacer"><property name="orientation"><enum>Qt::Horizontal</enum></property><property name="sizeHint" stdset="0"><size><width>40</width><height>20</height></size></property></spacer></item>
+   </layout></item>
    <item><widget class="QLabel" name="PathLabel">
     <property name="text"><string>安装到：</string></property>
     <property name="buddy"><cstring>InstallPath</cstring></property>

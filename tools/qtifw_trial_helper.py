@@ -335,7 +335,7 @@ def receipt(policy, target, name, value):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("discover-installation", "hold-setup-instance", "close-background-start", "close-background-run", "bootstrap-check", "bootstrap-start", "bootstrap-status", "bootstrap-run", "check-target", "prepare", "verify-program", "verify", "disable-watcher", "inspect-data", "hold-uninstall", "select-data", "undo-data", "noop", "data", "pause", "fail"))
+    parser.add_argument("action", choices=("discover-installation", "cleanup-registrations", "repair-registrations", "hold-setup-instance", "close-background-start", "close-background-run", "bootstrap-check", "bootstrap-start", "bootstrap-status", "bootstrap-run", "check-target", "prepare", "verify-program", "verify", "disable-watcher", "inspect-data", "hold-uninstall", "select-data", "undo-data", "noop", "data", "pause", "fail"))
     parser.add_argument("target", type=Path, nargs="?")
     parser.add_argument("choice", nargs="?", default="keep")
     parser.add_argument("operation", nargs="?", default="none", choices=("none", "purge"))
@@ -346,8 +346,10 @@ def main():
     parser.add_argument("--process-id", type=int)
     parser.add_argument("--process-created")
     parser.add_argument("--force", action="store_true")
+    parser.add_argument("--keep-guid", default="")
+    parser.add_argument("--keep-hive", default="")
     args = parser.parse_args()
-    if args.action != "discover-installation" and args.target is None:
+    if args.action not in {"discover-installation", "repair-registrations"} and args.target is None:
         parser.error("target is required for this action")
     policy = json.loads(Path(__file__).with_name("qtifw-trial-policy.json").read_text(encoding="utf-8"))
     try:
@@ -366,6 +368,17 @@ def main():
         if args.action == "discover-installation":
             from qtifw_installation import discover
             print(json.dumps(discover(policy), ensure_ascii=True))
+            return 0
+        if args.action == "cleanup-registrations":
+            from qtifw_installation import cleanup_registrations
+            result = cleanup_registrations(args.target, keep_guid=args.keep_guid or None,
+                                           keep_hive=args.keep_hive or None)
+            print(json.dumps(result, ensure_ascii=True))
+            return 0
+        if args.action == "repair-registrations":
+            from qtifw_installation import repair_registrations
+            result = repair_registrations(target=args.target)
+            print(json.dumps(result, ensure_ascii=True))
             return 0
         if args.action in {"bootstrap-start", "bootstrap-status", "close-background-start"}:
             from qtifw_update_job import start, status

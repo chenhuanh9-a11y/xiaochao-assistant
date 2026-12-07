@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ui version="4.0">
+ <class>MaintenanceRepair</class>
+ <widget class="QWidget" name="MaintenanceRepair">
+  <layout class="QVBoxLayout" name="RepairLayout">
+   <item><widget class="QLabel" name="RepairHint">
+    <property name="text"><string>如果系统里残留了旧版本的重复安装登记导致新安装包无法自动升级，可先点下方按钮一键清理，无需卸载软件。</string></property>
+    <property name="wordWrap"><bool>true</bool></property>
+   </widget></item>
+   <item><layout class="QHBoxLayout" name="RepairRow">
+    <item><widget class="QPushButton" name="RepairRegistrationsButton"><property name="text"><string>修复安装登记</string></property></widget></item>
+    <item><spacer name="RepairSpacer"><property name="orientation"><enum>Qt::Horizontal</enum></property><property name="sizeHint" stdset="0"><size><width>40</width><height>20</height></size></property></spacer></item>
+   </layout></item>
+   <item><widget class="QLabel" name="RepairStatus">
+    <property name="text"><string/></property>
+    <property name="wordWrap"><bool>true</bool></property>
+   </widget></item>
+  </layout>
+ </widget>
+ <resources/>
+ <connections/>
+</ui>

@@ -206,6 +206,8 @@ class QtClient:
         self.resources.resourcesChanged.connect(self.route_choices.refresh)
         self.resources.resourcesChanged.connect(self._schedule_resource_preparation)
         self.resources.resourcesChanged.connect(self._custom_refresh_timer.start)
+        if hasattr(self.resources, "baseActivated"):
+            self.resources.baseActivated.connect(self._apply_default_rendered_display)
         self.settings.changed.connect(self._sync_work_context_to_views)
         self._last_work_context = None
         self._sync_work_context_to_views()
@@ -235,8 +237,22 @@ class QtClient:
         self.coordinator.lifecycleEvent.connect(self.lifecycle.record_event)
         self.feedback = UiFeedback(settings=self.settings, windows=self.windows, session=self.session,
             coordinator=self.coordinator, enabled=not bool(probe_output))
-        self.onboarding = OnboardingService(settings=self.settings, windows=self.windows,
-            coordinator=self.coordinator, startup_enabled=not bool(probe_output))
+        upgraded_install = False
+        try:
+            install_root = self.sandbox.parent
+            if install_root.is_dir():
+                upgraded_install = any(
+                    (child / "upgrade-result.json").is_file()
+                    for child in install_root.iterdir()
+                    if child.is_dir() and child.name.startswith("qtifw-upgrade-")
+                )
+        except OSError:
+            upgraded_install = False
+        self.onboarding = OnboardingService(
+            settings=self.settings, windows=self.windows, coordinator=self.coordinator,
+            resources=self.resources, resource_resolver=self.resource_resolver,
+            custom_galleries=self.custom_galleries,
+            startup_enabled=not bool(probe_output), is_upgrade=upgraded_install)
         self.chest_auto_tap = ChestAutoTapService(self.paths, self.coordinator, self.input, self.settings)
         self._recovery_process = None
         self._recovery_request = None
@@ -477,6 +493,59 @@ class QtClient:
         if force or context != self._route_preferences_context:
             self._route_preferences_context = context
             self.settings.refreshRoutePreferences(self.runtime)
+
+    def _apply_default_rendered_display(self, contexts):
+        """Enable rendered base map by default after importing a structure package."""
+        if self._closed or self.coordinator.closing or self.settings.busy or not contexts:
+            return
+        values = self.settings.persistedValues
+        choices = dict(values.get("contextRouteProfiles", {}))
+        legacy = dict(values.get("modeRouteProfiles", {}))
+        active_displays = {}
+        if self.resource_resolver is not None:
+            try:
+                snap = self.resource_resolver.snapshot()
+                for ref in getattr(snap, "displays", ()) or ():
+                    ctx = getattr(ref, "context", None)
+                    pid = getattr(ref, "component_id", None) or getattr(ref, "package_id", None)
+                    if ctx and pid:
+                        active_displays.setdefault(ctx, set()).add(pid)
+            except (OSError, ValueError, RuntimeError):
+                pass
+        changed_fields = []
+        updated_contexts = False
+        updated_legacy = False
+        updated_route = False
+        current_mode = values.get("gameMode", "nightmare")
+        for ctx in contexts:
+            if not isinstance(ctx, str) or ":" not in ctx:
+                continue
+            season, mode = ctx.split(":", 1)
+            try:
+                current = selected_profile(values, mode, season)
+            except ValueError:
+                continue
+            if current == "shared-structure" or str(current).startswith("custom:"):
+                continue
+            if current and current in active_displays.get(ctx, ()):
+                continue
+            choices[ctx] = "shared-structure"
+            updated_contexts = True
+            if season == "s0":
+                legacy[mode] = "shared-structure"
+                updated_legacy = True
+                if mode == current_mode:
+                    updated_route = True
+        if not updated_contexts:
+            return
+        if self.settings.setValue("contextRouteProfiles", choices):
+            changed_fields.append("contextRouteProfiles")
+        if updated_legacy and self.settings.setValue("modeRouteProfiles", legacy):
+            changed_fields.append("modeRouteProfiles")
+        if updated_route and self.settings.setValue("routeProfileId", "shared-structure"):
+            changed_fields.append("routeProfileId")
+        if changed_fields:
+            self.settings.saveFields(changed_fields)
 
     def _launch_recovery(self, action, plan):
         """Worker-side handoff: launch first, then service requests normal close."""

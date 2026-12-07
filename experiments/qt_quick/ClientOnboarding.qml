@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls.Basic
+import QtQuick.Dialogs
 import QtQuick.Layouts
 
 Popup {
@@ -18,6 +19,42 @@ Popup {
     function record(target) {
         if (settingsService.beginShortcutCapture(target)) recorder.forceActiveFocus()
     }
+    function stepTitle() {
+        var prefix = onboardingService.step + " / " + onboardingService.stepCount + "  "
+        if (onboardingService.stepKind === "structure") return prefix + "导入基础结构包（必需）"
+        if (onboardingService.stepKind === "route") return prefix + "导入路线包或前往路线广场"
+        if (onboardingService.stepKind === "hotkey") return prefix + "游戏地图键"
+        return prefix + "试用游戏控件"
+    }
+    function stepDescription() {
+        if (onboardingService.stepKind === "structure")
+            return "星图需要先导入基础结构包才能识别地图与楼层。导入后会自动启用默认渲染底图。"
+        if (onboardingService.stepKind === "route")
+            return "您可以导入本地路线包，或直接前往“路线广场”挑选热门路线。未导入路线包时将默认使用渲染底图。"
+        if (onboardingService.stepKind === "hotkey")
+            return "点“修改”，按下和游戏开图相同的键，再点“保存并生效”。不改键可以直接下一步。"
+        return "按上面的控件键，或点“点击显示控件”“点击隐藏控件”，把控件显示一次再隐藏一次。"
+    }
+    function advanceText() {
+        if (settingsService.busy) return "正在保存…"
+        if (onboardingService.resourceBusy) return "正在导入…"
+        if (onboardingService.stepKind === "structure") return "下一步"
+        if (onboardingService.stepKind === "route") return onboardingService.hasRoutePackage ? "下一步" : "检查路线包"
+        if (onboardingService.stepKind === "hotkey") return "下一步：试用控件"
+        return "完成，进入页面"
+    }
+    FileDialog {
+        id: structureDialog
+        title: "选择基础结构包"
+        nameFilters: ["星图结构包 (*.xingtu-map *.xingtu-base *.zip)", "全部文件 (*)"]
+        onAccepted: onboardingService.importStructurePackage(selectedFile.toString())
+    }
+    FileDialog {
+        id: routeDialog
+        title: "选择路线包"
+        nameFilters: ["星图路线包 (*.xingtu-route *.xingtu-map *.zip)", "全部文件 (*)"]
+        onAccepted: onboardingService.importRoutePackage(selectedFile.toString())
+    }
     component Note: Label {
         Layout.fillWidth: true; wrapMode: Text.WordWrap
         color: "#526785"; font.pixelSize: 13
@@ -28,17 +65,70 @@ Popup {
         ColumnLayout {
             id: content
             width: parent.width; spacing: 16
-            Label { text: "准备快捷键"; color: "#142b4b"; font.pixelSize: 22; font.bold: true }
-            Note { text: "先核对地图键是否和游戏里打开地图的键一样，再把游戏控件显示、隐藏各一次。完整图解在帮助页的“使用教程”。" }
-            Label { text: onboardingService.step === 1 ? "1 / 2  游戏地图键" : "2 / 2  试用游戏控件"; color: "#183a73"; font.pixelSize: 16; font.bold: true }
-            Note { text: onboardingService.step === 1 ? "点“修改”，按下和游戏开图相同的键，再点“保存并生效”。不改键可以直接下一步。" : "按上面的控件键，或点“点击显示控件”“点击隐藏控件”，把控件显示一次再隐藏一次。" }
-            RowLayout {
-                Layout.fillWidth: true
-                Label { Layout.fillWidth: true; text: onboardingService.step === 1 ? (settingsService.persistedValues.hotkey || "未绑定") : (settingsService.persistedValues.actionHotkeys[0] || "未绑定"); font.pixelSize: 20; color: "#183a73" }
-                AppButton { objectName: "onboardingRecord"; text: "修改"; enabled: !settingsService.busy; onClicked: root.record(onboardingService.step === 1 ? "hotkey" : "toggle-panel") }
+            Label { text: onboardingService.stepKind === "structure" || onboardingService.stepKind === "route" ? "首次使用引导" : "准备快捷键"; color: "#142b4b"; font.pixelSize: 22; font.bold: true }
+            Note { text: onboardingService.stepKind === "structure" || onboardingService.stepKind === "route" ? "按顺序完成资源导入与快捷键核对，马上就能开始跑图。完整图解在帮助页的“使用教程”。" : "先核对地图键是否和游戏里打开地图的键一样，再把游戏控件显示、隐藏各一次。完整图解在帮助页的“使用教程”。" }
+            Label { text: root.stepTitle(); color: "#183a73"; font.pixelSize: 16; font.bold: true }
+            Note { text: root.stepDescription() }
+            ColumnLayout {
+                visible: onboardingService.stepKind === "structure"
+                Layout.fillWidth: true; spacing: 10
+                Note {
+                    text: onboardingService.hasStructurePackage ? "✓ 已检测到基础结构包，已默认开启渲染底图。" : "当前尚未检测到基础结构包，请先导入结构包文件。"
+                    color: onboardingService.hasStructurePackage ? "#1a7f4b" : "#183a73"
+                }
+                RowLayout {
+                    spacing: 10
+                    AppButton {
+                        objectName: "onboardingImportStructure"
+                        primary: !onboardingService.hasStructurePackage
+                        text: onboardingService.resourceBusy ? "正在导入…" : "导入结构包…"
+                        enabled: !onboardingService.resourceBusy
+                        onClicked: structureDialog.open()
+                    }
+                }
+                Note { visible: onboardingService.resourceMessage.length > 0; text: onboardingService.resourceMessage }
             }
             ColumnLayout {
-                visible: settingsService.shortcutRecording; Layout.fillWidth: true; spacing: 10
+                visible: onboardingService.stepKind === "route"
+                Layout.fillWidth: true; spacing: 10
+                Note {
+                    text: onboardingService.hasRoutePackage ? "✓ 已检测到路线包，可以继续下一步。" : "当前尚未导入路线包。点击“前往路线广场”可直接下载现成路线。"
+                    color: onboardingService.hasRoutePackage ? "#1a7f4b" : "#183a73"
+                }
+                Flow {
+                    Layout.fillWidth: true; spacing: 8
+                    AppButton {
+                        objectName: "onboardingOpenPlaza"
+                        primary: !onboardingService.hasRoutePackage
+                        text: "前往路线广场"
+                        enabled: !onboardingService.resourceBusy
+                        onClicked: onboardingService.openRoutePlaza()
+                    }
+                    AppButton {
+                        objectName: "onboardingImportRoute"
+                        text: onboardingService.resourceBusy ? "正在导入…" : "导入本地路线包…"
+                        enabled: !onboardingService.resourceBusy
+                        onClicked: routeDialog.open()
+                    }
+                    AppButton {
+                        objectName: "onboardingSkipRoute"
+                        visible: !onboardingService.hasRoutePackage
+                        text: "暂不导入，继续"
+                        enabled: !onboardingService.resourceBusy
+                        onClicked: onboardingService.skipRouteStep()
+                    }
+                }
+                Note { visible: onboardingService.resourceMessage.length > 0; text: onboardingService.resourceMessage }
+            }
+            RowLayout {
+                visible: onboardingService.stepKind === "hotkey" || onboardingService.stepKind === "controls"
+                Layout.fillWidth: true
+                Label { Layout.fillWidth: true; text: onboardingService.stepKind === "hotkey" ? (settingsService.persistedValues.hotkey || "未绑定") : (settingsService.persistedValues.actionHotkeys[0] || "未绑定"); font.pixelSize: 20; color: "#183a73" }
+                AppButton { objectName: "onboardingRecord"; text: "修改"; enabled: !settingsService.busy; onClicked: root.record(onboardingService.stepKind === "hotkey" ? "hotkey" : "toggle-panel") }
+            }
+            ColumnLayout {
+                visible: (onboardingService.stepKind === "hotkey" || onboardingService.stepKind === "controls") && settingsService.shortcutRecording
+                Layout.fillWidth: true; spacing: 10
                 FocusScope {
                     id: recorder
                     objectName: "onboardingRecorder"
@@ -70,7 +160,7 @@ Popup {
                 }
             }
             ColumnLayout {
-                visible: onboardingService.step === 2; Layout.fillWidth: true; spacing: 10
+                visible: onboardingService.stepKind === "controls"; Layout.fillWidth: true; spacing: 10
                 Note { text: onboardingService.trial.panelVisible ? "控件已显示" : "控件已隐藏" }
                 Note { text: "显示一次：" + (onboardingService.trial.shown ? "已完成" : "未完成") }
                 Note { text: "隐藏一次：" + (onboardingService.trial.hidden ? "已完成" : "未完成") }
@@ -82,9 +172,15 @@ Popup {
             Note { visible: text.length > 0; text: onboardingService.message; color: "#b8364a" }
             Flow {
                 Layout.fillWidth: true; spacing: 8
-                AppButton { text: "以后再说"; onClicked: onboardingService.dismiss() }
-                AppButton { visible: onboardingService.step === 2; text: "上一步"; enabled: !settingsService.busy; onClicked: onboardingService.back() }
-                AppButton { objectName: "onboardingAdvance"; primary: true; text: settingsService.busy ? "正在保存…" : onboardingService.step === 1 ? "下一步：试用控件" : "完成，进入页面"; enabled: !settingsService.busy; onClicked: onboardingService.advance() }
+                AppButton { visible: onboardingService.canDismiss; text: "以后再说"; onClicked: onboardingService.dismiss() }
+                AppButton { visible: onboardingService.step > 1; text: "上一步"; enabled: !settingsService.busy && !onboardingService.resourceBusy; onClicked: onboardingService.back() }
+                AppButton {
+                    objectName: "onboardingAdvance"
+                    primary: onboardingService.stepKind !== "route" || onboardingService.hasRoutePackage
+                    text: root.advanceText()
+                    enabled: !settingsService.busy && !onboardingService.resourceBusy && (onboardingService.stepKind !== "structure" || onboardingService.hasStructurePackage)
+                    onClicked: onboardingService.advance()
+                }
             }
         }
     }

@@ -38,10 +38,45 @@ class InstallationDiscoveryTests(unittest.TestCase):
         self.assertEqual(len(result["candidates"]), 1)
         self.assertEqual(result["mode"], "update")
 
-    def test_conflicting_guids_for_same_root_require_inspection(self):
-        result = discovery.discover(self.policy, rows=[self.row, dict(self.row, guid="{" + str(uuid.uuid4()) + "}")])
+    def test_duplicate_guids_for_same_valid_root_auto_merge_and_flag_stale(self):
+        old_guid = "{" + str(uuid.uuid4()) + "}"
+        stale = dict(self.row, guid=old_guid, DisplayVersion="1.1.0", InstallDate="20260101")
+        current = dict(self.row, InstallDate="20260201")
+        result = discovery.discover(self.policy, rows=[stale, current, dict(stale, view=32)])
+        self.assertEqual(result["mode"], "update")
+        self.assertEqual(result["guid"], current["guid"])
+        self.assertEqual(len(result["staleRegistrations"]), 1)
+        self.assertEqual(result["staleRegistrations"][0]["guid"], old_guid)
+        self.assertTrue(any(d["status"] == "stale-duplicate" for d in result["diagnostics"]))
+
+    def test_unverifiable_root_deduplicates_rejection_with_plain_chinese(self):
+        broken1 = dict(self.row, guid="{" + str(uuid.uuid4()) + "}", DisplayVersion="1.1.9", InstallDate="20260101")
+        broken2 = dict(self.row, guid="{" + str(uuid.uuid4()) + "}", DisplayVersion="1.1.10", InstallDate="20260102")
+        result = discovery.discover(self.policy, rows=[broken1, broken2, dict(broken1, view=32)])
         self.assertEqual(result["mode"], "select")
-        self.assertFalse(result["candidates"])
+        self.assertEqual(len(result["rejected"]), 1)
+        self.assertEqual(result["rejected"][0]["versions"], ["1.1.10", "1.1.9"])
+        self.assertNotIn("conflicting-install-registration", result["rejected"][0]["message"])
+
+    def test_cleanup_and_repair_registrations_remove_duplicates_and_missing(self):
+        stale_guid = "{" + str(uuid.uuid4()) + "}"
+        missing_guid = "{" + str(uuid.uuid4()) + "}"
+        missing_dir = self.target.with_name("missing-old-xingtu")
+        rows = [
+            dict(self.row, InstallDate="20260201"),
+            dict(self.row, guid=stale_guid, DisplayVersion="1.1.0", InstallDate="20260101"),
+            dict(self.row, guid=missing_guid, InstallLocation=str(missing_dir)),
+        ]
+        deleted = []
+        repaired = discovery.repair_registrations(rows=rows, delete_fn=lambda hive, guid: deleted.append((hive, guid)))
+        self.assertTrue(repaired["success"])
+        self.assertEqual({guid for _, guid in deleted}, {stale_guid, missing_guid})
+        self.assertEqual([k["guid"] for k in repaired["kept"]], [self.row["guid"]])
+        deleted.clear()
+        cleaned = discovery.cleanup_registrations(self.target, keep_guid=self.row["guid"], keep_hive="HKCU",
+                                                  rows=rows, delete_fn=lambda hive, guid: deleted.append((hive, guid)))
+        self.assertTrue(cleaned["success"])
+        self.assertEqual(deleted, [("HKCU", stale_guid)])
 
     def test_stale_missing_root_does_not_block_fresh_installation(self):
         stale = self.target.with_name("missing historical directory")

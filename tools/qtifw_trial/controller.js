@@ -137,6 +137,10 @@ function Controller() {
             if (found[1] !== 0) throw new Error("无法检查已有安装：" + (discovery.reason || "未知原因"));
         }
         installer.setValue("TrialInstallDiscovery", JSON.stringify(discovery));
+        if (discovery.diagnostics && discovery.diagnostics.length > 0)
+            console.log("TRIAL_DISCOVERY_DIAGNOSTICS: " + JSON.stringify(discovery.diagnostics));
+        if (discovery.staleRegistrations && discovery.staleRegistrations.length > 0)
+            console.log("TRIAL_DISCOVERY_STALE: " + JSON.stringify(discovery.staleRegistrations));
         if (discovery.mode === "update") {
             installer.setValue("TargetDir", discovery.target);
             installer.setValue("TrialNativeHandoff", "true");
@@ -182,7 +186,16 @@ function Controller() {
     });
     installer.installationFinished.connect(function() {
         if (upgradeInvocation) return; // Setup helper verifies metadata before adopting the new owner.
-        try { trialRun("verify"); }
+        try {
+            trialRun("verify");
+            var guid = installer.value("ProductUUID", "");
+            var hive = installer.value("AllUsers", "false") === "true" ? "HKLM" : "HKCU";
+            if (guid) {
+                var cleaned = installer.execute(installer.value("TrialHelper"),
+                    ["cleanup-registrations", installer.value("TargetDir"), "--keep-guid", guid, "--keep-hive", hive]);
+                console.log("TRIAL_CLEANUP_REGISTRATIONS: " + cleaned);
+            }
+        }
         catch (error) {
             installer.setValue("TrialVerificationFailed", "true");
             if (installer.status === QInstaller.Success) installer.setCanceled();
@@ -191,6 +204,15 @@ function Controller() {
     installer.uninstallationStarted.connect(function() {
         trialRun("select-data", installer.value("DataChoice", "keep"), "purge");
     });
+    if (installer.uninstallationFinished) {
+        installer.uninstallationFinished.connect(function() {
+            try {
+                var cleaned = installer.execute(installer.value("TrialHelper"),
+                    ["cleanup-registrations", installer.value("TargetDir")]);
+                console.log("TRIAL_UNINSTALL_CLEANUP_REGISTRATIONS: " + cleaned);
+            } catch (error) {}
+        });
+    }
 }
 
 Controller.prototype.IntroductionPageCallback = function() {

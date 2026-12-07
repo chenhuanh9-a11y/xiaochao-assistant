@@ -19,7 +19,7 @@ var console={log:function(){}};
 var calls=[], values={TargetDir:"E:/default", HomeDir:"C:/Users/fixture", InstallerFilePath:"E:/fixture/Setup.exe"};
 function signal(){return {connect:function(){}};}
 function label(){return {text:"",clicked:signal(),textChanged:signal()};}
-var location={InstallPath:label(), BrowseButton:label(), FinalPath:label(),LocationError:label(),LocationHelp:label()};
+var location={InstallPath:label(), BrowseButton:label(), FinalPath:label(),LocationError:label(),LocationHelp:label(),CleanRegistrationsButton:label()};
 var update={ExistingPath:label(),UpdateButton:label(),CloseButton:label(),CloseBackgroundButton:label(),UpdateStatus:label(),UpdatePollButton:label()};
 var pending=[],resultReady=false,resultBroken=false,jobRunning=true;
 var QInstaller={Introduction:0,TargetDirectory:1,ComponentSelection:2,LicenseCheck:3,StartMenuSelection:4,
@@ -294,6 +294,46 @@ class NativeUiTests(unittest.TestCase):
         self.assertTrue(value.toBool())
         self.assertIn(["custom", "ExistingUpdate", 5], self.value(engine, "calls"))
         self.assertFalse(any(row[0] == "execute" and row[1][0] == "bootstrap-run" for row in self.value(engine, "calls")))
+
+    def test_clean_registrations_button_shows_plain_chinese_and_repairs_into_update(self):
+        rejected = [dict(target="D:/星图", reason="conflicting-install-registration",
+                         message="该目录存在多条重复或冲突的安装登记", versions=["1.1.9", "1.1.12"],
+                         dates=["20260101", "20260201"], count=6)]
+        engine = self.scripts(dict(mode="select", reason="registered-installation-needs-inspection",
+                                   candidates=[], rejected=rejected))
+        help_text = self.value(engine, "location.LocationHelp.text")
+        self.assertNotIn("conflicting-install-registration", help_text)
+        self.assertIn("1.1.9 / 1.1.12", help_text)
+        self.assertTrue(self.value(engine, "location.CleanRegistrationsButton.visible"))
+        result = engine.evaluate('''
+            installer.execute = function(p, a) {
+                calls.push(["execute", a]);
+                if (a[0] === "repair-registrations") return [JSON.stringify({success: true, removed: [{guid:"{1}"}], kept: [{guid:"{2}"}]}), 0];
+                if (a[0] === "discover-installation") return [JSON.stringify({mode: "update", target: "D:/星图", candidates: [], rejected: []}), 0];
+                return ["{}", 0];
+            };
+            instance.cleanRegistrations();
+        ''')
+        self.assertFalse(result.isError(), result.toString())
+        self.assertEqual(self.value(engine, "values.TrialNativeHandoff"), "true")
+        self.assertEqual(self.value(engine, "values.TargetDir"), "D:/星图")
+        self.assertIn(["custom", "ExistingUpdate", 5], self.value(engine, "calls"))
+
+    def test_maintenance_repair_entry_repairs_registrations_without_uninstalling(self):
+        engine = self.scripts(dict(mode="fresh"))
+        result = engine.evaluate('''
+            var repairWidget = {RepairRegistrationsButton: label(), RepairStatus: label()};
+            gui.findChild = function(p, n) { return n === "MaintenanceRepair" ? repairWidget : {}; };
+            installer.execute = function(p, a) {
+                calls.push(["execute", a]);
+                if (a[0] === "repair-registrations") return [JSON.stringify({success: true, removed: [{guid:"{1}"}], kept: [{guid:"{2}"}]}), 0];
+                return ["{}", 0];
+            };
+            instance.repairMaintenanceRegistrations();
+            repairWidget.RepairStatus.text;
+        ''')
+        self.assertFalse(result.isError(), result.toString())
+        self.assertIn("清理了 1 条重复或失效登记", result.toString())
 
 
 if __name__ == "__main__":

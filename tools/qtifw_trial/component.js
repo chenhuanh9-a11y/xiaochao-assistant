@@ -1,6 +1,9 @@
 function Component() {
     if (installer.isInstaller() && !installer.isCommandLineInstance())
         component.loaded.connect(this, Component.prototype.installLocationLoaded);
+    else if (!installer.isInstaller() && !installer.isCommandLineInstance() &&
+            installer.value("TrialUpgradeActive", "false") !== "true")
+        component.loaded.connect(this, Component.prototype.maintenanceRepairLoaded);
 }
 
 function nativeUpdateResult(result) {
@@ -38,6 +41,26 @@ function locationProblem(result) {
     return "这个位置暂时无法用于安装。请选一个本机磁盘上的新文件夹，并确认有写入权限。";
 }
 
+function formatDiscoveryRejection(row) {
+    var parts = [installer.toNativeSeparators(row.target || "")];
+    var details = [];
+    if (row.versions && row.versions.length > 0) details.push("版本 " + row.versions.join(" / "));
+    if (row.dates && row.dates.length > 0) details.push("安装日期 " + row.dates.join(" / "));
+    if (row.count && row.count > 1) details.push("共 " + row.count + " 条登记");
+    var summary = row.message || "该目录的安装登记存在异常，建议清理旧登记后继续";
+    return parts[0] + (details.length > 0 ? "（" + details.join("，") + "）" : "") + "：" + summary;
+}
+
+function logRegistrationDiagnostics(prefix, discovery) {
+    if (!discovery) return;
+    if (discovery.diagnostics && discovery.diagnostics.length > 0)
+        console.log(prefix + "_DIAGNOSTICS: " + JSON.stringify(discovery.diagnostics));
+    if (discovery.staleRegistrations && discovery.staleRegistrations.length > 0)
+        console.log(prefix + "_STALE: " + JSON.stringify(discovery.staleRegistrations));
+    if (discovery.rejected && discovery.rejected.length > 0)
+        console.log(prefix + "_REJECTED: " + JSON.stringify(discovery.rejected));
+}
+
 Component.prototype.installLocationLoaded = function() {
     if (installer.value("TrialNativeHandoff", "false") === "true") {
         this.addExistingUpdate(QInstaller.TargetDirectory);
@@ -48,23 +71,90 @@ Component.prototype.installLocationLoaded = function() {
     var widget = gui.pageWidgetByObjectName("DynamicInstallLocation");
     widget.windowTitle = "选择安装位置";
     widget.InstallPath.text = installer.toNativeSeparators(installer.value("TargetDir"));
+    if (widget.CleanRegistrationsButton) {
+        widget.CleanRegistrationsButton.visible = false;
+        widget.CleanRegistrationsButton.clicked.connect(this, Component.prototype.cleanRegistrations);
+    }
     try {
         var discovery = JSON.parse(installer.value("TrialInstallDiscovery", "{}"));
+        logRegistrationDiagnostics("INSTALL_DISCOVERY", discovery);
         if (discovery.mode === "select") {
             var message = discovery.reason === "multiple-valid-installations" ?
                 "发现多个有效安装，请明确选择要更新的旧安装根目录，或使用新的空文件夹。" :
-                "已有安装登记需要检查，请明确选择安装位置。";
-            for (var n = 0; n < discovery.candidates.length; ++n)
-                message += "\n" + discovery.candidates[n].target;
-            for (var n = 0; n < discovery.rejected.length; ++n)
-                message += "\n" + discovery.rejected[n].target + "：" + discovery.rejected[n].reason;
+                "检测到异常或重复的旧版安装登记，可点击下方“清理旧登记并继续”，或手动选择安装位置。";
+            var candidates = discovery.candidates || [];
+            for (var n = 0; n < candidates.length; ++n) {
+                var c = candidates[n];
+                message += "\n" + installer.toNativeSeparators(c.target) + (c.version ? "（版本 " + c.version + "）" : "");
+            }
+            var rejected = discovery.rejected || [];
+            for (var n = 0; n < rejected.length; ++n)
+                message += "\n" + formatDiscoveryRejection(rejected[n]);
             widget.LocationHelp.text = message;
+            if (widget.CleanRegistrationsButton &&
+                    (rejected.length > 0 || (discovery.staleRegistrations && discovery.staleRegistrations.length > 0)))
+                widget.CleanRegistrationsButton.visible = true;
         }
     } catch (error) {}
     widget.BrowseButton.clicked.connect(this, Component.prototype.browseLocation);
     widget.InstallPath.textChanged.connect(this, Component.prototype.locationChanged);
     installer.setValidatorForCustomPage(component, "InstallLocation", "validateLocation");
     this.locationChanged(widget.InstallPath.text);
+};
+
+Component.prototype.cleanRegistrations = function() {
+    var widget = gui.pageWidgetByObjectName("DynamicInstallLocation");
+    var helper = installer.value("TrialHelper");
+    var repaired = installer.execute(helper, ["repair-registrations"]);
+    console.log("INSTALL_REPAIR_REGISTRATIONS: " + repaired);
+    var summary = {};
+    try { summary = JSON.parse(repaired[0]); } catch (error) {}
+    var removedCount = summary.removed ? summary.removed.length : 0;
+    var found = installer.execute(helper, ["discover-installation"]);
+    var discovery = {};
+    try { discovery = JSON.parse(found[0]); } catch (error) {}
+    logRegistrationDiagnostics("INSTALL_REDISCOVERY", discovery);
+    installer.setValue("TrialInstallDiscovery", JSON.stringify(discovery));
+    if (widget.CleanRegistrationsButton) widget.CleanRegistrationsButton.visible = false;
+    if (discovery.mode === "update" && discovery.target) {
+        installer.setValue("TargetDir", discovery.target);
+        installer.setValue("TrialNativeHandoff", "true");
+        installer.setValue("TrialHandoffTarget", discovery.target);
+        widget.InstallPath.text = installer.toNativeSeparators(discovery.target);
+        widget.LocationHelp.text = "已清理 " + removedCount + " 条旧登记，已识别到可升级的安装目录。";
+        this.addExistingUpdate(QInstaller.ReadyForInstallation);
+        gui.clickButton(buttons.NextButton, 0);
+        return;
+    }
+    widget.LocationHelp.text = removedCount > 0 ?
+        "已清理 " + removedCount + " 条旧安装登记。请确认下方安装位置后点击“下一步”继续。" :
+        "未发现可自动清理的多余登记。请确认下方安装位置，或选择一个新的空文件夹继续。";
+    widget.LocationError.text = "";
+};
+
+Component.prototype.maintenanceRepairLoaded = function() {
+    if (!installer.addWizardPageItem || !installer.addWizardPageItem(component, "MaintenanceRepair", QInstaller.ReadyForInstallation))
+        return;
+    var item = gui.findChild(gui, "MaintenanceRepair");
+    if (item && item.RepairRegistrationsButton)
+        item.RepairRegistrationsButton.clicked.connect(this, Component.prototype.repairMaintenanceRegistrations);
+};
+
+Component.prototype.repairMaintenanceRegistrations = function() {
+    var helper = installer.value("TrialHelper");
+    var result = installer.execute(helper, ["repair-registrations", installer.value("TargetDir")]);
+    console.log("MAINTENANCE_REPAIR_REGISTRATIONS: " + result);
+    var summary = {};
+    try { summary = JSON.parse(result[0]); } catch (error) {}
+    var removedCount = summary.removed ? summary.removed.length : 0;
+    var keptCount = summary.kept ? summary.kept.length : 0;
+    var text = result.length === 2 && result[1] === 0 ?
+        (removedCount > 0 ?
+            "已完成安装登记修复：清理了 " + removedCount + " 条重复或失效登记，保留 " + keptCount + " 条有效登记。现在可以直接运行新安装包升级。" :
+            "检查完成：当前安装登记正常，无需清理（共 " + keptCount + " 条有效登记）。") :
+        "修复安装登记未完成，请稍后重试或以管理员身份运行。";
+    var item = gui.findChild(gui, "MaintenanceRepair");
+    if (item && item.RepairStatus) item.RepairStatus.text = text;
 };
 
 Component.prototype.addExistingUpdate = function(beforePage) {
@@ -382,6 +472,11 @@ Component.prototype.createOperations = function() {
                 normal(location) !== normal(installer.value("TargetDir")))
             throw new Error("无法核对原安装的 Windows 版本登记，请保留现场并检查日志。");
         component.addOperation("GlobalConfig", registration, "DisplayVersion", installer.value("ProductVersion"));
+        var now = new Date();
+        var y = String(now.getFullYear());
+        var m = String(now.getMonth() + 1); if (m.length < 2) m = "0" + m;
+        var d = String(now.getDate()); if (d.length < 2) d = "0" + d;
+        component.addOperation("GlobalConfig", registration, "InstallDate", y + m + d);
     }
     if (fault === "after-extract")
         component.addOperation("Execute", "{0}", helper, "pause", "@TargetDir@");

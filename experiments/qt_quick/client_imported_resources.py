@@ -164,6 +164,7 @@ class ImportedResourceService(QObject):
     changed = Signal()
     inventoryChanged = Signal()
     resourcesChanged = Signal()
+    baseActivated = Signal(object)
     errorReported = Signal(object)
     importCompleted = Signal(str, str)
     availabilityChanged = Signal()
@@ -891,6 +892,8 @@ class ImportedResourceService(QObject):
                     self._message = '资源选择随后发生了变化，请重新核对当前版本。'
                 if not duplicate or value['retryPreparation']:
                     self.resourcesChanged.emit()
+                if not display:
+                    self.baseActivated.emit([f'{s}:{m}' for s, m in contexts])
                 self._finish_automatic_import(True)
         if error and kind == 'activate':
             self._finish_automatic_import(False)

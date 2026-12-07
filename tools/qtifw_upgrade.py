@@ -466,8 +466,37 @@ def _finish(policy, target, record):
     if pending(policy, target) != record:
         raise ValueError("upgrade-pending-changed-before-completion")
     _safe(target / "program" / PENDING).unlink()
+    _mark_upgraded_onboarding_complete(target)
+    _cleanup_post_upgrade_registrations(target)
     return dict(success=True, mode="update", target=str(target), backup=record["backup"],
                 programFiles=len(policy["files"]), userData="retained-in-place")
+
+
+def _mark_upgraded_onboarding_complete(target):
+    """Ensure overwrite/upgrade installs do not pop up the first-run onboarding guide."""
+    try:
+        settings_path = _safe(Path(target) / "program/work/ui-settings.json")
+        if settings_path.is_file():
+            data = json.loads(settings_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return
+        else:
+            data = {}
+        if data.get("onboardingCompleted") is True:
+            return
+        data["onboardingCompleted"] = True
+        _write(settings_path, data)
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def _cleanup_post_upgrade_registrations(target):
+    """Best-effort cleanup of redundant Uninstall registrations for this target after upgrade."""
+    try:
+        from qtifw_installation import repair_registrations
+        repair_registrations(target=target)
+    except (OSError, ValueError, ImportError):
+        pass
 
 
 def _ensure_boot_tools(boot: Path):
