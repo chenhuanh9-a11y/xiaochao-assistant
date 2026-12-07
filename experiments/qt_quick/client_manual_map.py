@@ -44,18 +44,25 @@ def manual_map_thumbnail_source(pack, item, mode: str = "nightmare", native=None
         display = getattr(native, "display_reference", None)
         return display(item.id, str(getattr(pack, "default_entry_floor", "-1"))) if callable(display) else None
     if mode == "difficult":
+        candidate = None
         if native is not None:
-            candidate = native.full_reference(item.id)
-        else:
+            full_ref = getattr(native, "full_reference", None)
+            display_ref = getattr(native, "display_reference", None)
+            if callable(full_ref):
+                candidate = full_ref(item.id)
+            elif callable(display_ref):
+                candidate = display_ref(item.id, str(getattr(pack, "default_entry_floor", "1")))
+        if candidate is None:
             metadata = getattr(pack, "metadata", None)
             source_root = getattr(pack, "source_root", None)
             relative = metadata.get(item.id, {}).get("manualReference") if isinstance(metadata, dict) else None
             candidate = Path(source_root) / relative if source_root is not None and relative else None
         try:
             path = Path(candidate) if candidate is not None else None
-            return path if path is not None and path.is_file() else None
+            if path is not None and path.is_file():
+                return path
         except (OSError, TypeError, ValueError):
-            return None
+            pass
     floors = (str(getattr(pack, "default_entry_floor", "1")), "1", "2", "B1")
     layers = getattr(item, "layers", None) or {}
     for floor in floors:

@@ -4124,7 +4124,10 @@ class LiveRuntime:
             map_id = str(item.id)
             if map_id in cached_thumbnails:
                 continue
-            path = manual_map_thumbnail_source(pack, item, mode, native)
+            try:
+                path = manual_map_thumbnail_source(pack, item, mode, native)
+            except Exception:
+                path = None
             if path is not None:
                 resolved[map_id] = str(path)
         if resolved:

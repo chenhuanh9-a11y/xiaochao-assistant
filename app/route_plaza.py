@@ -143,23 +143,42 @@ def parse_summary(row, *, scope_id="legacy-nightmare") -> PlazaRoute | None:
 def list_routes(query: str = "", *, api=call, scope_id="legacy-nightmare", sort="latest") -> list[PlazaRoute]:
     if sort not in ("latest", "likes", "comments"):
         raise AccountError("路线排序无效")
-    scopes = SCOPES.values() if scope_id is None else (SCOPES[scope_id],)
-    by_scenario = {}
-    for scope in scopes:
-        by_scenario.setdefault(scope.scenario, []).append(scope)
+    scopes = tuple(SCOPES.values()) if scope_id is None else (SCOPES[scope_id],)
     params = dict(content_kind=CONTENT_KIND, limit=100 if scope_id is None else 50, sort=sort)
-    if scope_id is not None:
-        params["mode"] = SCOPES[scope_id].mode
     if query := str(query or "").strip()[:80]:
         params["query"] = query
     routes = []
-    # The API defaults to S0 when scenario is omitted, even without a mode filter.
-    for scenario, scenario_scopes in by_scenario.items():
-        rows = api("GET", "/v1/community/map-galleries?" + urlencode(dict(params, scenario=scenario)))
+    seen = set()
+    first_error = None
+    succeeded = 0
+    # Query per scope (scenario + mode) so hard/nightmare modes each get their
+    # full limit and an unsupported future season (e.g. season-s2) cannot fail S0/S1.
+    for scope in scopes:
+        query_params = dict(params, scenario=scope.scenario, mode=scope.mode)
+        try:
+            rows = api("GET", "/v1/community/map-galleries?" + urlencode(query_params))
+        except AccountError as error:
+            if scope_id is not None:
+                raise
+            if first_error is None:
+                first_error = error
+            continue
         if not isinstance(rows, list):
-            raise AccountError("路线广场返回的内容无法识别")
-        routes.extend(route for row in rows for scope in scenario_scopes
-                      if (route := parse_summary(row, scope_id=scope.id)) is not None)
+            if scope_id is not None:
+                raise AccountError("路线广场返回的内容无法识别")
+            if first_error is None:
+                first_error = AccountError("路线广场返回的内容无法识别")
+            continue
+        succeeded += 1
+        for row in rows:
+            route = parse_summary(row, scope_id=scope.id)
+            if route is not None:
+                key = (route.scope.id, route.version_id)
+                if key not in seen:
+                    seen.add(key)
+                    routes.append(route)
+    if succeeded == 0 and first_error is not None:
+        raise first_error
     if scope_id is None:
         metric = {"likes": "like_count", "comments": "comment_count"}.get(sort, "")
         routes.sort(key=lambda route: (getattr(route, metric, 0), _updated_time(route.updated_at)), reverse=True)

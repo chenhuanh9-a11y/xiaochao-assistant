@@ -240,7 +240,14 @@ class QtClient:
         upgraded_install = False
         try:
             install_root = self.sandbox.parent
-            if install_root.is_dir():
+            recovery_root = install_root / "recovery-files"
+            if recovery_root.is_dir():
+                upgraded_install = any(
+                    (child / "upgrade-result.json").is_file()
+                    for child in recovery_root.iterdir()
+                    if child.is_dir()
+                )
+            if not upgraded_install and install_root.is_dir():
                 upgraded_install = any(
                     (child / "upgrade-result.json").is_file()
                     for child in install_root.iterdir()
@@ -505,11 +512,27 @@ class QtClient:
         if self.resource_resolver is not None:
             try:
                 snap = self.resource_resolver.snapshot()
-                for ref in getattr(snap, "displays", ()) or ():
-                    ctx = getattr(ref, "context", None)
-                    pid = getattr(ref, "component_id", None) or getattr(ref, "package_id", None)
-                    if ctx and pid:
-                        active_displays.setdefault(ctx, set()).add(pid)
+                for ctx in contexts:
+                    if not isinstance(ctx, str) or ":" not in ctx:
+                        continue
+                    s, m = ctx.split(":", 1)
+                    try:
+                        resolved = snap.resolve_context(s, m)
+                    except (OSError, ValueError, RuntimeError):
+                        continue
+                    for view in getattr(resolved, "displays", ()) or ():
+                        comp = getattr(view, "component", None) or {}
+                        ref = getattr(view, "component_ref", None)
+                        ids = {
+                            comp.get("profileId"),
+                            comp.get("authorId"),
+                            comp.get("componentId"),
+                            getattr(ref, "component_id", None),
+                            getattr(ref, "package_id", None),
+                        }
+                        for pid in ids:
+                            if isinstance(pid, str) and pid:
+                                active_displays.setdefault(ctx, set()).add(pid)
             except (OSError, ValueError, RuntimeError):
                 pass
         changed_fields = []

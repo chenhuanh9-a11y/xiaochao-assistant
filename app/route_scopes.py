@@ -46,9 +46,9 @@ SCOPES = {
         RouteScope("classic-hard", "lady-of-misfortune", "hard", "厄运之女 · 困难",
                    ("1", "2"), ("一楼", "二楼"), "classic-route-editor/catalog.json", max_maps=128, season_id="s0"),
         RouteScope("season-s1-hard", "phosphorescence", "hard", "磷光症 · 困难",
-                   ("-1", "-2", "-3"), ("B1", "B2", "B3"), "season-route-editor/catalog.json", max_maps=128, season_id="s1"),
+                   ("-1", "-2", "-3", "-4"), ("B1", "B2", "B3", "B4"), "season-route-editor/catalog.json", max_maps=128, season_id="s1"),
         RouteScope("season-s1-nightmare", "phosphorescence", "nightmare", "磷光症 · 噩梦",
-                   ("-1", "-2", "-3"), ("B1", "B2", "B3"), "season-route-editor/catalog.json", max_maps=128, season_id="s1"),
+                   ("-1", "-2", "-3", "-4"), ("B1", "B2", "B3", "B4"), "season-route-editor/catalog.json", max_maps=128, season_id="s1"),
     )
 }
 
@@ -96,7 +96,12 @@ def ensure_season_scope(
     """Ensure a RouteScope exists for any imported season + mode (including S2/S3+)."""
     sid = str(season_id or "").strip().lower()
     rmode = str(runtime_mode or "nightmare").strip().lower()
-    plaza_mode = "hard" if rmode in ("difficult", "hard") else "nightmare"
+    if rmode in ("difficult", "hard"):
+        plaza_mode = "hard"
+    elif rmode == "nightmare":
+        plaza_mode = "nightmare"
+    else:
+        raise ValueError(f"Unsupported runtime mode for route scope: {runtime_mode}")
     with _LOCK:
         for existing in SCOPES.values():
             if existing.season == sid and existing.runtime_mode == ("difficult" if plaza_mode == "hard" else "nightmare"):

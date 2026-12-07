@@ -299,7 +299,8 @@ def build_package(draft, gallery_id, maps, title, author, *, upload_identity=Non
     if draft.get("scenario", "lady-of-misfortune") != scope.scenario:
         raise AccountError("投稿场景与所选图库不一致")
     packages = [p for p in draft["packages"] if p.get("mode") == scope.mode]
-    if len(packages) > 1 or any(p.get("mode") != scope.mode for p in draft["packages"]):
+    draft_modes = [p.get("mode") for p in draft["packages"]]
+    if len(packages) > 1 or len(draft_modes) != len(set(draft_modes)) or any(m not in ("hard", "nightmare") for m in draft_modes):
         raise AccountError("服务器返回的投稿包模式重复或不一致")
     work = identity(draft["work_id"])
     # Java UUID.nameUUIDFromBytes: MD5 without a namespace prefix.

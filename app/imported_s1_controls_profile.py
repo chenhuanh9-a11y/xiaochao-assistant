@@ -106,14 +106,17 @@ def _context(key, value):
         expected = {floor.observed_value: floor.floor_id for floor in contract.floors}
         if len(floors) != len(expected) or actual != expected:
             _reject('floor-contract-mismatch')
+        expected_observed = contract.observed_values
     else:
-        contract = register_floor_contract(season, mode, ordered_defs, control_axis='vertical')
+        expected_observed = tuple(d.observed_value for d in ordered_defs)
     order = value['visualOrder']
     if (not isinstance(order, list) or any(type(item) is not int for item in order)
-            or len(order) != len(contract.floors)
-            or (season == 's1' and tuple(order) != contract.observed_values)
-            or set(order) != set(contract.observed_values)):
+            or len(order) != len(expected_observed)
+            or (season == 's1' and tuple(order) != expected_observed)
+            or set(order) != set(expected_observed)):
         _reject('visual-order-invalid')
+    if season not in ('s0', 's1'):
+        contract = register_floor_contract(season, mode, ordered_defs, control_axis='vertical')
     return ImportedS1ControlsContext(key, contract, tuple(order))
 
 

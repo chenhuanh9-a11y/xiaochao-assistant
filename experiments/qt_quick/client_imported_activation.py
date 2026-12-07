@@ -8,6 +8,8 @@ transaction.
 from contextlib import ExitStack
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+import json
+import os
 from pathlib import Path
 from threading import Event
 import uuid
@@ -340,12 +342,50 @@ def _cleanup_superseded_base_packages(root, snapshot, document, context_keys):
     for pkg_id, version in sorted(candidates):
         target = root / 'packages' / pkg_id / version
         try:
-            if target.is_dir() and not target.is_symlink():
-                shutil.rmtree(target)
-                removed.append(f'{pkg_id}/{version}')
-                parent = target.parent
-                if parent.is_dir() and not any(parent.iterdir()):
-                    parent.rmdir()
+            if not target.is_dir() or target.is_symlink():
+                continue
+            manifest_path = target / 'manifest.json'
+            owned_files = []
+            if manifest_path.is_file() and not manifest_path.is_symlink():
+                try:
+                    doc = json.loads(manifest_path.read_text(encoding='utf-8'))
+                    for comp in doc.get('components') or ():
+                        if not isinstance(comp, dict):
+                            continue
+                        for item in comp.get('files') or ():
+                            rel = item.get('path') if isinstance(item, dict) else None
+                            if isinstance(rel, str) and rel and not Path(rel).is_absolute():
+                                owned_files.append(rel)
+                except (OSError, ValueError, TypeError):
+                    continue
+            else:
+                continue
+            target_resolved = target.resolve()
+            for rel in owned_files:
+                fpath = target / rel
+                try:
+                    if fpath.is_symlink():
+                        continue
+                    if fpath.is_file() and fpath.resolve().is_relative_to(target_resolved):
+                        fpath.unlink()
+                except OSError:
+                    pass
+            try:
+                manifest_path.unlink()
+            except OSError:
+                pass
+            # Remove only empty directories bottom-up; preserve any user-added files.
+            for dirpath, _, _ in os.walk(target, topdown=False):
+                dp = Path(dirpath)
+                try:
+                    if dp.is_dir() and not dp.is_symlink() and not any(dp.iterdir()):
+                        dp.rmdir()
+                except OSError:
+                    pass
+            removed.append(f'{pkg_id}/{version}')
+            parent = target.parent
+            if parent.is_dir() and not any(parent.iterdir()):
+                parent.rmdir()
         except OSError:
             pass
     return removed

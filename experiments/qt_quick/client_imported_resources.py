@@ -892,7 +892,7 @@ class ImportedResourceService(QObject):
                     self._message = '资源选择随后发生了变化，请重新核对当前版本。'
                 if not duplicate or value['retryPreparation']:
                     self.resourcesChanged.emit()
-                if not display:
+                if not display and not duplicate:
                     self.baseActivated.emit([f'{s}:{m}' for s, m in contexts])
                 self._finish_automatic_import(True)
         if error and kind == 'activate':

@@ -156,11 +156,13 @@ def _delete_registry_key(hive_label, guid):
     if os.name != "nt":
         return False
     import winreg
+    # Win32 DELETE standard access right (0x00010000); Python's winreg does not export DELETE.
+    delete_right = getattr(winreg, "DELETE", 0x00010000)
     hive = winreg.HKEY_CURRENT_USER if hive_label == "HKCU" else winreg.HKEY_LOCAL_MACHINE
     removed = False
     for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
         try:
-            with winreg.OpenKey(hive, UNINSTALL, 0, winreg.KEY_SET_VALUE | winreg.DELETE | view) as parent:
+            with winreg.OpenKey(hive, UNINSTALL, 0, winreg.KEY_SET_VALUE | delete_right | view) as parent:
                 winreg.DeleteKeyEx(parent, guid, view, 0)
                 removed = True
         except FileNotFoundError:

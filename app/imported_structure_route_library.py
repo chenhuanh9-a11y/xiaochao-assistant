@@ -793,20 +793,32 @@ class ImportedStructureRouteLibrary:
                 cv2.imwrite(str(mask_cache), binary * 255, [cv2.IMWRITE_PNG_COMPRESSION, 1])
 
         if out_path.is_file():
-            with Image.open(out_path) as img:
-                return out_path, img.size, (mask_cache if mask_cache.is_file() else None)
+            try:
+                with Image.open(out_path) as img:
+                    img.load()
+                    return out_path, img.size, (mask_cache if mask_cache.is_file() else None)
+            except (OSError, ValueError):
+                try:
+                    out_path.unlink()
+                except OSError:
+                    pass
 
         if display_rel:
             try:
                 raw = reader(base_view.path(display_rel))
+                tmp_path = out_path.with_suffix(".png.tmp")
                 if raw.startswith(b"\x89PNG\r\n\x1a\n"):
-                    out_path.write_bytes(raw)
-                    with Image.open(out_path) as img:
-                        return out_path, img.size, (mask_cache if mask_cache.is_file() else None)
+                    tmp_path.write_bytes(raw)
+                    with Image.open(tmp_path) as img:
+                        img.load()
+                        size = img.size
+                    os.replace(tmp_path, out_path)
+                    return out_path, size, (mask_cache if mask_cache.is_file() else None)
                 arr = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_UNCHANGED)
                 if arr is not None and arr.ndim == 3 and arr.shape[2] in (3, 4):
                     rgba = cv2.cvtColor(arr, cv2.COLOR_BGR2RGBA if arr.shape[2] == 3 else cv2.COLOR_BGRA2RGBA)
-                    Image.fromarray(rgba, mode="RGBA").save(out_path)
+                    Image.fromarray(rgba, mode="RGBA").save(tmp_path)
+                    os.replace(tmp_path, out_path)
                     return out_path, (int(arr.shape[1]), int(arr.shape[0])), (mask_cache if mask_cache.is_file() else None)
             except (OSError, ValueError, KeyError):
                 pass
@@ -1095,7 +1107,13 @@ class ImportedStructureRouteLibrary:
         return result
 
     def import_maps(self, manifest):
-        if (manifest.get("routeCatalogId"), manifest.get("scenario"), manifest.get("mode")) != (
+        schema_version = manifest.get("schemaVersion")
+        if self.scope.id == "legacy-nightmare" and schema_version == 3:
+            if (manifest.get("mode") != "nightmare"
+                    or manifest.get("routeCatalogId") not in (None, "", self.scope.id)
+                    or manifest.get("scenario") not in (None, "", self.scope.scenario)):
+                raise RouteError("路线包不属于当前场景或难度")
+        elif (manifest.get("routeCatalogId"), manifest.get("scenario"), manifest.get("mode")) != (
                 self.scope.id, self.scope.scenario, self.scope.mode):
             raise RouteError("路线包不属于当前场景或难度")
         maps = {}

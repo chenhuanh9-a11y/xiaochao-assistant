@@ -474,20 +474,27 @@ def _finish(policy, target, record):
 
 def _mark_upgraded_onboarding_complete(target):
     """Ensure overwrite/upgrade installs do not pop up the first-run onboarding guide."""
-    try:
-        settings_path = _safe(Path(target) / "program/work/ui-settings.json")
-        if settings_path.is_file():
-            data = json.loads(settings_path.read_text(encoding="utf-8"))
-            if not isinstance(data, dict):
-                return
-        else:
-            data = {}
-        if data.get("onboardingCompleted") is True:
-            return
-        data["onboardingCompleted"] = True
-        _write(settings_path, data)
-    except (OSError, ValueError, TypeError):
-        pass
+    candidates = [
+        Path(target) / "program/work/nightmare-memory/ui-settings.json",
+    ]
+    legacy = Path(target) / "program/work/ui-settings.json"
+    if legacy.is_file():
+        candidates.append(legacy)
+    for raw_path in candidates:
+        try:
+            settings_path = _safe(raw_path)
+            if settings_path.is_file():
+                data = json.loads(settings_path.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    continue
+            else:
+                data = {}
+            if data.get("onboardingCompleted") is True:
+                continue
+            data["onboardingCompleted"] = True
+            _write(settings_path, data)
+        except (OSError, ValueError, TypeError):
+            pass
 
 
 def _cleanup_post_upgrade_registrations(target):
@@ -495,7 +502,7 @@ def _cleanup_post_upgrade_registrations(target):
     try:
         from qtifw_installation import repair_registrations
         repair_registrations(target=target)
-    except (OSError, ValueError, ImportError):
+    except Exception:
         pass
 
 
