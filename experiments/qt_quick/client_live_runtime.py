@@ -1835,8 +1835,9 @@ class LiveRuntime:
             with self._lock:
                 if (recovery_scan and current() and self._s1_private_pool is pool
                         and pool.recovery_revision == recovery_revision
-                        and report["status"] == "complete"
-                        and set(report["checkedMapIds"]) == set(catalog.map_ids)):
+                        and ((report["status"] == "complete"
+                              and set(report["checkedMapIds"]) == set(catalog.map_ids))
+                             or first_result is not None)):
                     pool.recovery_pending = False
             self._notify("structure-scan-finished", reason=report["status"], streamFrameId=frame_id,
                 streamEpoch=epoch, streamRoundId=round_id, streamCycleId=cycle,
@@ -1990,6 +1991,8 @@ class LiveRuntime:
             attemptId=payload.get("_diagnosticAttemptId", ""),
             openingId=payload.get("_diagnosticOpeningId", ""), inputSequence=payload.get("inputSequence"))
         scope = pool.scope
+        with self._lock:
+            enqueued_recovery_revision = pool.recovery_revision
         def scope_current():
             return (pool.scope == scope and engine is self._engine and catalog == scope[4]
                 and captured.context == scope[-1] and self._private_pool_scope_current(pool))
@@ -2069,6 +2072,15 @@ class LiveRuntime:
                     if reason == "private-contradiction-recovery":
                         self._private_contradiction_recovered(pool, was_locked, evidence, catalog)
                     if reason == "private-pool-updated" and tuple(pool.remaining) != before:
+                        # A fresh post-recovery capture (captured AFTER the contradiction)
+                        # whose verified coordinate evidence already narrowed the restored
+                        # catalogue satisfies recovery; do not trap subsequent opens in an
+                        # endless 20-map recovery scan that can never beat the scan budget.
+                        if (pool.recovery_pending
+                                and enqueued_recovery_revision == pool.recovery_revision
+                                and evidence.get("coordinateVerified") is True
+                                and len(pool.remaining) < len(catalog.map_ids)):
+                            pool.recovery_pending = False
                         # Historical positive evidence may complete after paint.
                         # Retire a now-excluded candidate immediately, not only
                         # when a future foreground scan happens to publish.
