@@ -6,19 +6,18 @@ from imported_resource_reader import ComponentResourceReader
 import star_map_import as files
 
 
-def _context_base(snapshot, season, mode, *, cancelled=None, validated=None):
+def _context_base(snapshot, season, mode, *, cancelled=None, validated=None, verify_all_bytes=True):
     resources = snapshot.resolve_context(season, mode)
     if resources.gaps or resources.base is None or resources.controls is None:
         raise ResourceCatalogError('resource-display-base-context-not-active')
-    # Activation decoded the semantics. Recheck every selected component file
-    # on this worker; a healthy header cannot hide a missing/corrupt structure.
-    # Component-scoped reads keep optional author damage independent of base.
+    # Activation decoded the semantics. Full byte verification runs on explicit
+    # refresh/admission; fast availability projection checks entrypoint JSON and
+    # declared file existence/size without re-hashing hundreds of megabytes.
     validated = set() if validated is None else validated
+    import stat as _stat
     for view in (resources.base, resources.controls):
         if view.component_ref in validated:
             continue
-        # One component check shares declarations while every payload still
-        # uses the real reader; scope exit rechecks consumed bytes/currentness.
         with view.read_scope(cancelled):
             reader = ComponentResourceReader(view)
             entrypoint = view.component['entrypoint']
@@ -34,16 +33,23 @@ def _context_base(snapshot, season, mode, *, cancelled=None, validated=None):
                         register_season(season, name=season_name)
                     else:
                         register_season(season)
-            for relative in view.inventory:
+            for relative, row in view.inventory.items():
                 files._check_cancelled(cancelled)
-                if relative != entrypoint:
+                if relative == entrypoint:
+                    continue
+                if verify_all_bytes:
                     reader(view.path(relative))
+                else:
+                    target = view.path(relative)
+                    info = target.lstat()
+                    if not _stat.S_ISREG(info.st_mode) or info.st_size != row['bytes']:
+                        raise ResourceCatalogError('resource-package-file-unavailable')
         validated.add(view.component_ref)
     snapshot.assert_current()
     return resources.base.component_ref
 
 
-def available_base_contexts(snapshot, *, cancelled=None):
+def available_base_contexts(snapshot, *, cancelled=None, verify_bytes=False):
     """Worker-only projection of imported, active and readable B/C contexts."""
     available = []
     validated = set()
@@ -51,7 +57,8 @@ def available_base_contexts(snapshot, *, cancelled=None):
         files._check_cancelled(cancelled)
         season, mode = key.split(':')
         try:
-            _context_base(snapshot, season, mode, cancelled=cancelled, validated=validated)
+            _context_base(snapshot, season, mode, cancelled=cancelled,
+                          validated=validated, verify_all_bytes=verify_bytes)
         except (OSError, ValueError):
             continue
         available.append(key)

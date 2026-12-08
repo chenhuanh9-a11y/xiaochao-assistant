@@ -222,6 +222,19 @@ def _chain_seeds(frame, context, prepared, cancelled):
     return rows
 
 
+def _distance_limit(scale32, threshold):
+    """Exact inclusive uint16 cutoff matching float32(d) * scale32 * 0.25 <= threshold."""
+    factor = np.float32(scale32) * np.float32(0.25)
+    if factor <= 0:
+        return 65535
+    est = min(65535, max(0, int(float(threshold) / float(factor))))
+    while est < 65535 and np.float32(est + 1) * factor <= threshold:
+        est += 1
+    while est >= 0 and np.float32(est) * factor > threshold:
+        est -= 1
+    return est
+
+
 def _grid(points, prepared, scale, prior, cancelled):
     if prior is not None:
         offsets = np.arange(-32., 32.1, 4.)
@@ -244,32 +257,34 @@ def _grid(points, prepared, scale, prior, cancelled):
     # coordinate for every column. Quantize each axis once, with the same
     # float32 scale and rounding used by scores; retain every original pose.
     scale32 = np.float32(scale)
+    limit3 = _distance_limit(scale32, 3.)
+    limit6 = _distance_limit(scale32, 6.)
     xx = np.rint((points[None,:,0]-tx[:,None])/scale32).astype(np.int32)
     yy = np.rint((points[None,:,1]-ty[:,None])/scale32).astype(np.int32)
     h, w = prepared.shape
     valid_x, valid_y = (xx >= 0) & (xx < w), (yy >= 0) & (yy < h)
     xx, yy = np.clip(xx,0,w-1), np.clip(yy,0,h-1)
     if len(translations) < 4096:
-        # Small local grids are cheaper as one or a few candidate batches.
+        # Small local grids: compare uint16 distances directly against exact cutoffs.
         values = np.empty(len(translations), np.float32)
+        inv_denom = np.float32(1.0 / (3. * len(points)))
+        n_tx = len(tx)
         for start in range(0, len(translations), 1024):
             if cancelled and cancelled():
                 return []
-            indices = np.arange(start,min(start+1024,len(translations)))
-            columns, rows = indices % len(tx), indices // len(tx)
+            end = min(start + 1024, len(translations))
+            indices = np.arange(start, end)
+            columns, rows = indices % n_tx, indices // n_tx
             valid = valid_x[columns] & valid_y[rows]
-            distance = prepared.distance[yy[rows],xx[columns]].astype(np.float32) * scale32 * .25
-            hit3, hit6 = valid & (distance <= 3.), valid & (distance <= 6.)
-            values[start:start+len(indices)] = (2*hit3.sum(axis=1)+hit6.sum(axis=1))/(3.*len(points))
+            distance = prepared.distance[yy[rows], xx[columns]]
+            hit3 = valid & (distance <= limit3)
+            hit6 = valid & (distance <= limit6)
+            values[start:end] = (2 * hit3.sum(axis=1) + hit6.sum(axis=1)) * inv_denom
     else:
-        # The prepared distance is uint16. Derive inclusive integer cutoffs
-        # using the original float32 arithmetic, including its rounding at
-        # 3/6 pixels. Visit every pose for each point without materializing
-        # candidate-by-point coordinate and floating-distance batches.
-        distances = np.arange(65536, dtype=np.float32) * scale32 * .25
-        limit3 = int(np.searchsorted(distances, 3., side='right')) - 1
-        limit6 = int(np.searchsorted(distances, 6., side='right')) - 1
-        totals = np.zeros((len(ty), len(tx)), np.uint32)
+        # Use uint16 totals (3 * len(points) << 65535) with in-place accumulation
+        # to minimize per-point temporary allocations and memory bandwidth.
+        totals = np.zeros((len(ty), len(tx)), np.uint16)
+        dist_field = prepared.distance
         for point in range(len(points)):
             if cancelled and cancelled():
                 return []
@@ -277,15 +292,15 @@ def _grid(points, prepared, scale, prior, cancelled):
             rows = np.flatnonzero(valid_y[:,point])
             if not len(columns) or not len(rows):
                 continue
-            # Grid axes are monotonic, so in-bounds indices form one interval.
-            # Off-canvas point/pose pairs contribute zero as before; avoid
-            # loading their clipped edge pixels just to discard them.
             x0, x1 = int(columns[0]), int(columns[-1]) + 1
             y0, y1 = int(rows[0]), int(rows[-1]) + 1
-            distance = prepared.distance[yy[y0:y1,point,None],xx[None,x0:x1,point]]
-            hit3, hit6 = distance <= limit3, distance <= limit6
-            totals[y0:y1,x0:x1] += 2*hit3.astype(np.uint32) + hit6
-        values = (totals.ravel() / (3.*len(points))).astype(np.float32)
+            distance = dist_field[yy[y0:y1,point,None], xx[None,x0:x1,point]]
+            sub = totals[y0:y1, x0:x1]
+            np.add(sub, distance <= limit6, out=sub, casting='unsafe')
+            hit3 = distance <= limit3
+            np.add(sub, hit3, out=sub, casting='unsafe')
+            np.add(sub, hit3, out=sub, casting='unsafe')
+        values = (totals.ravel() * np.float32(1.0 / (3. * len(points)))).astype(np.float32)
     # Suppress complete spatial basins before retaining peaks. Chunk-local
     # top-k can otherwise hide a separate runner-up behind one broad peak.
     rows = []
@@ -299,40 +314,55 @@ def _grid(points, prepared, scale, prior, cancelled):
     return rows
 
 
+_REFINE_UNIT_GRID = np.array(
+    [[-1., -1.], [-1., 0.], [-1., 1.],
+     [ 0., -1.], [ 0., 0.], [ 0., 1.],
+     [ 1., -1.], [ 1., 0.], [ 1., 1.]], dtype=np.float32)
+
+
 def refine(points, prepared, scale, translation, *, lock_scale):
+    pts = np.asarray(points, np.float32)
+    h, w = prepared.shape
+    w_lim, h_lim = np.float32(w - 1), np.float32(h - 1)
+    w_clip, h_clip = w - 2, h - 2
+    field = prepared.distance
+
     def loss(scales, translations):
-        scales = np.asarray(scales, np.float32)[:, None]
-        xy = (points[None]-translations[:,None])/scales[:,:,None]
-        x, y = xy[:,:,0], xy[:,:,1]
-        h, w = prepared.shape
-        valid = (x >= 0) & (y >= 0) & (x < w-1) & (y < h-1)
-        x0, y0 = np.floor(x).astype(np.int32), np.floor(y).astype(np.int32)
-        fx, fy = x-x0, y-y0
-        x0, y0 = np.clip(x0,0,w-2), np.clip(y0,0,h-2)
-        field = prepared.distance
-        distance = ((1-fx)*(1-fy)*field[y0,x0]+fx*(1-fy)*field[y0,x0+1]
-                    +(1-fx)*fy*field[y0+1,x0]+fx*fy*field[y0+1,x0+1]) * scales * .25
-        distance = np.where(valid, np.minimum(distance,12.), 12.)
-        return np.mean(np.where(distance <= 1.5, .5*distance**2, 1.5*(distance-.75)), axis=1)
-    center = np.mean(points, axis=0)
-    anchor = (center-translation)/scale
+        scales_arr = np.asarray(scales, np.float32)[:, None]
+        xy = (pts[None] - translations[:, None]) / scales_arr[:, :, None]
+        x, y = xy[:, :, 0], xy[:, :, 1]
+        valid = (x >= 0) & (y >= 0) & (x < w_lim) & (y < h_lim)
+        x0 = np.floor(x).astype(np.int32)
+        y0 = np.floor(y).astype(np.int32)
+        fx, fy = x - x0, y - y0
+        np.clip(x0, 0, w_clip, out=x0)
+        np.clip(y0, 0, h_clip, out=y0)
+        inv_fx, inv_fy = 1. - fx, 1. - fy
+        distance = (inv_fx * inv_fy * field[y0, x0] + fx * inv_fy * field[y0, x0 + 1]
+                    + inv_fx * fy * field[y0 + 1, x0] + fx * fy * field[y0 + 1, x0 + 1]) * scales_arr * np.float32(.25)
+        distance = np.where(valid, np.minimum(distance, np.float32(12.)), np.float32(12.))
+        return np.mean(np.where(distance <= 1.5, .5 * distance ** 2, 1.5 * (distance - .75)), axis=1)
+
+    center = np.mean(pts, axis=0)
+    anchor = (center - translation) / scale
     current_scale, current = float(scale), np.asarray(translation, np.float32).copy()
-    best = float(loss([scale],current[None])[0])
+    best = float(loss([scale], current[None])[0])
     for dt, ds in ((3., .01), (1., .003), (.25, .001), (.125, .0003)):
-        scale_values = [current_scale] if lock_scale else [current_scale*(1-ds), current_scale, current_scale*(1+ds)]
-        proposals, scales = [], []
-        for s in scale_values:
-            origin = current if lock_scale else center-anchor*s
-            for x in (-dt, 0., dt):
-                for y in (-dt, 0., dt):
-                    proposals.append(origin+[x,y]); scales.append(s)
-        proposals = np.asarray(proposals, np.float32)
+        deltas = _REFINE_UNIT_GRID * np.float32(dt)
+        if lock_scale:
+            proposals = current[None, :] + deltas
+            scales = np.full(9, current_scale, np.float32)
+        else:
+            s_vals = np.array([current_scale * (1. - ds), current_scale, current_scale * (1. + ds)], np.float32)
+            origins = center[None, :] - anchor[None, :] * s_vals[:, None]
+            proposals = (origins[:, None, :] + deltas[None, :, :]).reshape(27, 2)
+            scales = np.repeat(s_vals, 9)
         result = loss(scales, proposals)
         winner = int(np.argmin(result))
         if result[winner] <= best:
-            best, current_scale, current = float(result[winner]), float(scales[winner]), proposals[winner]
-            anchor = (center-current)/current_scale
-    confidence = float(scores(points,prepared,current_scale,current[None])[0])
+            best, current_scale, current = float(result[winner]), float(scales[winner]), proposals[winner].copy()
+            anchor = (center - current) / current_scale
+    confidence = float(scores(pts, prepared, current_scale, current[None])[0])
     return confidence, current_scale, current
 
 

@@ -322,7 +322,7 @@ class ImportedResourceService(QObject):
             if snapshot.generation != inventory.generation:
                 raise ResourceCatalogError('resource-inventory-superseded')
             if include_availability:
-                available = available_base_contexts(snapshot, cancelled=cancelled)
+                available = available_base_contexts(snapshot, cancelled=cancelled, verify_bytes=verify)
         result = dict(inventory=inventory)
         try:
             legacy = self.paths.legacy_imported_resource_root if self.paths is not None else None

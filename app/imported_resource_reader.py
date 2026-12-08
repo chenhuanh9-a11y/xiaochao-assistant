@@ -29,19 +29,28 @@ def decode_resource_json(raw):
         value = files._json(raw)
     except (ValueError, RecursionError) as error:
         raise files.ImportRejected('imported-reader-json-invalid', code='imported-reader-json-invalid') from error
-    pending, nodes = [(value, 0)], 0
+    if not isinstance(value, (dict, list)):
+        if isinstance(value, float) and not math.isfinite(value):
+            _reject('json-nonfinite')
+        return value
+    pending, nodes = [(value, 0)], 1
+    isfinite = math.isfinite
     while pending:
         item, depth = pending.pop()
-        nodes += 1
-        if nodes > MAX_JSON_NODES or depth > MAX_JSON_DEPTH:
+        child_depth = depth + 1
+        children = item.values() if isinstance(item, dict) else item
+        count = len(children)
+        nodes += count
+        if nodes > MAX_JSON_NODES:
             _reject('json-complexity')
-        if isinstance(item, float) and not math.isfinite(item):
-            _reject('json-nonfinite')
-        children = item.values() if isinstance(item, dict) else item if isinstance(item, list) else ()
-        # Account for queued children before copying them onto the work stack.
-        if nodes + len(pending) + len(children) > MAX_JSON_NODES:
+        if count and child_depth > MAX_JSON_DEPTH:
             _reject('json-complexity')
-        pending.extend((child, depth + 1) for child in children)
+        for child in children:
+            t = type(child)
+            if t is dict or t is list:
+                pending.append((child, child_depth))
+            elif t is float and not isfinite(child):
+                _reject('json-nonfinite')
     return value
 
 
