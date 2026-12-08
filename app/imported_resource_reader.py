@@ -109,10 +109,27 @@ class ComponentResourceReader:
         relative = self.relative_path(path)
         extension = self._check_size(relative)
         raw = self.view.read(relative)
+        # Inside an active PackageView read_scope, _PackageReadOperation pins the
+        # exact immutable bytes object for this file_ref. Avoid re-parsing and
+        # re-validating identical JSON/NPZ bytes when preflight and the engine
+        # read the same file within the same scope.
+        op = self.view._read_operation() if hasattr(self.view, '_read_operation') else None
+        checked_set = None
+        if op is not None:
+            checked_set = getattr(op, '_checked_payload_ids', None)
+            if checked_set is None:
+                checked_set = set()
+                op._checked_payload_ids = checked_set
+        token = (relative, id(raw), extension)
         if json_result and extension == '.json':
             parsed = decode_resource_json(raw)
+            if checked_set is not None:
+                checked_set.add(token)
         else:
-            self._check_payload(raw, extension)
+            if checked_set is None or token not in checked_set:
+                self._check_payload(raw, extension)
+                if checked_set is not None:
+                    checked_set.add(token)
         self._read_succeeded((relative,))
         if json_result:
             return parsed if extension == '.json' else decode_resource_json(raw)

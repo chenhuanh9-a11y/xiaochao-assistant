@@ -203,7 +203,8 @@ class QtClient:
         self.backend = Backend(self.sandbox, resource_resolver=self.resource_resolver,
                                gallery_images=self.gallery_images, defer_loading=True)
         self.backend.setContextAvailability(self.resources.contextAvailable)
-        self.route_choices = Backend(self.sandbox, resource_resolver=self.resource_resolver)
+        self.route_choices = Backend(self.sandbox, resource_resolver=self.resource_resolver,
+                                     defer_loading=True)
         self.resources.resourcesChanged.connect(self.route_choices.refresh)
         self.resources.resourcesChanged.connect(self._schedule_resource_preparation)
         self.resources.resourcesChanged.connect(self._custom_refresh_timer.start)
@@ -389,6 +390,10 @@ class QtClient:
         self.resources.availabilityChanged.connect(self._schedule_background_prewarm)
         self.coordinator.changed.connect(self._sync_prewarm_closing)
         self.session.changed.connect(self._refresh_resource_preparation)
+        # Kick off active mode preparation immediately on the first event-loop tick
+        # without waiting for the timer interval or read-only listPackages.
+        QTimer.singleShot(0, self._initialize_resources)
+        QTimer.singleShot(150, lambda: (not self._closed and self.route_choices.setActive(True)))
         self._initialize_timer.start()
         # Notices are a user-facing feature in source, isolated private and
         # production clients. Only automated probes suppress the shared check.
@@ -408,6 +413,9 @@ class QtClient:
         from qt_startup_splash import close_startup_splash
         close_startup_splash()
         self.performance.sample()
+        # Activate route_choices after the first main frame is on screen so it
+        # never competes with initial QML load or active mode engine preparation.
+        QTimer.singleShot(50, lambda: (not self._closed and self.route_choices.setActive(True)))
 
     def _reference_screen_added(self, screen):
         if screen not in self._reference_screens:
@@ -627,7 +635,10 @@ class QtClient:
         if self._closed or self.coordinator.closing:
             self._initialize_timer.stop()
             return
-        if (self.resources.busy or self.resources.pendingKind or self.session.busy
+        # Only block mode preparation on actual resource writes (import/activate/remove),
+        # never on read-only startup listPackages scans.
+        resource_writing = getattr(self.resources, "pendingWrites", self.resources.busy)
+        if (resource_writing or self.resources.pendingKind or self.session.busy
                 or self.session.snapshot.get("resourceLocked")):
             return
         self._initialize_timer.stop()
