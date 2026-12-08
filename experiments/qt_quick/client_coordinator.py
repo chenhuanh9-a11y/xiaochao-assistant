@@ -313,7 +313,7 @@ class ClientCoordinator(QObject):
         self._foreground_timer.timeout.connect(self._watch_foreground)
         self._foreground_timer.start()
         self._context_timer = QTimer(self)
-        self._context_timer.setInterval(50)
+        self._context_timer.setInterval(10)
         self._context_timer.timeout.connect(self._try_apply_context)
         self._tracking_timer = QTimer(self)
         self._tracking_timer.setInterval(200)

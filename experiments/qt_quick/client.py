@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import threading
 
 # Cap OpenBLAS/OMP thread pools before NumPy loads to avoid ~600+ MiB commit overhead.
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "2")
@@ -380,8 +381,13 @@ class QtClient:
         self._initialized = False
         self._preparation_context_only = False
         self._initialize_timer = QTimer(app)
-        self._initialize_timer.setInterval(120)
+        self._initialize_timer.setInterval(15)
         self._initialize_timer.timeout.connect(self._initialize_resources)
+        self._prewarm_cancel = threading.Event()
+        self._prewarm_thread = None
+        self.resources.resourcesChanged.connect(self._cancel_background_prewarm)
+        self.resources.availabilityChanged.connect(self._schedule_background_prewarm)
+        self.coordinator.changed.connect(self._sync_prewarm_closing)
         self.session.changed.connect(self._refresh_resource_preparation)
         self._initialize_timer.start()
         # Notices are a user-facing feature in source, isolated private and
@@ -664,6 +670,7 @@ class QtClient:
         if (report.get("season") == season and report.get("mode") == mode
                 and report.get("prepared") is True):
             set_startup_stage("context-ready" if report.get("available") else "context-unavailable")
+            self._schedule_background_prewarm()
         if (report.get("season") != season or report.get("mode") != mode
                 or report.get("prepared") is not False
                 or report.get("reason") != "resource-validation-pending"):
@@ -679,6 +686,54 @@ class QtClient:
         # idle signal retries it only for the current applied context.
         if not self._initialize_timer.isActive():
             self._schedule_resource_preparation(context_only=True)
+
+    def _cancel_background_prewarm(self):
+        cancel = getattr(self, "_prewarm_cancel", None)
+        if cancel is not None:
+            cancel.set()
+
+    def _sync_prewarm_closing(self):
+        if self._closed or self.coordinator.closing:
+            self._cancel_background_prewarm()
+
+    def _schedule_background_prewarm(self):
+        if (self._closed or self.coordinator.closing or self._probe_output
+                or self.resources.busy or self.session.snapshot.get("roundActive")):
+            return
+        contexts = list(getattr(self.resources, "availableContexts", ()) or ())
+        if not contexts:
+            return
+        thread = getattr(self, "_prewarm_thread", None)
+        if thread is not None and thread.is_alive():
+            return
+        active_key = f"{self.session.appliedSeason}:{self.session.appliedMode}"
+        targets = []
+        for ctx in contexts:
+            if not isinstance(ctx, str) or ":" not in ctx or ctx == active_key:
+                continue
+            with self.providers._lock:
+                if ctx in self.providers._engines:
+                    continue
+            targets.append(ctx)
+        if not targets:
+            return
+        cancel = threading.Event()
+        self._prewarm_cancel = cancel
+
+        def worker():
+            for ctx in targets:
+                if cancel.is_set() or self._closed or self.coordinator.closing:
+                    return
+                if self.session.snapshot.get("roundActive") or self.resources.busy:
+                    return
+                season_id, mode_id = ctx.split(":", 1)
+                try:
+                    self.providers.prepare_context(mode_id, cancelled=cancel, season=season_id)
+                except Exception:
+                    continue
+
+        self._prewarm_thread = threading.Thread(target=worker, name="xingtu-mode-prewarm", daemon=True)
+        self._prewarm_thread.start()
 
     def _use_custom_gallery(self, gallery_id):
         if (self._closed or self.coordinator.closing or self.settings.busy or self.resources.busy or self.session.busy

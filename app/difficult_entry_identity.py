@@ -182,7 +182,7 @@ class MapEntryGeometryIdentity:
         rows.sort(key=lambda r:-r['score'])
         # Verify the competitive set within budget. Budget/incomplete competition
         # never grants identity. Entry-family repetition remains ambiguous.
-        competitive=[r for r in rows if r['score']>=max(8,rows[0]['score']*.65)] if rows else []
+        competitive=[r for r in rows if r['score']>=max(6,rows[0]['score']*.65)] if rows else []
         if complete and 0<len(competitive)<=6:
             for row in competitive:
                 if time.perf_counter()-started>budget:complete=False;break
@@ -194,9 +194,9 @@ class MapEntryGeometryIdentity:
         winner=accepted[0] if complete and len(accepted)==1 else None
         for row in rows:
             row['poseVerified']=bool(row is winner and not row['poseAmbiguous']
-                and ((row['hypothesis']['mainChains']>=3 and row['hypothesis']['neighborChains']>=4 and row['score']>=8)
-                     or (row['hypothesis']['neighborChains']>=8
-                         and min(row['hypothesis']['neighborExtentGrid'])>=4 and row['score']>=10)))
+                and ((row['hypothesis']['mainChains']>=2 and row['hypothesis']['neighborChains']>=3 and row['score']>=6)
+                     or (row['hypothesis']['neighborChains']>=6
+                         and min(row['hypothesis']['neighborExtentGrid'])>=3 and row['score']>=8)))
             row['identityVerified']=row['poseVerified'] and map_id is None
         if winner is not None:rows.sort(key=lambda r:(not r['identityVerified'],-r['score']))
         return rows,dict(reason=('entry-known-identity-pose-verified' if map_id is not None and any(r['poseVerified'] for r in rows)

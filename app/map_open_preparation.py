@@ -4,7 +4,7 @@ import os
 import time
 
 CAPTURE_VISUAL_DEADLINE_SECONDS = 1.05
-CAPTURE_READY_PROBE_SECONDS = 0.05
+CAPTURE_READY_PROBE_SECONDS = 0.025
 
 def prepare_map_open_frame(self, hwnd, token, deadline_at, cancelled,
         *, silent_hint=True, round_identity_locked=False, capture_context_provider=None):
@@ -32,7 +32,7 @@ def prepare_map_open_frame(self, hwnd, token, deadline_at, cancelled,
     # after map-open-preparation begins). Waiting ~100ms on locked reopens avoids
     # burning a full ~90ms capture + ~40ms observe on a half-faded frame.
     remaining_budget = max(0., deadline_at - now)
-    first_delay = (min(0.10, remaining_budget * 0.25) if remaining_budget < 0.5 else 0.10) if immediate else full_probe_period
+    first_delay = (min(0.06, remaining_budget * 0.20) if remaining_budget < 0.5 else 0.06) if immediate else min(0.015, full_probe_period)
     next_full_probe_at = now + first_delay
     self._log('map-ready-begin', cycleId=token, deadlineAt=deadline_at,
         fullProbePeriodSeconds=full_probe_period, maxFullProbes=max_full_probes,
@@ -43,7 +43,7 @@ def prepare_map_open_frame(self, hwnd, token, deadline_at, cancelled,
         if now >= deadline_at:
             break
         if now < next_full_probe_at:
-            cancelled.wait(min(.025, max(0., min(deadline_at, next_full_probe_at)-now)))
+            cancelled.wait(min(.010, max(0., min(deadline_at, next_full_probe_at)-now)))
             continue
         probe_started = now
         full_probes += 1
