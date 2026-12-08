@@ -1,5 +1,6 @@
 """Shared low-level path link checks, directory sync, and Windows handle ops."""
 import os
+from pathlib import Path
 import stat
 
 
@@ -86,6 +87,40 @@ def is_link_or_reparse(path):
 
 def reject_links(path, *, on_link, reject_hardlink=None):
     """Reject symlinks/reparse points along ``path`` and every lexical ancestor."""
+    if _get_attributes is not None:
+        raw = os.fspath(path)
+        if '\x00' not in raw:
+            # Walk lexical ancestors via string dirname to avoid allocating ~10 Path
+            # objects per call while keeping fresh per-call GetFileAttributesW checks.
+            cur = raw
+            is_leaf = True
+            while True:
+                attributes = _get_attributes(cur)
+                if attributes != 0xFFFFFFFF:
+                    if attributes & 0x400:
+                        on_link(path if is_leaf else Path(cur))
+                else:
+                    item = path if is_leaf else Path(cur)
+                    try:
+                        info = item.lstat()
+                    except FileNotFoundError:
+                        info = None
+                    if info is not None and (stat.S_ISLNK(info.st_mode)
+                                             or bool(getattr(info, 'st_file_attributes', 0) & 0x400)):
+                        on_link(item)
+                if is_leaf and reject_hardlink is not None:
+                    try:
+                        info = path.lstat()
+                    except FileNotFoundError:
+                        info = None
+                    if info is not None and stat.S_ISREG(info.st_mode) and getattr(info, 'st_nlink', 1) > 1:
+                        reject_hardlink(path)
+                is_leaf = False
+                parent = os.path.dirname(cur)
+                if not parent or parent == cur:
+                    break
+                cur = parent
+            return path
     for item in (path, *path.parents):
         try:
             linked = is_link_or_reparse(item)

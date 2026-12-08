@@ -77,11 +77,31 @@ class ImportedAuthorDisplays:
         self.preparation_failed = False
         self._cache, self._lock = OrderedDict(), threading.RLock()
         self.catalog = _DisplayCatalog(self, catalog)
+        # Author display validation and binding only inspect reference path, shape,
+        # and metadata (never pixel masks). Reuse already-verified headers from the
+        # base bundle or memoize header-only summaries across author packages so
+        # shared-structure .npz archives are not re-decompressed N_authors * 2 times.
+        from types import SimpleNamespace as _SimpleNamespace
+        _base_headers = getattr(base, '_values', {}).get('reference_headers')
+        _header_cache = dict(_base_headers) if isinstance(_base_headers, dict) else {}
+
+        def _cached_reference(profile_id, map_id, floor):
+            cache_key = (str(profile_id), str(map_id), str(floor))
+            if cache_key in _header_cache:
+                return _header_cache[cache_key]
+            ref = reference_provider(profile_id, map_id, floor)
+            if ref is None:
+                _header_cache[cache_key] = None
+                return None
+            summary = _SimpleNamespace(path=ref.path, shape=ref.shape, metadata=ref.metadata)
+            _header_cache[cache_key] = summary
+            return summary
+
         packages, conflicts, canvases = {}, set(), {}
         for index, view in enumerate(views):
             try:
                 with view.read_scope():
-                    package = decode_author_display(view, base, reference_provider)
+                    package = decode_author_display(view, base, _cached_reference)
                     profile = package.profile_id
                 # Publish only after the optional component's actual final
                 # byte/manifest proof succeeds; failures remain display-only.
@@ -101,7 +121,7 @@ class ImportedAuthorDisplays:
                 with package._view.read_scope():
                     bindings, profile_canvases, maps = {}, {}, {}
                     for layer in package.layers:
-                        reference = reference_provider('shared-structure', layer.map_id, layer.floor)
+                        reference = _cached_reference('shared-structure', layer.map_id, layer.floor)
                         source = adapters.matrix_profile_to_canonical('shared-structure', layer.map_id, layer.floor)
                         if reference is None or source is None:
                             self.errors[profile] = 'display-reference-bridge-unavailable'

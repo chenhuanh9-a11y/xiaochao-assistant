@@ -14,7 +14,15 @@ from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
 
+import cv2
 import numpy as np
+
+# Single-pass SIMD validation + binarization LUT:
+# 0 -> 0, 1 -> 1, 255 -> 1, any other uint8 value -> 2 (invalid sentinel).
+_BINARY_VALIDATE_LUT = np.full(256, 2, dtype=np.uint8)
+_BINARY_VALIDATE_LUT[0] = 0
+_BINARY_VALIDATE_LUT[1] = 1
+_BINARY_VALIDATE_LUT[255] = 1
 
 
 @dataclass(frozen=True)
@@ -123,13 +131,15 @@ def _binary(value, shape: tuple[int, int] | None = None) -> np.ndarray | None:
     array = np.asarray(value)
     if array.ndim != 2 or array.dtype != np.uint8:
         return None
-    # uint8 membership is exact; sorting every pixel is unnecessary.
-    if np.any((array != 0) & (array != 1) & (array != 255)):
+    if shape is not None and tuple(array.shape) != tuple(shape):
         return None
-    result = (array > 0).astype(np.uint8)
-    if shape is not None and tuple(result.shape) != tuple(shape):
+    if not array.flags.c_contiguous:
+        array = np.ascontiguousarray(array)
+    # Single-pass SIMD LUT both validates {0, 1, 255} membership and binarizes to {0, 1}.
+    result = cv2.LUT(array, _BINARY_VALIDATE_LUT)
+    if cv2.minMaxLoc(result)[1] > 1:
         return None
-    return np.ascontiguousarray(result)
+    return result
 
 
 def _field_name(metadata: dict, role: str, default: str | None = None) -> str | None:

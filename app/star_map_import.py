@@ -336,8 +336,15 @@ def _no_links(path: Path) -> None:
 def _target(root: Path, relative: str) -> Path:
     path = root.joinpath(*_relative(relative).split("/"))
     _no_links(path)
-    if not path.resolve().is_relative_to(root.resolve()):
-        raise ImportRejected("target-outside-root")
+    # _no_links already proved no lexical ancestor is a symlink/reparse point;
+    # abspath + normcase checks containment without kernel GetFinalPathNameByHandleW.
+    abs_root = os.path.normcase(os.path.abspath(root))
+    abs_path = os.path.normcase(os.path.abspath(path))
+    try:
+        if os.path.commonpath((abs_root, abs_path)) != abs_root:
+            raise ImportRejected("target-outside-root")
+    except ValueError as error:
+        raise ImportRejected("target-outside-root") from error
     return path
 
 

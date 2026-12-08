@@ -35,10 +35,20 @@ class ResourceCatalogError(ValueError):
 
 
 def _pending_catalog_issue(root):
-    if files._target(Path(root), PENDING_REMOVAL).exists():
-        return 'resource-removal-recovery-required'
-    if files._target(Path(root), PENDING_CATALOG).exists():
-        return 'resource-catalog-recovery-required'
+    from local_path_safety import is_link_or_reparse
+    tx_dir = files._target(Path(root), 'transactions')
+    if not tx_dir.exists():
+        return None
+    for name, code in (('pending-removal.json', 'resource-removal-recovery-required'),
+                       ('pending-catalog.json', 'resource-catalog-recovery-required')):
+        candidate = tx_dir / name
+        try:
+            if is_link_or_reparse(candidate):
+                raise files.ImportRejected(f'linked-target: {candidate}')
+        except FileNotFoundError:
+            continue
+        if candidate.exists():
+            return code
     return None
 
 

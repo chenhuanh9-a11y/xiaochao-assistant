@@ -617,7 +617,7 @@ def selected_scale_observation(geometry, measured_matrix, final_matrix, residual
         scaleMatrixSourceToClient=measured.copy(),matrixSourceToClient=final.copy())
 
 
-def solve_initial_structure(frame,reference,validation,route,profile, *, cancelled=None, source_known_boundary=None, source_unknown=None, _context=None, wall_correspondence_identity=False, pose_index_candidates=(), pose_index_diagnostics=None):
+def solve_initial_structure(frame,reference,validation,route,profile, *, cancelled=None, source_known_boundary=None, source_unknown=None, _context=None, wall_correspondence_identity=False, pose_index_candidates=(), pose_index_diagnostics=None, trusted_map=False):
     """Pure unknown-scale author->client candidate. Never initializes a group."""
     started=time.perf_counter()
     if cancelled and cancelled(): return dict(success=False,reason='structure-work-obsolete')
@@ -879,7 +879,7 @@ def solve_initial_structure(frame,reference,validation,route,profile, *, cancell
             return finish(False,'initial-structure-validation-budget-unresolved')
     diagnostic['candidateCount']=len(candidates)
     diagnostic['stages'].append(dict(stage='scale-consensus',elapsedMs=(time.perf_counter()-consensus_started)*1000))
-    accepted=[]; validation_started=time.perf_counter()
+    accepted=[]; trusted_candidates=[]; validation_started=time.perf_counter()
     for c in candidates:
         if cancelled and cancelled():return finish(False,'structure-work-obsolete')
         matrix=c['matrix']
@@ -901,8 +901,26 @@ def solve_initial_structure(frame,reference,validation,route,profile, *, cancell
         if passed and not any(np.linalg.norm((extent@(matrix-old[0]).T)[:,:2],axis=1).max()<=3
                 for old in accepted):
             accepted.append((matrix,residual,c))
+        elif trusted_map and not passed:
+            reg_list = regions.get('regions') or []
+            total_edges = sum(int(r.get('count', 0)) for r in reg_list)
+            if reg_list and total_edges >= 300:
+                w6 = sum(int(r.get('count', 0)) * float(r.get('within6', 0.0)) for r in reg_list) / total_edges
+                w3 = sum(int(r.get('count', 0)) * float(r.get('within3', 0.0)) for r in reg_list) / total_edges
+                pass_ratio = sum(1 for r in reg_list if float(r.get('within6', 0.0)) >= 0.72 and float(r.get('median', 99.0)) <= 3.0) / len(reg_list)
+                if w6 >= 0.76 and w3 >= 0.68 and pass_ratio >= 0.55:
+                    if not any(np.linalg.norm((extent@(matrix-old[0]).T)[:,:2],axis=1).max()<=3
+                               for old in trusted_candidates):
+                        trusted_candidates.append((matrix, dict(weightedWithin6=w6, weightedWithin3=w3, passRatio=pass_ratio, totalEdges=total_edges), c))
     diagnostic['stages'].append(dict(stage='current-validation',elapsedMs=(time.perf_counter()-validation_started)*1000))
     if cancelled and cancelled():return finish(False,'structure-work-obsolete')
+    if not accepted and trusted_map and len(trusted_candidates) == 1:
+        matrix, metrics, selected_candidate = trusted_candidates[0]
+        return finish(True, 'trusted-map-best-effort', matrixSourceToClient=matrix,
+            coordinateSpace='author-render-to-client', routeProfileId=profile,
+            markerOccludedWallProposal=bool(selected_candidate.get('markerOccludedProposal')),
+            currentFrameScaleObservation=None,
+            trustedBestEffortMetrics=metrics)
     if len(accepted)!=1: return finish(False,'initial-structure-ambiguous' if accepted else 'initial-structure-current-geometry-failed')
     matrix,residual,selected_candidate=accepted[0]
     # No coordinate conversion occurs after this exact author/frame check.

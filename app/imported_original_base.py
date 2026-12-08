@@ -335,19 +335,63 @@ def decode_original_base(view, *, season='s0', mode='nightmare'):
     # Metadata alone cannot qualify a layer. Decode every declared typed
     # product, including layers which have no optional fast preparation.
     # Use the runtime's original decoder and the same reference binding proof.
+    # Pre-read raw bytes on the calling thread (preserving read-scope ContextVar
+    # tracking), then decode/validate .npz archives in parallel across threads
+    # since zlib decompression and cv2.LUT both release the GIL.
+    from concurrent.futures import ThreadPoolExecutor
+    from shared_structure_reference import load_shared_structure
+    import cv2 as _cv2
+    import os as _os
+    resolved_root = root.resolve()
+    pending_decodes = []
     for key, version in versions.items():
         if view.root != root:
             raise NativeBaseUnavailable('original-qt-base-component-root-changed')
-        reference = resources.load(key[0],key[1],key[3],variant=key[2])
-        if (reference is None or not np.any(reference.clean_mask)
-                or reference.path.resolve() != version['path']
+        entry = resources.entries.get((str(key[0]), str(key[1]), str(key[2]), str(key[3])))
+        if entry is None:
+            raise NativeBaseUnavailable('original-qt-base-typed-product-invalid')
+        relative = entry.get('resourcePath')
+        if not isinstance(relative, str) or not relative or Path(relative).is_absolute() or '..' in Path(relative).parts:
+            raise NativeBaseUnavailable('original-qt-base-typed-product-invalid')
+        path = (root / Path(relative)).resolve()
+        try:
+            if not path.is_relative_to(resolved_root):
+                raise NativeBaseUnavailable('original-qt-base-typed-product-invalid')
+        except ValueError as error:
+            raise NativeBaseUnavailable('original-qt-base-typed-product-invalid') from error
+        raw = reader(path)
+        binding = dict(profile=str(key[0]), mapId=str(key[1]), floor=str(key[3]), variant=str(key[2]))
+        pending_decodes.append((path, binding, raw, version))
+        if view.root != root:
+            raise NativeBaseUnavailable('original-qt-base-component-root-changed')
+
+    def _decode_and_check(item):
+        path, binding, raw, version = item
+        reference = load_shared_structure(path, expected_binding=binding, resource_root=root,
+                                          read_resource=lambda _p, payload=raw: payload)
+        if (reference is None or _cv2.countNonZero(reference.clean_mask) == 0
+                or reference.path != version['path']
                 or list(reference.shape) != version['canvas']['shapeHW']
                 or reference.metadata.get('canvas') != version['canvas']
                 or any(reference.metadata.get(name) != value
-                       for name,value in version['expected'].items())):
-            raise NativeBaseUnavailable('original-qt-base-typed-product-invalid')
-        if view.root != root:
-            raise NativeBaseUnavailable('original-qt-base-component-root-changed')
+                       for name, value in version['expected'].items())):
+            return None
+        return SimpleNamespace(path=reference.path, shape=reference.shape, metadata=reference.metadata)
+
+    workers = min(8, max(2, _os.cpu_count() or 4), max(1, len(pending_decodes)))
+    if len(pending_decodes) >= 4 and workers > 1:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(_decode_and_check, pending_decodes))
+    else:
+        results = [_decode_and_check(item) for item in pending_decodes]
+    if view.root != root:
+        raise NativeBaseUnavailable('original-qt-base-component-root-changed')
+    if any(header is None for header in results):
+        raise NativeBaseUnavailable('original-qt-base-typed-product-invalid')
+    reference_headers = {
+        (str(key[0]), str(key[1]), str(key[3])): header
+        for key, header in zip(versions.keys(), results)
+    }
     legacy = None
     if season == 's0' and mode == 'difficult' and interfaces.get('legacyClean'):
         from imported_legacy_references import ImportedLegacyReferences
@@ -377,6 +421,7 @@ def decode_original_base(view, *, season='s0', mode='nightmare'):
         semantic_side_entries=season == 's0', passport_source_available=True,
         rank_ready=True, gaps=())
     bundle._values['fast_structure_source'] = OriginalFastStructureSource(view, reader, versions)
+    bundle._values['reference_headers'] = reference_headers
     bundle._values['original_qt'] = True
     bundle._values['original_manifest'] = original
     bundle.assert_current()

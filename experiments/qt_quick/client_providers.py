@@ -1000,7 +1000,11 @@ class EngineFactories(dict):
                     pose_priors=pose_priors,
                     collect_fit_diagnostics=collect_fit_diagnostics,
                     grid_runtime=getattr(engine, '_qt_grid_runtime', None),
-                    s1_steady=getattr(engine, '_qt_s1_steady', None))
+                    s1_steady=getattr(engine, '_qt_s1_steady', None),
+                    trusted_map=bool(
+                        (planned_map_ids is not None and len(planned_map_ids) == 1)
+                        or first_material_committed is not None
+                    ))
                 fixed = private_coordinate_report is not None and private_coordinate_report.get("coordinateVerified") is True
                 fit = (lambda f, mid, fl, cancel, **kw: private_observer.fixed_fit(
                     f, mid, fl, cancel, report=private_coordinate_report, **kw)) if fixed else host.fit

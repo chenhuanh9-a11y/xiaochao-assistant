@@ -697,26 +697,28 @@ def _bootstrap(observation, prepared, scale, *, cancelled=None, lock_scale=True,
             if (margin_ok
                     and best['weightedScore'] >= 0.48
                     and best['globalScore'] >= 0.45
-                    and best.get('hitPoints', 0) >= 16
-                    and np.all(overlap >= 30)):
+                    and best.get('hitPoints', 0) >= 12
+                    and np.all(overlap >= 24)):
                 diagnostics['trustedBestEffort'] = True
                 diagnostics['trustedBypassedReason'] = strict_reason
                 return finish('', best, runner)
             # Cross-floor / previous-view prior tie-breaker: when a locked map has two
-            # lookalike rooms far apart (e.g. Floor -3 symmetry), break the tie if one
-            # unique high-score candidate is near prior_offset and all rivals are far away.
-            if strict_reason == 'ApertureMarginBelowThreshold' and prior_offset is not None and runner is not None:
+            # lookalike rooms far apart (e.g. Floor -3 symmetry) or only a small stairwell
+            # room is visible on entry, confirm a unique strong candidate near prior_offset.
+            if (strict_reason in ('ApertureMarginBelowThreshold', 'SpatialPartitionsBelowThreshold',
+                                  'NoDistinctRefinedRunnerUp', 'VerificationScoreBelowThreshold')
+                    and prior_offset is not None):
                 try:
                     prior_vec = np.asarray(prior_offset, np.float64).reshape(-1)
                 except (TypeError, ValueError):
                     prior_vec = np.empty(0)
                 if prior_vec.shape == (2,) and np.isfinite(prior_vec).all():
-                    floor_score = max(0.45, best['globalScore'] - 0.04)
+                    floor_score = max(0.42, best['globalScore'] - 0.05)
                     distinct_top = []
                     for cand in candidates:
                         if (cand['globalScore'] >= floor_score
-                                and cand['weightedScore'] >= 0.48
-                                and cand.get('hitPoints', 0) >= 16
+                                and cand['weightedScore'] >= 0.44
+                                and cand.get('hitPoints', 0) >= 12
                                 and all(np.linalg.norm(cand['offset'] - prev['offset']) >= MIN_DISTINCT
                                         for prev in distinct_top)):
                             distinct_top.append(cand)
@@ -724,15 +726,15 @@ def _bootstrap(observation, prepared, scale, *, cancelled=None, lock_scale=True,
                     scored_dist = [(float(np.linalg.norm(c['offset'] - prior_vec)), c) for c in distinct_top]
                     near = [(d, c) for d, c in scored_dist if d <= near_radius]
                     far = [(d, c) for d, c in scored_dist if d > near_radius]
-                    if len(near) == 1 and far:
+                    if len(near) == 1:
                         near_d, chosen = near[0]
-                        min_far_d = min(d for d, _ in far)
-                        if min_far_d >= max(260.0, near_d + 180.0, 2.0 * near_d):
+                        min_far_d = min((d for d, _ in far), default=float('inf'))
+                        if not far or min_far_d >= max(240.0, near_d + 160.0, 1.8 * near_d):
                             c_lo = (np.asarray(observation.origin) - chosen['offset']) / chosen['scale']
                             c_hi = (np.asarray(observation.origin) + np.array([w, h]) - chosen['offset']) / chosen['scale']
                             c_ov = np.minimum(c_hi, prepared.shape[::-1]) - np.maximum(c_lo, 0.)
-                            if np.all(c_ov >= 30):
-                                chosen_rival = min(far, key=lambda item: item[0])[1]
+                            if np.all(c_ov >= 24):
+                                chosen_rival = min(far, key=lambda item: item[0])[1] if far else runner
                                 diagnostics['trustedBestEffort'] = True
                                 diagnostics['priorTieBreaker'] = True
                                 diagnostics['priorDistancePx'] = near_d

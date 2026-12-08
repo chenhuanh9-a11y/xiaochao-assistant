@@ -68,6 +68,12 @@ class ImportedEngineFactories(EngineFactories):
         super().__init__(resolver.root)
         self.resolver, self.paths = resolver, paths
         self._catalog_seen, self._catalog_stamp = False, None
+        self._binding_cache = {}
+
+    def invalidate(self):
+        with self._lock:
+            self._binding_cache.clear()
+        return super().invalidate()
 
     def _context_resources(self, mode, season):
         if is_retired_mode(mode, season):
@@ -99,12 +105,29 @@ class ImportedEngineFactories(EngineFactories):
         return resources, revision
 
     def _resource_binding(self, mode, season='s0'):
+        key = context_key(mode, season)
+        if not is_retired_mode(mode, season):
+            try:
+                snapshot = self.resolver.snapshot()
+                with self._lock:
+                    snapshot.assert_current()
+                    stamp = snapshot.catalog_stamp
+                    if self._catalog_seen and stamp == self._catalog_stamp and key in self._engines:
+                        cached = self._binding_cache.get(key)
+                        if cached is not None and cached[1] == self._revision:
+                            return cached[0]
+            except (OSError, ValueError, TypeError, KeyError):
+                pass
         resources, revision = self._context_resources(mode, season)
         try:
-            return ProviderResourceBinding(SeasonContext(season=season, mode=mode), resources.base.root, revision)
+            binding = ProviderResourceBinding(SeasonContext(season=season, mode=mode), resources.base.root, revision)
         except (OSError, ValueError) as error:
             raise ImportedProviderUnavailable('resource-component-unavailable',
                 ('resource-component-unavailable',), resource_revision=revision) from error
+        with self._lock:
+            if revision == self._revision:
+                self._binding_cache[key] = (binding, revision)
+        return binding
 
     def _resource_failure_fields(self, error):
         gaps = getattr(error, 'resource_gaps', None)

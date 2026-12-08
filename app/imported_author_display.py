@@ -260,8 +260,10 @@ def _decode(view, base, reference_provider, *, validate_images=True):
             raw_bytes, enc, shape_hw = item
             validate_display_image(raw_bytes, enc, shape_hw, reject=_reject)
         if len(image_validations) >= 2:
+            import os as _os
             from concurrent.futures import ThreadPoolExecutor
-            with ThreadPoolExecutor(max_workers=min(4, len(image_validations))) as pool:
+            workers = min(8, max(4, _os.cpu_count() or 4), len(image_validations))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
                 for _ in pool.map(_validate_one, image_validations):
                     pass
         else:
