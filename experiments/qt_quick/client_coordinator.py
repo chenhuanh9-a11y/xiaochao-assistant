@@ -1522,6 +1522,7 @@ class ClientCoordinator(QObject):
                 return
             url = self.images.publish(key, payload["pixels"])
             self._reference = dict(imageUrl=url, context=context, key=key,
+                heightToWidth=payload["pixels"].shape[0] / payload["pixels"].shape[1],
                 mapId=payload.get("mapId"), floor=payload.get("floor"), profileId=payload.get("profileId"))
         for key in ("season", "mode", "identityPhase", "identityLocked", "provisional", "groupId", "durableMapId", "roundId", "cycleId", "frameId", "generation", "s1CandidateReference"):
             self._reference[key] = payload.get(key)
@@ -1694,7 +1695,8 @@ class ClientCoordinator(QObject):
             return
         key = "reference:preview:" + str(payload["requestId"])
         self._reference = {k: v for k, v in payload.items() if k != "pixels"}
-        self._reference.update(key=key, imageUrl=self.images.publish(key, payload["pixels"]))
+        self._reference.update(key=key, imageUrl=self.images.publish(key, payload["pixels"]),
+                               heightToWidth=payload["pixels"].shape[0] / payload["pixels"].shape[1])
         self.beginReferenceEdit()
 
     def _reference_preview_failed(self, raw):

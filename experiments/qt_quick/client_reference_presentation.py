@@ -64,6 +64,19 @@ def _distance(point, rect):
     return max(left - x, 0, x - left - width) ** 2 + max(top - y, 0, y - top - height) ** 2
 
 
+def fit_reference_rect(point, size, area, margin=5):
+    """Fit the map and its global logical position inside one screen work area."""
+    left, top, area_width, area_height = area
+    width, height = size
+    inset = min(float(margin), max(0., (min(area_width, area_height) - 1) / 2))
+    factor = min(1., (area_width - 2 * inset) / width, (area_height - 2 * inset) / height)
+    width, height = width * factor, height * factor
+    x, y = point if point is not None else (left + area_width - width - 20, top + 35)
+    x = max(left + inset, min(x, left + area_width - inset - width))
+    y = max(top + inset, min(y, top + area_height - inset - height))
+    return x, y, width, height, factor
+
+
 def restore_reference_geometry(position, size, screens, *, position_space=UNKNOWN,
                                native_monitors=(), margin=5):
     """Fit a static window into a current QScreen work area, preserving aspect.
@@ -124,12 +137,8 @@ def restore_reference_geometry(position, size, screens, *, position_space=UNKNOW
     if selected is None:
         selected = min(rows, key=lambda row: _distance(point, row[1])) if point is not None else rows[0]
     screen, _, (left, top, area_width, area_height) = selected
-    inset = min(float(margin), max(0., (min(area_width, area_height) - 1) / 2))
-    factor = min(1., (area_width - 2 * inset) / width, (area_height - 2 * inset) / height)
-    width, height = width * factor, height * factor
-    x, y = point if point is not None else (left + area_width - width - 20, top + 35)
-    x = max(left + inset, min(x, left + area_width - inset - width))
-    y = max(top + inset, min(y, top + area_height - inset - height))
+    x, y, width, height, factor = fit_reference_rect(point, (width, height),
+                                                    (left, top, area_width, area_height), margin)
     diagnostics.update(selectedQtScreen=str(screen.name()), outputSpace=QT_LOGICAL,
                        availableRect=[left, top, area_width, area_height], fittedScale=factor)
     return ReferencePlacement(screen, x, y, width, height, diagnostics)

@@ -14,7 +14,7 @@ from pathlib import Path
 import sys
 import tempfile
 
-from PySide6.QtCore import QObject, Property, QRunnable, QThreadPool, QEvent, QCoreApplication, Qt, Signal, Slot
+from PySide6.QtCore import QObject, Property, QRectF, QRunnable, QThreadPool, QEvent, QCoreApplication, Qt, Signal, Slot
 from PySide6.QtGui import QGuiApplication, QKeyEvent
 
 from client_paths import RESOURCE_ROOT as ROOT, WORK_ROOT, runtime_paths
@@ -569,6 +569,30 @@ class SettingsService(QObject):
         paths = runtime_paths(self.sandbox)
         if hasattr(self, "path") and self.path != paths.settings_path:
             raise ValueError("Settings path no longer matches the installation")
+
+    @Slot(str, result=QObject)
+    def referencePreviewScreen(self, name):
+        from PySide6.QtQml import QQmlEngine
+        screen = next((s for s in QGuiApplication.screens() if s.name() == name), QGuiApplication.primaryScreen())
+        if screen is not None:
+            QQmlEngine.setObjectOwnership(screen, QQmlEngine.CppOwnership)
+        return screen
+
+    @Slot("QVariant", float, float, QRectF, result=QRectF)
+    def referencePreviewRect(self, position, width, height, area):
+        from client_reference_presentation import fit_reference_rect
+        if hasattr(position, "toVariant"):
+            position = position.toVariant()
+        if width <= 0 or height <= 0 or area.isEmpty():
+            return QRectF()
+        x, y, w, h, _ = fit_reference_rect(position, (width, height), area.getRect())
+        return QRectF(x, y, w, h)
+
+    @Slot(int, int)
+    def setReferencePreviewPosition(self, x, y):
+        from client_reference_presentation import QT_LOGICAL
+        self.setValue("sheetPositionSpace", QT_LOGICAL)
+        self.setValue("sheetPosition", [x, y])
 
     def setModeChangeGuard(self, guard):
         if not callable(guard):

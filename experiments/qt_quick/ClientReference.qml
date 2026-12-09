@@ -14,8 +14,14 @@ Window {
     readonly property real preferredHeight: Math.round(preferredWidth * (mapImage.implicitWidth > 0 ? mapImage.implicitHeight / mapImage.implicitWidth : 1)) + (editing ? 58 : 0)
     width: restoredGeometry.width > 0 ? restoredGeometry.width : preferredWidth
     height: restoredGeometry.height > 0 ? restoredGeometry.height : preferredHeight
-    x: typeof restoredGeometry.x === "number" && isFinite(restoredGeometry.x) ? restoredGeometry.x : (preferences.sheetPosition ? preferences.sheetPosition[0] : 420)
-    y: typeof restoredGeometry.y === "number" && isFinite(restoredGeometry.y) ? restoredGeometry.y : (preferences.sheetPosition ? preferences.sheetPosition[1] : 100)
+    readonly property real requestedX: preferences.sheetPosition ? preferences.sheetPosition[0] : 420
+    readonly property real requestedY: preferences.sheetPosition ? preferences.sheetPosition[1] : 100
+    x: typeof restoredGeometry.x === "number" && isFinite(restoredGeometry.x) ? restoredGeometry.x : requestedX
+    y: typeof restoredGeometry.y === "number" && isFinite(restoredGeometry.y) ? restoredGeometry.y : requestedY
+    onRequestedXChanged: scheduleReport()
+    onRequestedYChanged: scheduleReport()
+    readonly property bool hasRequestedPosition: !!preferences.sheetPosition
+    onHasRequestedPositionChanged: scheduleReport()
     color: "transparent"
     flags: Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowDoesNotAcceptFocus
     readonly property var preferences: settingsService.values

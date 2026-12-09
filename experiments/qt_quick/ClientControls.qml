@@ -445,7 +445,7 @@ Window {
             anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
             anchors.leftMargin: 12; anchors.rightMargin: 12; anchors.bottomMargin: panel.editing ? 8 : 0
             height: panel.editing ? 64 : 0; visible: panel.editing; spacing: 3
-            Label { text: "正在调整定点位置"; color: "#2f66eb"; font.family: "Microsoft YaHei UI"; font.pixelSize: 12; Layout.fillWidth: true }
+            Label { text: "正在调整定点地图位置"; color: "#2f66eb"; font.family: "Microsoft YaHei UI"; font.pixelSize: 12; Layout.fillWidth: true }
             RowLayout {
                 Layout.fillWidth: true; spacing: 6
                 ControlButton { text: "完成"; Layout.fillWidth: true; onClicked: clientCoordinator.finishReferenceEdit() }
@@ -483,7 +483,7 @@ Window {
                 }
             }
             OpacityControl { visible: !!panel.layout.display.alignedOpacity; settingKey: "sheetOpacity"; title: "贴合层不透明度" }
-            OpacityControl { visible: !!panel.layout.display.referenceOpacity; settingKey: "referenceOpacity"; title: "定点不透明度" }
+            OpacityControl { visible: !!panel.layout.display.referenceOpacity; settingKey: "referenceOpacity"; title: "定点地图透明度" }
         }
     }
     Component {

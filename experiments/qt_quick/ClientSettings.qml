@@ -332,7 +332,7 @@ Item {
                                     Layout.fillWidth: true
                                     spacing: 8
                                     Repeater {
-                                        model: [{key: "alignedOpacity", title: "贴合不透明度控件"}, {key: "referenceOpacity", title: "定点不透明度控件"}, {key: "referencePosition", title: "定点位置编辑控件"}]
+                                        model: [{key: "alignedOpacity", title: "贴合不透明度控件"}, {key: "referenceOpacity", title: "定点地图透明度控件"}, {key: "referencePosition", title: "定点地图位置控件"}]
                                         delegate: CheckBox {
                                             required property var modelData
                                             objectName: "layout_display_" + modelData.key
@@ -358,7 +358,7 @@ Item {
                             Layout.fillWidth: true; Layout.maximumWidth: 560
                             Layout.alignment: Qt.AlignTop
                             spacing: 16
-                            Heading { text: "小抄显示"; Layout.topMargin: 0; Layout.bottomMargin: 16 }
+                            Heading { text: "地图显示"; Layout.topMargin: 0; Layout.bottomMargin: 16 }
                             RowLayout {
                                 Layout.fillWidth: true; Layout.minimumHeight: 54
                                 Label { text: "允许显隐"; color: "#183a73"; font.family: "Microsoft YaHei UI"; font.pixelSize: 13; Layout.fillWidth: true }
@@ -384,9 +384,15 @@ Item {
                                     }
                                 }
                             }
-                            OpacityBlock { settingKey: "sheetOpacity"; title: "不透明度" }
-                            OpacityBlock { settingKey: "sheetScale"; title: "小抄大小"; minimum: 50; maximum: 150 }
-                            OpacityBlock { settingKey: "referenceOpacity"; title: "定点地图不透明度" }
+                            OpacityBlock { settingKey: "sheetOpacity"; title: "贴合地图不透明度" }
+                            OpacityBlock { settingKey: "sheetScale"; title: "定点地图大小"; minimum: 50; maximum: 150 }
+                            OpacityBlock { settingKey: "referenceOpacity"; title: "定点地图透明度（100% 完全可见）" }
+                            ClientReferencePreview {
+                                preferences: root.preferences
+                                enabled: !root.referenceEditing
+                                heightToWidth: typeof clientCoordinator !== "undefined" && clientCoordinator.referenceData
+                                    ? clientCoordinator.referenceData.heightToWidth || 1 : 1
+                            }
                             Flow {
                                 Layout.fillWidth: true; spacing: 8
                                 AppButton {
