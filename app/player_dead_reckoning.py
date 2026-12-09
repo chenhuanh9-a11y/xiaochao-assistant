@@ -76,6 +76,7 @@ class MotionObservation:
     stacks: int | None = None
     obstructed: bool | None = None
     encumbrance: EncumbranceState = EncumbranceState()
+    sprint_active: bool | None = None
 
     def __post_init__(self):
         if self.heading_deg is not None and not isfinite(self.heading_deg):
@@ -209,14 +210,13 @@ class PlayerDeadReckoning:
 
     def _integrate(self, dt: float, right: int, forward: int) -> None:
         sample = self._hud
-        can_sprint = forward > 0 and "SHIFT" in self._keys
+        selected = "SHIFT" in self._keys if sample.sprint_active is None else sample.sprint_active
         aroma = aroma_multiplier(sample.aroma_active, sample.stacks)
-        if (self._blocked or sample.heading_deg is None or aroma is None
-                or (can_sprint and sample.exhausted is None)):
+        if self._blocked or sample.heading_deg is None or aroma is None:
             self._calibratable = False
             self._hold_s = 0.0
             return
-        sprint = can_sprint and not sample.exhausted
+        sprint = forward > 0 and selected and sample.exhausted is not True
         load = self.config.encumbrance_multiplier(sample.encumbrance)
         if not isfinite(load) or load <= 0:
             raise ValueError("invalid encumbrance multiplier")
