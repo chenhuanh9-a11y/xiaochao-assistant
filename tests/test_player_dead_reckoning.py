@@ -1,0 +1,205 @@
+"""Calibrated distances are settled endpoints, measured in hall widths."""
+
+from dataclasses import replace
+import json
+from math import dist
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from app.player_dead_reckoning import (
+    EncumbranceState, MotionObservation, PlayerContext, PlayerDeadReckoning,
+    ReckoningConfig, aroma_multiplier,
+)
+from app.shared_structure_reference import SharedStructureReference
+from app.player_structure_collision import clip_motion
+
+
+CONTEXT = PlayerContext("difficult", "hall", "F1", "bundle-a", 7)
+NORTH = MotionObservation(heading_deg=0, exhausted=False, aroma_active=False, obstructed=False)
+ORIGIN = (200.0, 200.0)
+CALIBRATION = Path(__file__).resolve().parents[1] / "experiments/dead_reckoning_calibration"
+
+
+def room():
+    walkable = np.zeros((400, 400), np.uint8)
+    walkable[1:-1, 1:-1] = 1
+    return SharedStructureReference(
+        walkable, walkable, {}, Path("fixture"), unknown_mask=np.zeros_like(walkable)
+    )
+
+
+def anchored(scale=50, **kwargs):
+    engine = PlayerDeadReckoning(ReckoningConfig(scale, **kwargs))
+    token = engine.bind_context(CONTEXT, room())
+    assert engine.reanchor_from_big_map(token, 0, ORIGIN)
+    assert engine.observe(token, 0, NORTH)
+    return engine, token
+
+
+@pytest.mark.parametrize(("keys", "seconds", "hall_widths"), [
+    (("W",), 1.00246, 0.29946), (("W",), 3.00088, 0.84517),
+    (("W", "Shift"), 3.00218, 1.52163), (("S", "Shift"), 1.0057, 0.29562),
+    (("W", "D"), 1.00236, 0.29303),
+])
+def test_measured_hall_endpoints(keys, seconds, hall_widths):
+    engine, token = anchored()
+    for key in keys:
+        engine.key_event(token, 0, key, True)
+    engine.advance(token, seconds)
+    assert dist(ORIGIN, engine.position) / 50 == pytest.approx(hall_widths, abs=0.009)
+    if "D" in keys:
+        assert engine.position[0] - 200 == pytest.approx(200 - engine.position[1])
+    if "S" in keys:
+        assert engine.position[1] > 200
+
+
+def test_tap_trace_stops_between_presses_and_auto_repeat_does_not_restart_hold():
+    engine, token = anchored()
+    for i in range(10):
+        t = i * 0.202
+        engine.key_event(token, t, "w", True)
+        engine.key_event(token, t + 0.02, "w", True)
+        engine.key_event(token, t + 0.10119, "w", False)
+        stopped = engine.position
+        engine.advance(token, t + 0.201)
+        assert engine.position == stopped
+    assert (200 - engine.position[1]) / 50 == pytest.approx(0.45784, abs=0.001)
+
+
+def test_timestamped_exhaustion_and_obstruction_do_not_replay_missed_motion():
+    engine, token = anchored()
+    engine.key_event(token, 0, "W", True)
+    engine.key_event(token, 0, "Shift", True)
+    tired = replace(NORTH, exhausted=True)
+    engine.observe(token, 1, tired)
+    at_one = engine.position
+    assert dist(ORIGIN, at_one) / 50 == pytest.approx(0.5391, abs=0.001)
+    engine.observe(token, 2, replace(tired, obstructed=True))
+    at_two = engine.position
+    assert dist(at_two, at_one) / 50 == pytest.approx(0.2731, abs=0.001)
+    engine.observe(token, 3, replace(tired, obstructed=None))
+    engine.observe(token, 4, tired)
+    assert engine.position == at_two
+    engine.advance(token, 5)
+    assert dist(at_two, engine.position) / 50 == pytest.approx(0.299, abs=0.001)
+
+
+def test_heading_rotation_opposing_keys_and_unknown_observation():
+    engine, token = anchored()
+    engine.observe(token, 0, replace(NORTH, heading_deg=90))
+    engine.key_event(token, 0, "W", True)
+    engine.key_event(token, 1, "S", True)
+    x, y = engine.position
+    assert x > 200 and y == pytest.approx(200)
+    engine.key_event(token, 3, "S", False)
+    assert engine.position == (x, y)
+    engine.observe(token, 3, replace(NORTH, heading_deg=None))
+    engine.advance(token, 4)
+    assert engine.heading_deg is None and engine.position == (x, y)
+
+
+def test_aroma_curve_and_encumbrance_compose_for_both_gaits():
+    curve = [aroma_multiplier(True, stacks) for stacks in range(101)]
+    assert curve == sorted(curve)
+    assert [curve[i] for i in (0, 24, 70, 80, 100)] == pytest.approx(
+        [1, 1.10, 1.285, 1.314, 1.32], abs=0.005)
+    assert aroma_multiplier(False, 100) == 1
+    assert aroma_multiplier(True, None) is None
+    for sprint in (False, True):
+        engine, token = anchored(encumbrance_multiplier=lambda s: {"heavy": 0.75}[s.category])
+        engine.observe(token, 0, replace(NORTH, aroma_active=True, stacks=100,
+                                         encumbrance=EncumbranceState("heavy")))
+        engine.key_event(token, 0, "Shift", sprint)
+        engine.key_event(token, 0, "W", True)
+        engine.advance(token, 1)
+        expected = 0.5391 if sprint else 0.29894
+        assert dist(engine.position, ORIGIN) / 50 == pytest.approx(expected * 1.32378 * 0.75, abs=0.001)
+
+
+@pytest.mark.parametrize("changes", [
+    {"floor_id": "B1"}, {"map_id": "other"}, {"mode": "nightmare"},
+    {"resource_identity": "bundle-b"}, {"session_generation": 8}, {"variant": "alt"},
+])
+def test_context_replacement_and_end_reject_late_results(changes):
+    engine, old = anchored()
+    token = engine.bind_context(replace(CONTEXT, **changes), room())
+    assert engine.position is None and engine.heading_deg is None
+    assert not engine.reanchor_from_big_map(old, 10, ORIGIN)
+    assert not engine.key_event(old, 11, "W", True)
+    assert engine.reanchor_from_big_map(token, 2, ORIGIN)
+    assert not engine.observe(token, 1, NORTH)
+    engine.end_session()
+    assert engine.position is None and not engine.reanchor_from_big_map(token, 12, ORIGIN)
+    current = engine.bind_context(CONTEXT, room())
+    assert current is not old and not engine.reanchor_from_big_map(old, 15, ORIGIN)
+
+
+def test_reanchor_corrects_and_learns_only_consistent_scale():
+    engine, token = anchored()
+    engine.key_event(token, 0, "W", True)
+    engine.reanchor_from_big_map(token, 1, (200, 182))
+    assert engine.position == (200, 182) and engine.heading_deg is None
+    assert engine.structure_units_per_hall_width == pytest.approx(52.55, abs=0.1)
+    stable = engine.structure_units_per_hall_width
+    engine.observe(token, 1, NORTH)
+    engine.key_event(token, 1, "W", True)
+    engine.reanchor_from_big_map(token, 2, (202, 300))
+    assert engine.position == (202, 300)
+    assert engine.structure_units_per_hall_width == stable
+    engine.advance(token, 3)
+    assert engine.position == (202, 300)
+
+
+@pytest.mark.parametrize(("actual_span", "expected_scale"), [(18, 60.21), (100, None)])
+def test_two_trusted_anchors_bootstrap_missing_scale_with_bounds(actual_span, expected_scale):
+    engine, token = anchored(None, scale_bounds=(1, 100))
+    engine.key_event(token, 0, "W", True)
+    engine.advance(token, 1)
+    assert engine.position == ORIGIN and engine.structure_units_per_hall_width is None
+    engine.reanchor_from_big_map(token, 1, (200, 200 - actual_span))
+    if expected_scale is None:
+        assert engine.structure_units_per_hall_width is None
+    else:
+        assert engine.structure_units_per_hall_width == pytest.approx(expected_scale, abs=0.02)
+
+
+def test_missing_structure_cannot_advertise_clear_motion():
+    engine = PlayerDeadReckoning(ReckoningConfig(50))
+    token = engine.bind_context(CONTEXT)
+    engine.reanchor_from_big_map(token, 0, ORIGIN)
+    engine.observe(token, 0, NORTH)
+    engine.key_event(token, 0, "D", True)
+    engine.advance(token, 1)
+    assert engine.wall_collision_unknown and engine.position == ORIGIN
+
+
+def test_offline_real_tap_event_clock():
+    path = CALIBRATION / "formal/hall_off/timing.json"
+    if not path.is_file():
+        pytest.skip("phase 1 hall input clock unavailable")
+    engine, token = anchored()
+    edges = [(name, t) for name, t in json.loads(path.read_text())["events"]
+             if name.startswith(("12_down", "12_up"))]
+    assert len(edges) == 20
+    for name, t in edges:
+        assert engine.key_event(token, t, "W", name.startswith("12_down"))
+    assert dist(engine.position, ORIGIN) / 50 == pytest.approx(0.45784, abs=0.001)
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_sweep_slides_along_thin_wall_and_stops_at_unknown(native):
+    ref = room()
+    if native:
+        ref = replace(ref, native_wall_segments=[dict(axis=0, normal=205, lo=150, hi=250, sign=1)])
+    else:
+        ref.clean_mask[:, 205] = 0
+    result = clip_motion(ref, ORIGIN, (30, 15))
+    assert result.collided and not result.wall_collision_unknown
+    assert 204.49 < result.position[0] < 205
+    assert result.position[1] == pytest.approx(215)
+    ref.unknown_mask[210, :] = 1
+    result = clip_motion(ref, ORIGIN, (30, 15))
+    assert result.collided and result.wall_collision_unknown
+    assert 209.49 < result.position[1] < 209.5
