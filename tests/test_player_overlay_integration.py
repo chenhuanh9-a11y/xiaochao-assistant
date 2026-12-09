@@ -1,0 +1,153 @@
+import os
+from pathlib import Path
+import sys
+from threading import RLock
+from time import monotonic, sleep
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+from PySide6.QtCore import QObject, Property, QUrl
+from PySide6.QtGui import QGuiApplication, QImage
+from PySide6.QtQml import QQmlApplicationEngine
+
+ROOT = Path(__file__).resolve().parents[1]
+QT_ROOT = ROOT / "experiments/qt_quick"
+sys.path[:0] = [str(QT_ROOT), str(ROOT / "app")]
+from client_live_runtime import LiveRuntime
+from player_live_tracker import PlayerLiveTracker, TrackingSession, resolve_anchor
+from player_dead_reckoning import PlayerContext
+from player_motion_sensors import StaminaObservation, StaminaState
+from shared_structure_reference import SharedStructureReference
+
+
+@pytest.fixture(scope="module")
+def gui():
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    return QGuiApplication.instance() or QGuiApplication([])
+
+
+def wait(gui, condition):
+    limit = monotonic() + 3
+    while not condition() and monotonic() < limit:
+        gui.processEvents()
+        sleep(0.002)
+    assert condition()
+
+
+def sheet():
+    return dict(mode="nightmare", mapId="map", durableMapId="map", floor="1", season="s0",
+                roundId=3, engineIdentity=4, captureGeneration=2, token="sheet", displayGeneration=1,
+                resourceIdentity="author", identityLocked=True, referenceAuthorized=True,
+                playerDisplayBridge=np.eye(3).tolist(), pixels=np.zeros((60,100,4), np.uint8))
+
+
+def reference():
+    occupied = np.ones((100,100), np.uint8)
+    return SharedStructureReference(occupied, occupied, {}, Path("fixture"), unknown_mask=occupied*0)
+
+
+class Sampler:
+    focused = True
+    held = {"W"}
+    def foreground(self, hwnd):
+        return self.focused
+    def keys(self):
+        return self.held
+    def capture(self, hwnd):
+        return (0, (False,0,1), StaminaObservation(StaminaState.NORMAL), np.zeros((40,40), np.uint8))
+
+
+@pytest.mark.parametrize("mode", ["nightmare", "difficult"])
+def test_committed_frame_to_structure_anchor(mode):
+    row = dict(sheet(), frameId="frame", generation=9, cycleId=8, liveAuthorization=True,
+               poseFinalVerified=True, matrix=np.eye(3), mode=mode)
+    current = dict(row, playerDisplayBridge=[[2,0,4],[0,2,6],[0,0,1]])
+    group = SimpleNamespace(tracking_by_floor={"1":dict(verifiedPlayerAuthorPoint=(10,15),
+        verifiedPlayerSourceFrameGeneration=9, verifiedPlayerSourceCycleId=8)})
+    ref = reference()
+    runtime = SimpleNamespace(_render=row, _reference_sheet=current, _lock=RLock(),
+        _render_capture_context=None, _display_current=lambda r: True,
+        _capture_is_current=lambda *a: True, _identity_fields=lambda: dict(identityLocked=True),
+        _verify_resource_read_scope=lambda e: None,
+        _engine=SimpleNamespace(qt_shared_provider=lambda *a:ref),
+        _remember_proposals={"sheet":dict(frame=np.zeros((100,100,3),np.uint8),fit={},group=group)})
+    frame, args = LiveRuntime.player_anchor_source(runtime,"sheet",None)
+    assert resolve_anchor(args,lambda:False)[0] == (24,36)
+    assert LiveRuntime.player_anchor_source(runtime,"sheet",frame) is None
+    row["transient"] = True
+    assert LiveRuntime.player_anchor_source(runtime,"sheet",None) is None
+
+
+def test_worker_integrates_calibrates_and_releases_keys_on_focus_loss():
+    sampler = Sampler()
+    session = TrackingSession(PlayerContext("difficult","map","1","res",3), sampler)
+    ref = reference()
+    session.anchor((50,50),ref,0)
+    session.tick(12,0,lambda:False)
+    session.tick(12,1,lambda:False)
+    session.anchor((50,40),ref,1)
+    assert session.engine.structure_units_per_hall_width == pytest.approx(33.45, abs=.1)
+    session.tick(12,1,lambda:False)
+    assert session.tick(12,2,lambda:False)[0] == pytest.approx((50,30))
+    sampler.focused = False
+    assert session.tick(12,3,lambda:False) is None
+    sampler.focused, sampler.held = True, set()
+    assert session.tick(12,10,lambda:False)[0] == pytest.approx((50,30))
+
+
+def test_owner_reprojection_lifetime_and_qml_image_geometry(gui, tmp_path):
+    tracker = PlayerLiveTracker(sampler=Sampler())
+    data = sheet()
+    source = ("frame", ((30,20), np.eye(3), None,None,None,lambda cancelled:reference()))
+    try:
+        tracker.sync(data,12,False,source)
+        wait(gui,lambda:tracker.ready)
+        tracker.sync(data,12,True)
+        wait(gui,lambda:bool(tracker.marker))
+        owner = tracker.session
+        assert tracker.marker["u"] == pytest.approx(.3)
+        tracker.sync(dict(data,resourceIdentity="new author",
+            playerDisplayBridge=[[1,0,10],[0,1,0],[0,0,1]]),12,True)
+        assert tracker.session is owner and tracker.marker["u"] == pytest.approx(.2)
+
+        path = tmp_path / "reference.png"
+        pixels = QImage(100,60,QImage.Format_RGBA8888)
+        pixels.fill(0xff776655)
+        assert pixels.save(str(path))
+        class Coordinator(QObject):
+            playerTracker = Property(QObject,lambda s:tracker,constant=True)
+            referenceData = Property("QVariantMap",lambda s:dict(imageUrl=QUrl.fromLocalFile(str(path)).toString()),constant=True)
+            referenceEditing = Property(bool,lambda s:False,constant=True)
+        class Settings(QObject):
+            values = Property("QVariantMap",lambda s:dict(sheetScale=1,referenceOpacity=1),constant=True)
+        engine, coord, settings = QQmlApplicationEngine(), Coordinator(), Settings()
+        engine.rootContext().setContextProperty("clientCoordinator",coord)
+        engine.rootContext().setContextProperty("settingsService",settings)
+        engine.load(QUrl.fromLocalFile(str(QT_ROOT/"ClientReference.qml")))
+        window, = engine.rootObjects()
+        image = window.findChild(QObject,"clientReferenceImage")
+        dot = window.findChild(QObject,"livePlayerMarker")
+        window.show()
+        for w,h,ox in [(200,200,10),(400,120,100)]:
+            window.setProperty("restoredGeometry",dict(x=ox,y=20,width=w,height=h))
+            wait(gui,lambda:dot.property("visible") and image.property("width")==w
+                 and image.property("height")==h)
+            gui.processEvents()
+            pw,ph = image.property("paintedWidth"),image.property("paintedHeight")
+            assert dot.property("x") == pytest.approx((w-pw)/2+.2*pw)
+            assert dot.property("y") == pytest.approx((h-ph)/2+ph/3)
+        window.hide()
+        for update in (dict(floor="2"),dict(mapId="next",durableMapId="next"),dict(engineIdentity=5)):
+            old = tracker.cancel
+            data.update(update)
+            tracker.sync(data,12,True)
+            tracker._receive(("tick",old,((25,30),0)))
+            assert not tracker.marker and tracker.session is not owner
+        tracker.clear()
+        tracker._receive(("anchor",tracker.anchor_cancel,True))
+        assert not tracker.ready and not tracker.marker
+        engine.deleteLater()
+        gui.processEvents()
+    finally:
+        tracker.shutdown()
