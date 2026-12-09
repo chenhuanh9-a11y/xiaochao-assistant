@@ -270,7 +270,7 @@ def shared_structure_display_current(engine, map_id, floor, prepared):
 
 
 @_display_resource_boundary
-def prepare_display_layer(engine, map_id, floor, preferred, *, variant_id="variant-01"):
+def prepare_display_layer(engine, map_id, floor, preferred, *, variant_id="variant-01", include_structure=False):
     """Original author -> custom/base (missing only) -> structural display chain.
 
     The selected preference is input-only. Every returned transform bridges
@@ -282,10 +282,14 @@ def prepare_display_layer(engine, map_id, floor, preferred, *, variant_id="varia
     from nightmare_candidate import imread_unicode
     from shared_structure_display import structure_display_layer
 
+    def decorate(layer, reference):
+        layer = _with_landmarks(engine, map_id, floor, layer, reference)
+        return dict(layer, playerStructure=reference) if include_structure else layer
+
     if preferred == 'shared-structure':
         provider = getattr(engine, 'qt_shared_provider', None)
         layer = _consume_owned_shared_display(engine, map_id, floor,
-            lambda reference: _with_landmarks(engine, map_id, floor,
+            lambda reference: decorate(
                 provider.native_display_layer(reference, variant_id=variant_id), reference))
         if layer is not NotImplemented:
             return _display_metadata(layer, preferred)
@@ -302,7 +306,7 @@ def prepare_display_layer(engine, map_id, floor, preferred, *, variant_id="varia
             native_wall_segments=_reference_decode_metadata(reference.native_wall_segments))
 
     def metadata(layer, *, author_status="none", fallback_reason=""):
-        layer = _with_landmarks(engine, map_id, floor, layer, reference)
+        layer = decorate(layer, reference)
         check_current()
         return _display_metadata(layer, preferred, author_status=author_status, fallback_reason=fallback_reason)
 

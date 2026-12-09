@@ -6,7 +6,7 @@ Only the lifecycle owner binds a context; workers carry the returned binding.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import cos, hypot, isfinite, radians, sin, sqrt
 from typing import Protocol
 
@@ -82,6 +82,7 @@ class SkillState:
 
 # A single physical length bridge from hall_off survivor walking; no screen units.
 HALL_WIDTHS_PER_CLIENT_UNIT = 0.2730705767 / 25
+HUD_HOLD_SECONDS = 1.5
 
 
 @dataclass(frozen=True)
@@ -185,9 +186,12 @@ class PlayerDeadReckoning:
         self._clock = None
         self._keys: set[str] = set()
         self._hud = MotionObservation()
+        self._last_aroma = 1.0
+        self._aroma_expires = float("-inf")
         self._blocked = False
         self._hold_s = 0.0
         self._hall_vector = (0.0, 0.0)
+        self._clipped_hall_distance = 0.0
         self._calibratable = False
         self._land()
 
@@ -234,7 +238,7 @@ class PlayerDeadReckoning:
                 speed = self.ground_speed()
                 self.air_time = 0.0
                 self.vertical_speed = _JUMP_SPEED
-                if direction is None or speed is None:
+                if direction is None:
                     self._calibratable = False
                 elif not self._blocked:
                     self._air_velocity = tuple(v * speed for v in direction)
@@ -249,9 +253,18 @@ class PlayerDeadReckoning:
         if not self.advance(binding, timestamp):
             return False
         self._hud = sample
+        item = aroma_multiplier(sample.aroma_active, sample.stacks, self.config.faction, sample.aroma_potency)
+        if item is not None:
+            self._last_aroma = item
+            self._aroma_expires = timestamp + HUD_HOLD_SECONDS
         if sample.obstructed is not None:
             self._blocked = sample.obstructed
         return True
+
+    def expire_heading(self, binding, timestamp):
+        """Stop at the last usable bearing's deadline, even across a delayed tick."""
+        if self.advance(binding, timestamp):
+            self._hud = replace(self._hud, heading_deg=None)
 
     def suspend(self, binding: ContextBinding, *, lost_observation=False) -> None:
         """Drop held inputs without extrapolating across a capture/focus gap."""
@@ -259,6 +272,7 @@ class PlayerDeadReckoning:
             self._keys.clear()
             self._hold_s = 0.0
             self._hud = MotionObservation()
+            self._aroma_expires = float("-inf")
             self._blocked = False
             self._land()
             if lost_observation:
@@ -267,6 +281,11 @@ class PlayerDeadReckoning:
     def advance(self, binding: ContextBinding, timestamp: float) -> bool:
         if not self._accepts(binding, timestamp):
             return False
+        # Integrate either side of an unreadable buff's expiry at its own speed,
+        # including when the next event arrives after a long poll interval.
+        if (self._clock is not None and self._clock < self._aroma_expires < timestamp
+                and (self._hud.aroma_active is None or self._hud.aroma_active and self._hud.stacks is None)):
+            self.advance(binding, self._aroma_expires)
         dt = 0.0 if self._clock is None else timestamp - self._clock
         right, forward = self._input_vector()
         if dt > 0 and self.position is not None:
@@ -292,12 +311,12 @@ class PlayerDeadReckoning:
         selected = "SHIFT" in self._keys if sample.sprint_active is None else sample.sprint_active
         return self._input_vector()[1] > 0 and selected and sample.exhausted is not True
 
-    def ground_speed(self):
+    def ground_speed(self) -> float:
         """Selected ground speed in client units/s, excluding settled endpoint bias."""
         sample = self._hud
         item = aroma_multiplier(sample.aroma_active, sample.stacks, self.config.faction, sample.aroma_potency)
         if item is None:
-            return None
+            item = self._last_aroma if self._clock is not None and self._clock < self._aroma_expires else 1.0
         load = self.config.encumbrance_multiplier(sample.encumbrance)
         if not isfinite(load) or load <= 0:
             raise ValueError("invalid encumbrance multiplier")
@@ -347,7 +366,7 @@ class PlayerDeadReckoning:
     def _integrate(self, dt: float, right: int, forward: int) -> None:
         speed = self.ground_speed()
         direction = self._direction(right, forward)
-        if self._blocked or direction is None or speed is None:
+        if self._blocked or direction is None:
             self._calibratable = False
             self._hold_s = 0.0
             return
@@ -368,27 +387,36 @@ class PlayerDeadReckoning:
             result = clip_motion(self._reference, self.position, delta)
             self.position = result.position
             self.wall_collision_unknown = result.wall_collision_unknown
-            if result.collided or result.position != target:
-                self._calibratable = False
+            self._clipped_hall_distance += hypot(target[0]-result.position[0], target[1]-result.position[1]) / scale
 
     def _learn_scale(self, xy: tuple[float, float]) -> None:
         if self._anchor is None or not self._calibratable:
             return
         hx, hy = self._hall_vector
         predicted = hypot(hx, hy)
+        # A brief graze need not discard a long observation. Accumulate lost
+        # motion so many tiny steps into an obstacle cannot masquerade as clear.
+        if self._clipped_hall_distance > min(.03, .1 * predicted):
+            return
         dx, dy = xy[0] - self._anchor[0], xy[1] - self._anchor[1]
         measured = hypot(dx, dy)
         # Reject sub-tap baselines and corrections pointing away from the prediction.
-        if predicted < 0.15 or measured <= 0 or hx*dx + hy*dy < 0.94 * predicted * measured:
+        if predicted < 0.15 or measured <= 0 or hx*dx + hy*dy < 0.82 * predicted * measured:
             return
         estimate = measured / predicted
         low, high = self.config.scale_bounds
         if not low <= estimate <= high:
             return
         old = self.structure_units_per_hall_width
-        if old is None or not self._scale_measured:
+        if old is None:
             path = clip_motion(self._reference, self._anchor, (dx, dy))
             if not path.collided and hypot(path.position[0]-xy[0], path.position[1]-xy[1]) < 1e-6:
+                self.structure_units_per_hall_width = estimate
+                self._scale_measured = True
+        elif not self._scale_measured:
+            # The actual integrated segments have already passed collision
+            # checks. A straight chord across a turn can cross an unrelated wall.
+            if 0.25 * old <= estimate <= 4 * old:
                 self.structure_units_per_hall_width = estimate
                 self._scale_measured = True
         elif 0.5 * old <= estimate <= 2 * old:
@@ -407,10 +435,12 @@ class PlayerDeadReckoning:
         self._anchor = self.position = xy
         self._land()
         self._hall_vector = (0.0, 0.0)
+        self._clipped_hall_distance = 0.0
         self._calibratable = True
         self._keys.clear()
         self._hold_s = 0.0
         self._blocked = False
         self._hud = MotionObservation()
+        self._aroma_expires = float("-inf")
         self.wall_collision_unknown = clip_motion(self._reference, xy, (0.0, 0.0)).wall_collision_unknown
         return True

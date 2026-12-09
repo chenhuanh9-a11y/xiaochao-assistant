@@ -14,11 +14,11 @@ from PySide6.QtCore import QObject, Property, QTimer, Qt, Signal, Slot
 
 if __package__:
     from . import player_hud_sensors as hud, player_motion_sensors as sensors
-    from .player_dead_reckoning import MotionObservation, PlayerContext, PlayerDeadReckoning
+    from .player_dead_reckoning import HUD_HOLD_SECONDS, MotionObservation, PlayerContext, PlayerDeadReckoning
 else:
     import player_hud_sensors as hud
     import player_motion_sensors as sensors
-    from player_dead_reckoning import MotionObservation, PlayerContext, PlayerDeadReckoning
+    from player_dead_reckoning import HUD_HOLD_SECONDS, MotionObservation, PlayerContext, PlayerDeadReckoning
 
 
 def _point(matrix, xy):
@@ -46,8 +46,10 @@ def project_marker(pose, display_to_structure, width, height):
 
 
 def resolve_anchor(source, cancelled):
-    """Worker only. Resolve a marker from the same frame that authorized the fit."""
-    display_point, bridge, frame, component, render, provider = source
+    """Worker only. Use the frame and structure retained by the verified fit."""
+    if cancelled():
+        return None
+    display_point, bridge, frame, component, render, reference, frame_time = source
     if display_point is None:
         from round_layer_group_commit import map_anchor_focus_point
         if not component or not component.get("bounds"):
@@ -60,10 +62,17 @@ def resolve_anchor(source, cancelled):
         if not detected:
             return None
         display_point = _point(np.linalg.inv(render), marker)
-    return _point(bridge, display_point), provider(cancelled)
+    heading = None
+    if frame is not None and frame_time is not None:
+        heading, _ = hud.read_heading(hud.crop_roi(frame, hud.HEADING_ROI))
+    return _point(bridge, display_point), reference, (heading, frame_time)
 
 
 class NativeSampler:
+    def __init__(self):
+        self.prefer_screen_dc = False
+        self._dc_hwnd = None
+
     def foreground(self, hwnd):
         api = ctypes.windll.user32
         return api.GetForegroundWindow() == hwnd and api.IsWindowVisible(hwnd) and not api.IsIconic(hwnd)
@@ -72,23 +81,48 @@ class NativeSampler:
         return {key for key, vk in (("W",87), ("A",65), ("S",83), ("D",68), ("SHIFT",16), ("SPACE",32))
                 if ctypes.windll.user32.GetAsyncKeyState(vk) & 0x8000}
 
-    def capture(self, hwnd):
-        from client_region_capture import client_capture_context, capture_client_region
+    def capture(self, hwnd, cancelled=lambda: False):
+        from client_region_capture import (CaptureContextChanged, client_capture_context,
+                                           capture_client_region, capture_screen_regions)
         ctx = client_capture_context(hwnd)
         w, h = ctx.full_client_size
         def rect(bounds):
             return tuple(round(n*s) for n, s in zip(bounds, (w,h,w,h)))
-        def grab(box):
-            return capture_client_region(hwnd, box, expected_context=ctx).frame_bgr
         flow_box = rect((55/2560,115/1417,285/2560,336/1417))
-        flow = grab(flow_box)
+        boxes = (flow_box, rect(hud.AROMA_BAR_ROI), rect((684/1334,450/750,731/1334,587/750)),
+                 rect(hud.SPRINT_ICON_ROI))
+        def check_context():
+            if cancelled() or not self.foreground(hwnd) or client_capture_context(hwnd) != ctx:
+                raise CaptureContextChanged("HUD capture context changed")
+        if hwnd != self._dc_hwnd:
+            self._dc_hwnd, self.prefer_screen_dc = hwnd, False
+        check_context()
+        frames = []
+        if not self.prefer_screen_dc:
+            for box in boxes:
+                if cancelled():
+                    raise CaptureContextChanged("HUD capture cancelled")
+                try:
+                    pixels = capture_client_region(hwnd, box, expected_context=ctx).frame_bgr
+                except OSError:
+                    break
+                if pixels.max() <= 4:
+                    break
+                frames.append(pixels)
+        used_screen = len(frames) != len(boxes)
+        if used_screen:
+            check_context()
+            frames = capture_screen_regions(ctx, boxes, cancelled=cancelled)
+        check_context()
+        self.prefer_screen_dc = used_screen
+        flow, bar, arc, icon = frames
         l,t,r,b = rect(hud.HEADING_ROI)
         x,y = flow_box[:2]
         heading = hud.read_heading(flow[t-y:b-y,l-x:r-x])[0]
-        aroma = hud.read_aroma(grab(rect(hud.AROMA_BAR_ROI)))
-        stamina = sensors.analyze_stamina_roi(grab(rect((684/1334,450/750,731/1334,587/750))))
-        sprint, _ = hud.read_sprint_icon(grab(rect(hud.SPRINT_ICON_ROI)))
-        return heading, aroma, stamina, cv2.resize(flow, (230,221)), sprint
+        stamina = (sensors.analyze_stamina_roi(arc) if arc.max() > 4
+                   else sensors.StaminaObservation(sensors.StaminaState.UNKNOWN))
+        image = cv2.resize(flow, (230,221)) if flow.max() > 4 else None
+        return heading, hud.read_aroma(bar), stamina, image, hud.read_sprint_icon(icon)[0]
 
 
 class TrackingSession:
@@ -109,11 +143,13 @@ class TrackingSession:
             self.engine.suspend(self.token, lost_observation=lost)
         self.keys = set()
         self.next_capture = 0
+        self.last_heading = None
+        self.heading_time = float("-inf")
         self.previous = None
         self.stamina = sensors.StaminaDebouncer()
         self.contact = sensors.WallContactDetector()
 
-    def anchor(self, point, reference, now):
+    def anchor(self, point, reference, now, heading_sample=(None, None)):
         identity = None if reference is None else (
             str(reference.path), reference.metadata.get("binding"), reference.metadata.get("structureVersionKey"))
         if self.token is None or self.reference_identity != identity:
@@ -123,6 +159,10 @@ class TrackingSession:
         if not self.engine.reanchor_from_big_map(self.token, now, point):
             return None
         self.reset_inputs()
+        heading, observed_at = heading_sample
+        if heading is not None and 0 <= now - observed_at < HUD_HOLD_SECONDS:
+            self.last_heading, self.heading_time = heading, observed_at
+            self.engine.observe(self.token, now, MotionObservation(heading_deg=heading))
         return self.engine.position, self.engine.heading_deg
 
     def tick(self, hwnd, now, cancelled):
@@ -137,12 +177,15 @@ class TrackingSession:
             keys = keys - {"SPACE"}
         capture = now >= self.next_capture
         if capture:
-            heading, aroma, raw, image, sprint = self.sampler.capture(hwnd)
+            heading, aroma, raw, image, sprint = self.sampler.capture(hwnd, cancelled)
         if cancelled():
             return None
         if not self.sampler.foreground(hwnd):
             self.reset_inputs(True)
             return None
+        if self.last_heading is not None and now >= self.heading_time + HUD_HOLD_SECONDS:
+            self.engine.expire_heading(self.token, self.heading_time + HUD_HOLD_SECONDS)
+            self.last_heading = None
         changes = self.keys ^ keys
         for key in changes - {"SPACE"}:
             self.engine.key_event(self.token, now, key, key in keys)
@@ -150,7 +193,11 @@ class TrackingSession:
         if capture:
             stamina = self.stamina.update(raw)
             blocked = None
-            if self.previous is not None:
+            if image is None:
+                self.previous = None
+                self.contact.reset()
+                blocked = False
+            elif self.previous is not None:
                 old, angle, then, old_keys = self.previous
                 stable = (heading is not None and angle is not None
                           and abs((heading-angle+180)%360-180) < 3 and now-then < 0.35)
@@ -159,7 +206,13 @@ class TrackingSession:
                                              view_stable=stable)
                 if result.state != sensors.ContactState.UNKNOWN:
                     blocked = result.state == sensors.ContactState.WALL
-            self.previous = image, heading, now, keys
+            if image is not None:
+                self.previous = image, heading, now, keys
+            # Only measured headings establish view stability for optical flow.
+            if heading is not None:
+                self.last_heading, self.heading_time = heading, now
+            elif now - self.heading_time <= HUD_HOLD_SECONDS:
+                heading = self.last_heading
             self.next_capture = now+0.1
             exhausted = None if stamina == sensors.StaminaState.UNKNOWN else stamina == sensors.StaminaState.NEAR_EMPTY
             self.engine.observe(self.token, now, MotionObservation(
@@ -254,7 +307,8 @@ class PlayerLiveTracker(QObject):
                 try:
                     anchor = None if cancel.is_set() else resolve_anchor(args, cancel.is_set)
                     if anchor is not None and not cancel.is_set():
-                        pose = session.anchor(*anchor, monotonic())
+                        point, reference, heading_sample = anchor
+                        pose = session.anchor(point, reference, monotonic(), heading_sample)
                         reason = "anchored" if pose is not None else "anchor-rejected"
                 except Exception as exc:
                     reason = f"anchor-error/{type(exc).__name__}"

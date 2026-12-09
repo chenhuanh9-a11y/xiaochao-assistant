@@ -1030,11 +1030,13 @@ class LiveRuntime:
         return self._s1_native_identity_scope(catalog, captured.context)
 
     def _register_material_proposal(self, render, frame, fit, captured, group, *, accepted=False,
-                                    candidate_only=False):
+                                    candidate_only=False, player_structure=None):
         # Worker only. Capture frames are already owned immutable BGR arrays.
         token = render["token"]
+        observation = self._last_observation or {}
         self._remember_proposals[token] = dict(context=self._steady_context(), frame=frame,
-            fit=fit, captured=captured, group=None if candidate_only else group,
+            fit=fit, captured=captured, group=None if candidate_only else group, playerStructure=player_structure,
+            frameTime=observation.get("created_at") if observation.get("frame") is frame else None,
             mapId=render["mapId"], floor=render["floor"], accepted=accepted)
         if candidate_only and self._s1_structure_session is not None:
             session = self._s1_structure_session
@@ -4298,7 +4300,8 @@ class LiveRuntime:
                         # current native frame/fit. The retired token cannot ACK.
                         self._register_material_proposal(self._render,
                             candidate_proposal["frame"], candidate_proposal["fit"],
-                            candidate_proposal["captured"], None, candidate_only=True)
+                            candidate_proposal["captured"], None, candidate_only=True,
+                            player_structure=candidate_proposal.get("playerStructure"))
                 else:
                     self._render = self._render_capture_context = None
                 if self._group is not None and staged_group is not None:
@@ -4408,15 +4411,11 @@ class LiveRuntime:
             if (tracking.get("verifiedPlayerSourceFrameGeneration") == row["generation"]
                     and tracking.get("verifiedPlayerSourceCycleId") == row["cycleId"]):
                 point = tracking.get("verifiedPlayerAuthorPoint")
-            engine, mid, floor = self._engine, row["mapId"], row["floor"]
-            def reference(cancelled):
-                scope = getattr(engine, "qt_resource_read_scope", None)
-                with scope(cancelled=cancelled) if scope else nullcontext():
-                    result = engine.qt_shared_provider("shared-structure", mid, floor)
-                    self._verify_resource_read_scope(engine)
-                    return result
+            # Hand off the already validated display's structure. The tracker
+            # never enters a package read scope or loads a mask during a fit.
             return row["frameId"], (point, sheet["playerDisplayBridge"], proposal["frame"],
-                proposal["fit"].get("observationComponent"), row["matrix"], reference)
+                proposal["fit"].get("observationComponent"), row["matrix"], proposal.get("playerStructure"),
+                proposal.get("frameTime"))
 
     @staticmethod
     def _reference_owner_context(row):
@@ -5862,7 +5861,7 @@ class LiveRuntime:
             self._fit_reporting.success(self._fit_reporting_scope())
             self._register_material_proposal(self._render, frame,
                 dict(success=True, selectedRouteCurrentFrameResidual=residual), captured, self._group,
-                accepted=material_accepted)
+                accepted=material_accepted, player_structure=previous.get("playerStructure") if previous else None)
         self._set_pose_phase("valid", "current-pose-refreshed", map_id, floor, frame_id, generation)
         self._notify("render-ready", reason="current-pose-refreshed", token=render_token, unchanged=True)
         if material_accepted:
@@ -6907,7 +6906,7 @@ class LiveRuntime:
                 liveAuthorization=live, evidenceKind=self._evidence_kind, **self._identity_fields())
             render_token = target_render["token"]
             self._register_material_proposal(target_render, frame, fit, captured, target_group,
-                candidate_only=provisional_operation)
+                candidate_only=provisional_operation, player_structure=display.get("playerStructure"))
             if identity_stage is not None:
                 if manual_choice is None and (self._render is None or not self._display_current(self._render)):
                     return self._receipt(action, payload, success=False, reason="sibling-source-authorization-expired", stale=True)
@@ -7091,7 +7090,7 @@ class LiveRuntime:
     @staticmethod
     def _display_layer(engine, map_id, floor, profile, *, variant_id="variant-01"):
         from client_route_preferences import prepare_display_layer
-        layer = prepare_display_layer(engine, map_id, floor, profile, variant_id=variant_id)
+        layer = prepare_display_layer(engine, map_id, floor, profile, variant_id=variant_id, include_structure=True)
         LiveRuntime._verify_resource_read_scope(engine)
         return layer
 

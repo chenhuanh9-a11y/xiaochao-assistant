@@ -100,6 +100,55 @@ def test_heading_rotation_opposing_keys_and_unknown_observation():
     assert engine.heading_deg is None and engine.position == (x, y)
 
 
+@pytest.mark.parametrize("active", [None, True])
+def test_unknown_item_moves_and_expires_last_known_multiplier(active):
+    engine, token = anchored(scale=25/.2730705767)
+    unknown = replace(NORTH, aroma_active=active, stacks=None)
+    engine.observe(token, 0, unknown)
+    engine.key_event(token, 0, "W", True)
+    engine.advance(token, 1)
+    assert engine.position[1] < ORIGIN[1] and engine.ground_speed() == 25
+    engine.observe(token, 1, replace(NORTH, aroma_active=True, stacks=100))
+    engine.observe(token, 1.1, unknown)
+    assert engine.ground_speed() == pytest.approx(33.75)
+    start = engine.position[1]
+    engine.advance(token, 3)
+    assert start - engine.position[1] == pytest.approx(1.4*33.75 + .5*25)
+    assert engine.ground_speed() == 25
+    engine.observe(token, 3, replace(NORTH, aroma_active=True, stacks=100))
+    engine.observe(token, 3.1, NORTH)
+    assert engine.ground_speed() == 25
+
+
+def test_turn_around_corner_learns_scale_without_sweeping_a_diagonal_chord():
+    engine, ref = PlayerDeadReckoning(), room()
+    ref.clean_mask[187:191,209:214] = 0
+    token = engine.bind_context(CONTEXT, ref)
+    engine.reanchor_from_big_map(token, 0, ORIGIN)
+    engine.observe(token, 0, NORTH)
+    engine.key_event(token, 0, "W", True)
+    engine.key_event(token, 1, "W", False)
+    engine.key_event(token, 1, "D", True)
+    engine.reanchor_from_big_map(token, 2, (225,175))
+    assert engine.structure_units_per_hall_width == pytest.approx(25/.29894, rel=.001)
+    learned = engine.structure_units_per_hall_width
+    engine.observe(token, 2, NORTH)
+    engine.key_event(token, 2, "D", True)
+    engine.reanchor_from_big_map(token, 3, (253,189))
+    assert learned < engine.structure_units_per_hall_width < 105
+
+
+@pytest.mark.parametrize(("wall_row","learns"), [(185,True), (195,False)])
+def test_scale_distinguishes_a_graze_from_sustained_clipping(wall_row, learns):
+    engine, token = anchored()
+    engine._reference.clean_mask[wall_row, :] = 0
+    engine.key_event(token, 0, "W", True)
+    for step in range(1, 101):
+        engine.advance(token, step / 100)
+    engine.reanchor_from_big_map(token, 1, (200, 183))
+    assert (engine.structure_units_per_hall_width > 50) == learns
+
+
 def test_aroma_curve_and_encumbrance_compose_for_both_gaits():
     curve = [aroma_multiplier(True, stacks) for stacks in range(101)]
     assert curve == sorted(curve)

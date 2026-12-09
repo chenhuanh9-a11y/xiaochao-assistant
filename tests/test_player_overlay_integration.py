@@ -57,7 +57,7 @@ class Sampler:
         return self.focused
     def keys(self):
         return self.held
-    def capture(self, hwnd):
+    def capture(self, hwnd, cancelled):
         return (0, (False,0,1), StaminaObservation(StaminaState.NORMAL),
                 np.zeros((40,40), np.uint8), self.sprint)
 
@@ -75,9 +75,11 @@ def test_committed_frame_to_structure_anchor(mode):
         _capture_is_current=lambda *a: True, _identity_fields=lambda: dict(identityLocked=True, durableMapId="map"),
         _verify_resource_read_scope=lambda e: None,
         _engine=SimpleNamespace(qt_shared_provider=lambda *a:ref),
-        _remember_proposals={"sheet":dict(frame=np.zeros((100,100,3),np.uint8),fit={},group=group)})
+        _remember_proposals={"sheet":dict(frame=np.zeros((100,100,3),np.uint8),fit={},group=group,
+                                        playerStructure=ref)})
     frame, args = LiveRuntime.player_anchor_source(runtime,"sheet",None)
-    assert resolve_anchor(args,lambda:False)[0] == (24,36)
+    xy, structure, _ = resolve_anchor(args,lambda:False)
+    assert xy == (24,36) and structure is ref
     assert LiveRuntime.player_anchor_source(runtime,"sheet",frame) is None
     row["transient"] = True
     assert LiveRuntime.player_anchor_source(runtime,"sheet",None) is None
@@ -169,7 +171,7 @@ def test_material_ack_first_move_reopen_and_clear(gui, aligned_runtime, close_be
         last = tracker.marker.copy()
         assert last and not tracker.timer.isActive()
         tracker.sync(rt.reference_payload(), 12, False, ("next-frame",
-            ((40,30), np.eye(3), None,None,None,lambda cancelled:None)))
+            ((40,30), np.eye(3), None,None,None,None,None)))
         assert tracker.marker == last
         wait(gui, lambda: tracker.marker.get("u") == .4)
         assert tracker.marker["v"] == .5
@@ -189,15 +191,58 @@ def test_close_anchor_revoked_on_floor_change(aligned_runtime):
     assert rt.player_anchor_source("sheet", None) is None
 
 
+def test_open_map_anchor_reuses_fit_reference_without_worker_resource_reads(aligned_runtime, gui):
+    from contextlib import contextmanager
+    rt = aligned_runtime
+    ref = reference()
+    ref.metadata["binding"] = dict(mapId="map", floor="1")
+    reads = []
+    @contextmanager
+    def read_scope():
+        reads.append("enter")
+        yield
+        reads.append("exit")
+    def provider(*args):
+        reads.append("reference")
+        return ref
+    rt._engine.qt_resource_read_scope = read_scope
+    rt._engine.qt_shared_provider = provider
+    layer = rt._display_layer(rt._engine, "map", "1", "shared-structure")
+    rt._register_material_proposal(rt._render, None, {}, None, rt._group, player_structure=layer["playerStructure"])
+    assert rt.acknowledge_render_material("render")["success"]
+    tracker = PlayerLiveTracker(sampler=Sampler())
+    try:
+        tracker.sync(rt.reference_payload(), 12, False, rt.player_anchor_source("sheet", None))
+        wait(gui, lambda:tracker.ready)
+        tracker._tick()
+        assert tracker.pending is None and not tracker.timer.isActive()
+        assert reads == ["enter","reference","exit"]
+        assert tracker.session.engine._reference is ref
+    finally:
+        tracker.shutdown()
+
+
 def test_recorded_map_anchor_without_precomputed_component():
     import cv2
     path = ROOT / "experiments/dead_reckoning_calibration/formal/hall_off/00_map0.jpg"
     if not path.is_file():
         pytest.skip("phase-one map capture unavailable")
     frame = cv2.imread(str(path))
-    point, _ = resolve_anchor((None, np.eye(3), frame, None, np.eye(3), lambda _:None), lambda:False)
+    point, _, _ = resolve_anchor((None, np.eye(3), frame, None, np.eye(3), None, None), lambda:False)
     # Independent phase-one hall_analysis.player measurement of the yellow disc.
     assert point == pytest.approx((754.23,374.65), abs=1)
+
+
+def test_initial_heading_from_timestamped_map_hud():
+    import cv2
+    path = ROOT / "experiments/dead_reckoning_calibration/formal/heading/map00.jpg"
+    if not path.is_file():
+        pytest.skip("phase-one map capture unavailable")
+    frame = cv2.imread(str(path))
+    point, ref, sample = resolve_anchor(((50,50), np.eye(3), frame, None, None, None, 5), lambda:False)
+    s = TrackingSession(PlayerContext("difficult","map","1","res",3), Sampler())
+    assert s.anchor(point, ref, 5.5, sample)[1] == pytest.approx(115, abs=3)
+    assert s.anchor(point, ref, 8, sample)[1] is None
 
 
 def test_space_native_poll_and_simultaneous_takeoff(monkeypatch):
@@ -231,7 +276,7 @@ def test_owner_reprojection_lifetime_and_qml_image_geometry(gui, tmp_path):
     tracker = PlayerLiveTracker(sampler=Sampler())
     tracker.sampler.held = set()
     data = sheet()
-    source = ("frame", ((30,20), np.eye(3), None,None,None,lambda cancelled:reference()))
+    source = ("frame", ((30,20), np.eye(3), None,None,None,reference(),None))
     try:
         tracker.sync(data,12,False,source)
         wait(gui,lambda:tracker.ready)
@@ -302,11 +347,83 @@ def test_native_sampler_requests_four_context_bound_client_rectangles(monkeypatc
         assert hwnd == 41 and expected_context is ctx
         boxes.append(box)
         l,t,r,b = box
-        return SimpleNamespace(frame_bgr=np.zeros((b-t,r-l,3),np.uint8))
+        return SimpleNamespace(frame_bgr=np.full((b-t,r-l,3),8,np.uint8))
     monkeypatch.setattr(capture,"client_capture_context",lambda hwnd:ctx)
     monkeypatch.setattr(capture,"capture_client_region",grab)
+    monkeypatch.setattr(NativeSampler,"foreground",lambda self,hwnd: True)
     heading, aroma, _, flow, sprint = NativeSampler().capture(41)
     assert heading is None and aroma[0] is None and flow.shape == (221,230,3)
     assert sprint is None and len(boxes) == 4
     assert boxes[-1] == (157, 1289, 242, 1364)
     assert all((r-l)*(b-t)<60000 for l,t,r,b in boxes)
+
+
+def test_black_client_falls_back_to_screen_then_bridges_short_hud_gap(monkeypatch):
+    import cv2
+    import client_region_capture as capture
+    import player_hud_sensors as hud
+    from player_motion_sensors import WallContactDetector
+    ctx = capture.ClientCaptureContext((2560,1417),(-2800,40,-240,1457),144)
+    client_calls, screen_calls = [], []
+    dark = False
+    def client(hwnd, rect, *, expected_context):
+        assert expected_context == ctx
+        client_calls.append(rect)
+        l,t,r,b = rect
+        return SimpleNamespace(frame_bgr=np.zeros((b-t,r-l,3), np.uint8))
+    def desktop(dc, rectangles, *, cancelled):
+        assert dc == 0
+        assert not cancelled()
+        screen_calls.append(rectangles)
+        regions = [np.zeros((b-t,r-l,3), np.uint8) for l,t,r,b in rectangles]
+        if not dark:
+            l,t,r,b = (round(n*s) for n,s in zip(hud.HEADING_ROI, (2560,1417)*2))
+            x, y = rectangles[0][:2]
+            x -= ctx.client_screen_bounds[0]
+            y -= ctx.client_screen_bounds[1]
+            cone = regions[0][t-y:b-y, l-x:r-x]
+            cv2.ellipse(cone, (70,69), (60,60), 0,236,304, (90,90,90), -1)
+            cv2.circle(cone, (70,42), 4, (0,210,245), -1)
+        return regions
+    monkeypatch.setattr(capture, "client_capture_context", lambda hwnd:ctx)
+    monkeypatch.setattr(capture, "capture_client_region", client)
+    monkeypatch.setattr(capture, "_NATIVE", SimpleNamespace(capture_regions=desktop))
+    sampler = NativeSampler()
+    monkeypatch.setattr(sampler, "foreground", lambda hwnd:True)
+    monkeypatch.setattr(sampler, "keys", lambda:{"W"})
+    session = TrackingSession(PlayerContext("difficult","map","1","res",3), sampler)
+    session.anchor((300,300), None, 0)
+    xy, angle = session.tick(12,0,lambda:False)
+    assert xy == (300,300) and abs((angle+180)%360-180) <= 3
+    assert screen_calls[0][0] == (-2745,155,-2515,376)
+    assert len(screen_calls[0]) == 4 and sampler.prefer_screen_dc
+    dark = True
+    monkeypatch.setattr(WallContactDetector, "update", lambda *a,**k:pytest.fail("black frame passed to flow"))
+    for i in range(1,14):
+        xy, held_angle = session.tick(12,i*.11,lambda:False)
+        assert held_angle == angle and session.previous is None
+    assert xy[1] < 270 and len(client_calls) == 1
+    xy, expired = session.tick(12,1.6,lambda:False)
+    assert expired is None and session.tick(12,1.8,lambda:False)[0] == xy
+    dark = False
+    session.tick(12,2,lambda:False)
+    assert session.tick(12,2.05,lambda:False)[0][1] < xy[1]
+
+
+@pytest.mark.parametrize("change", ["focus","geometry"])
+def test_discard_desktop_capture_on_context_change(monkeypatch, change):
+    import client_region_capture as capture
+    ctx = capture.ClientCaptureContext((1000,600),(10,20,1010,620),96)
+    sampled = []
+    def screen(*args, **kwargs):
+        sampled.append(True)
+        return []
+    sampler = NativeSampler()
+    monkeypatch.setattr(sampler, "foreground", lambda hwnd:not (sampled and change == "focus"))
+    monkeypatch.setattr(capture, "client_capture_context", lambda hwnd:
+        capture.ClientCaptureContext((1000,600),(20,20,1020,620),96) if sampled and change == "geometry" else ctx)
+    monkeypatch.setattr(capture, "capture_client_region", lambda *a, **k:
+        SimpleNamespace(frame_bgr=np.zeros((20,20,3),np.uint8)))
+    monkeypatch.setattr(capture, "capture_screen_regions", screen)
+    with pytest.raises(capture.CaptureContextChanged):
+        sampler.capture(12)

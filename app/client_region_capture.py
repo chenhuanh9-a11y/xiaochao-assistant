@@ -150,8 +150,13 @@ class _Win32RegionBackend:
                                     (point.x, point.y, point.x + width, point.y + height), dpi)
 
     def capture(self, hwnd: int, roi: Rect) -> np.ndarray:
-        x, y, right, bottom = roi
-        width, height = right - x, bottom - y
+        return self.capture_regions(hwnd, (roi,))[0]
+
+    def capture_regions(self, hwnd, rectangles, *, cancelled=None):
+        # Pack disjoint rectangles vertically in one small DIB. Only the
+        # requested areas get copied, even at opposite ends of the desktop.
+        sizes = [(r-l, b-t) for l,t,r,b in rectangles]
+        width, height = max(w for w,h in sizes), sum(h for w,h in sizes)
         source = self.user32.GetDC(hwnd)
         if not source:
             raise ctypes.WinError(ctypes.get_last_error())
@@ -173,8 +178,13 @@ class _Win32RegionBackend:
             if not old or old == ctypes.c_void_p(-1).value:
                 old = None
                 raise ctypes.WinError(ctypes.get_last_error())
-            if not self.gdi32.BitBlt(memory, 0, 0, width, height, source, x, y, 0x00CC0020):
-                raise ctypes.WinError(ctypes.get_last_error())
+            offset = 0
+            for (x, y, _, _), (w, h) in zip(rectangles, sizes):
+                if cancelled is not None and cancelled():
+                    raise CaptureContextChanged("ROI batch cancelled")
+                if not self.gdi32.BitBlt(memory, 0, offset, w, h, source, x, y, 0x00CC0020):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                offset += h
             # GDI may batch the copy. CPU access to DIB bits must follow its
             # completion on this capture thread, not merely BitBlt's return.
             if not self.gdi32.GdiFlush():
@@ -185,9 +195,15 @@ class _Win32RegionBackend:
             # ROIs are valid captures; readiness is the caller's decision.
             try:
                 import cv2
-                return cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR)
+                pixels = cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR)
             except Exception:
-                return np.array(bgra[:, :, :3], copy=True, order='C')
+                pixels = np.array(bgra[:, :, :3], copy=True, order='C')
+            offset = 0
+            regions = []
+            for w, h in sizes:
+                regions.append(pixels[offset:offset+h, :w])
+                offset += h
+            return regions
         finally:
             if old:
                 self.gdi32.SelectObject(memory, old)
@@ -206,6 +222,15 @@ def client_capture_context(hwnd: int, *, _backend=None) -> ClientCaptureContext:
     if backend is None:
         raise OSError('client rectangle capture requires Windows')
     return backend.context(hwnd)
+
+
+def capture_screen_regions(context, client_rectangles, *, cancelled=None):
+    """Read only these visible client areas from the desktop DC in physical pixels."""
+    if _NATIVE is None:
+        raise OSError('desktop rectangle capture requires Windows')
+    sx, sy = context.client_screen_bounds[:2]
+    rectangles = [clip_client_rectangle(box, context.full_client_size) for box in client_rectangles]
+    return _NATIVE.capture_regions(0, [(sx+l, sy+t, sx+r, sy+b) for l,t,r,b in rectangles], cancelled=cancelled)
 
 
 def capture_client_region(
