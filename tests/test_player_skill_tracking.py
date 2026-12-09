@@ -35,7 +35,7 @@ class Inputs:
         return self.held.copy()
 
     def capture(self, hwnd, cancelled, *, extra_rois=()):
-        result = (0., (self.active,0,1), StaminaObservation(StaminaState.NORMAL), None, False)
+        result = (0., (self.active,0,1), (StaminaObservation(StaminaState.NORMAL), None), None, False)
         if extra_rois == (hud.SKILL_ICON_ROI,):
             return (*result, [self.icon])
         if extra_rois == hud.DAMAGE_EDGE_ROIS:

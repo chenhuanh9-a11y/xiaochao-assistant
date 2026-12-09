@@ -53,9 +53,18 @@ class EncumbranceMultiplierProvider(Protocol):
 
 
 def encumbrance_multiplier(state: EncumbranceState) -> float:
-    excess = max(0.0, (state.weight or 0.0) - 45)
-    penalty = (0.008, 0.007, 0.006)[state.upgrade_level - 1]
-    return 1.0 - min(0.40, penalty * excess)
+    heavy, overloaded, penalty = ((55, 70, .008), (60, 70, .007), (60, 75, .006))[state.upgrade_level - 1]
+    weight = state.weight
+    if weight is None:
+        if state.category == "medium":
+            weight = (45 + heavy) / 2
+        elif state.category == "heavy":
+            weight = (heavy + overloaded) / 2
+        elif state.category == "overloaded":
+            weight = overloaded + 12.5
+        else:
+            return 1.0
+    return 1.0 - min(.40, penalty * max(0., weight - 45))
 
 
 _GROUND_SPEED = {"survivor": (25.0, 46.0), "hunter": (27.5, 50.6)}

@@ -284,6 +284,17 @@ def test_load_penalties(weight,multipliers):
             for n in (1,2,3)] == pytest.approx(multipliers)
 
 
+@pytest.mark.parametrize("category,expected", [
+    (None, (1., 1., 1.)), ("light", (1., 1., 1.)), ("medium", (.960, .9475, .955)),
+    ("heavy", (.860, .860, .865)), ("overloaded", (.700, .7375, .745)),
+])
+def test_load_tier_estimates_and_measured_weight_precedence(category, expected):
+    for level, estimate, exact in zip((1, 2, 3), expected, (.8, .825, .85)):
+        assert encumbrance_multiplier(EncumbranceState(category, None, level)) == pytest.approx(estimate)
+        assert encumbrance_multiplier(EncumbranceState(category, 70, level)) == pytest.approx(exact)
+        assert encumbrance_multiplier(EncumbranceState(category, 200, level)) == .60
+
+
 @pytest.mark.parametrize(("skill","speed"),[
     (SkillState(dash=True,pickup=True),116), (SkillState(pickup=True),25*1.35*1.1),
     (SkillState(treasure_route=True),25*1.35*1.10), (SkillState(hit_boost=True),25*1.35*1.15),

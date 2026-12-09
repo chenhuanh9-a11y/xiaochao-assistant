@@ -58,7 +58,7 @@ class Sampler:
     def keys(self):
         return self.held
     def capture(self, hwnd, cancelled):
-        return (0, (False,0,1), StaminaObservation(StaminaState.NORMAL),
+        return (0, (False,0,1), (StaminaObservation(StaminaState.NORMAL), None),
                 np.zeros((40,40), np.uint8), self.sprint)
 
 

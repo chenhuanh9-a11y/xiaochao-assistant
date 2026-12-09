@@ -13,6 +13,8 @@ import numpy as np
 
 HEADING_ROI = (0.039, 0.110, 0.094, 0.208)
 SPRINT_ICON_ROI = (82/1334, 682/750, 126/1334, 722/750)
+# Bounds include the small animation offset of the glyph alongside the arc.
+ENCUMBRANCE_ICON_ROI = (496/1024, 376/576, 540/1024, 426/576)
 AROMA_ICON_ROI = (0.186, 0.015, 0.221, 0.075)
 AROMA_DIGITS_ROI = (0.194, 0.055, 0.213, 0.075)
 # One small acquisition covering the calibrated slot and its two neighbours.
@@ -30,6 +32,58 @@ def _canonical(roi, size):
             or roi.shape[2] != 3 or min(roi.shape[:2]) < 12):
         return None
     return roi if roi.shape[:2] == size[::-1] else cv2.resize(roi, size)
+
+
+def _bag_shape(width, height, outline):
+    shape = np.zeros((height, width), np.uint8)
+    cv2.fillPoly(shape, [np.array(outline, np.int32)], 1)
+    return shape.astype(bool)
+
+
+# Relative silhouette geometry only. The upright glyph has a narrow raised
+# head on the right. The overloaded figure leans forward and is wider.
+_UPRIGHT = _bag_shape(16, 22, [(7,3),(10,0),(14,0),(15,3),(13,9),(15,19),
+                                (13,21),(9,21),(7,18),(5,21),(0,17),(2,11),(5,7),(8,8)])
+_HEAVY = _bag_shape(16, 22, [(11,2),(13,0),(15,0),(15,5),(13,8),(15,17),
+                              (11,20),(5,21),(1,17),(0,12),(2,8),(5,5),(9,5),(10,8)])
+_LEANING = _bag_shape(25, 20, [(0,6),(5,4),(8,0),(14,0),(18,4),(20,2),(24,2),
+                                (24,7),(18,10),(16,18),(13,19),(9,16),(4,15)])
+
+
+def read_encumbrance_icon(roi):
+    """Classify the coloured load glyph; a blank capture supplies no evidence."""
+    tile = _canonical(roi, (44, 50))
+    if tile is None or tile.max() <= 4 or np.all(tile == tile[0, 0]):
+        return None, 0.
+    hsv = cv2.cvtColor(tile, cv2.COLOR_BGR2HSV)
+    warm = cv2.bitwise_or(cv2.inRange(hsv, (0, 40, 130), (36, 255, 255)),
+                          cv2.inRange(hsv, (169, 40, 130), (179, 255, 255)))
+    count, labels, stats, centers = cv2.connectedComponentsWithStats(warm)
+    for i in range(1, count):
+        x, y, w, h, area = stats[i]
+        cx, cy = centers[i]
+        if not (17 <= cx <= 33 and 16 <= cy <= 32 and 115 <= area <= 460):
+            continue
+        mask = labels[y:y+h, x:x+w] == i
+        hue, sat, _ = np.median(hsv[y:y+h, x:x+w][mask], axis=0)
+        # Red straddles the HSV wrap point, so count both tails together.
+        hues = hsv[y:y+h, x:x+w, 0][mask]
+        if np.mean((hues <= 6) | (hues >= 169)) >= .8 and sat >= 80:
+            category, shape = "overloaded", _LEANING
+        elif 10 <= hue <= 19 and sat >= 100:
+            category, shape = "heavy", _HEAVY
+        elif 19 <= hue <= 34 and 45 <= sat <= 125:
+            category, shape = "medium", _UPRIGHT
+        else:
+            continue
+        sh, sw = shape.shape
+        if not (.72*sw <= w <= 1.3*sw and .72*sh <= h <= 1.3*sh):
+            continue
+        glyph = cv2.resize(mask.astype(np.uint8), (sw, sh), interpolation=cv2.INTER_NEAREST)
+        score = np.count_nonzero(glyph & shape) / np.count_nonzero(glyph | shape)
+        if score >= .74:
+            return category, float(score)
+    return "light", 1.
 
 
 # Quantized local contrast of the running figure in hall_off/00_moving0_001.

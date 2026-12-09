@@ -92,7 +92,11 @@ class NativeSampler:
         def rect(bounds):
             return tuple(round(n*s) for n, s in zip(bounds, (w,h,w,h)))
         flow_box = rect((55/2560,115/1417,285/2560,336/1417))
-        boxes = (flow_box, rect(hud.AROMA_BAR_ROI), rect((684/1334,450/750,731/1334,587/750)),
+        arc_box = rect((684/1334,450/750,731/1334,587/750))
+        bag_box = rect(hud.ENCUMBRANCE_ICON_ROI)
+        body_box = (min(arc_box[0], bag_box[0]), min(arc_box[1], bag_box[1]),
+                    max(arc_box[2], bag_box[2]), max(arc_box[3], bag_box[3]))
+        boxes = (flow_box, rect(hud.AROMA_BAR_ROI), body_box,
                  rect(hud.SPRINT_ICON_ROI)) + tuple(rect(roi) for roi in extra_rois)
         def check_context():
             if cancelled() or not self.foreground(hwnd) or client_capture_context(hwnd) != ctx:
@@ -118,15 +122,41 @@ class NativeSampler:
             frames = capture_screen_regions(ctx, boxes, cancelled=cancelled)
         check_context()
         self.prefer_screen_dc = used_screen
-        flow, bar, arc, icon = frames[:4]
+        flow, bar, body, icon = frames[:4]
+        def body_crop(box):
+            left, top = body_box[:2]
+            x0, y0, x1, y1 = box
+            return body[y0-top:y1-top, x0-left:x1-left]
+        arc = body_crop(arc_box)
+        load, _ = hud.read_encumbrance_icon(body_crop(bag_box))
         l,t,r,b = rect(hud.HEADING_ROI)
         x,y = flow_box[:2]
         heading = hud.read_heading(flow[t-y:b-y,l-x:r-x])[0]
         stamina = (sensors.analyze_stamina_roi(arc) if arc.max() > 4
                    else sensors.StaminaObservation(sensors.StaminaState.UNKNOWN))
         image = cv2.resize(flow, (230,221)) if flow.max() > 4 else None
-        result = heading, hud.read_aroma(bar), stamina, image, hud.read_sprint_icon(icon)[0]
+        result = heading, hud.read_aroma(bar), (stamina, load), image, hud.read_sprint_icon(icon)[0]
         return (*result, frames[4:]) if extra_rois else result
+
+
+class LoadDebouncer:
+    """Two consecutive observations confirm a tier. A short HUD gap retains it."""
+    hold_seconds = .6
+
+    def __init__(self):
+        self.current = self.candidate = None
+        self.last_seen = float("-inf")
+
+    def update(self, raw, now):
+        if now - self.last_seen > self.hold_seconds:
+            self.current = self.candidate = None
+        if raw is not None:
+            if raw == self.candidate:
+                self.current = raw
+            if raw == self.current or self.current is None:
+                self.last_seen = now
+        self.candidate = raw
+        return self.current
 
 
 class TrackingSession:
@@ -153,6 +183,7 @@ class TrackingSession:
         self.heading_time = float("-inf")
         self.previous = None
         self.stamina = sensors.StaminaDebouncer()
+        self.load = LoadDebouncer()
         self.contact = sensors.WallContactDetector()
         self.actions = SkillInputs(self.options)
 
@@ -225,7 +256,9 @@ class TrackingSession:
             self.engine.key_event(self.token, now, key, key in keys)
         self.keys = keys
         if capture:
-            stamina = self.stamina.update(raw)
+            raw_stamina, raw_load = raw
+            stamina = self.stamina.update(raw_stamina)
+            load = self.load.update(raw_load, now)
             blocked = None
             if image is None:
                 self.previous = None
@@ -251,7 +284,7 @@ class TrackingSession:
             exhausted = None if stamina == sensors.StaminaState.UNKNOWN else stamina == sensors.StaminaState.NEAR_EMPTY
             self.engine.observe(self.token, now, MotionObservation(
                 heading, exhausted, aroma[0], aroma[1], blocked, sprint_active=sprint,
-                encumbrance=EncumbranceState(upgrade_level=self.options.upgrade_level),
+                encumbrance=EncumbranceState(category=load, upgrade_level=self.options.upgrade_level),
                 skill_state=SkillState(treasure_route=self.options.role == "sage" and self.options.treasure_route)))
         self.actions.update(self.engine, self.token, now, keys, sampled=capture, extras=extras, aroma=active)
         # A poll has one timestamp. Resolve its direction, gait and HUD before
