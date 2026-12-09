@@ -1,0 +1,174 @@
+"""Offline HUD readers. Inputs are uint8 BGR crops in normalized client coordinates.
+
+Crop with crop_roi or request the equivalent pixel rectangle from capture.
+Canonical sampling grids are the 2560x1417 heading and 1334x750 status HUDs.
+"""
+
+import base64
+import zlib
+
+import cv2
+import numpy as np
+
+
+HEADING_ROI = (0.039, 0.110, 0.094, 0.208)
+AROMA_ICON_ROI = (0.186, 0.015, 0.221, 0.075)
+AROMA_DIGITS_ROI = (0.194, 0.055, 0.213, 0.075)
+# One small acquisition covering the calibrated slot and its two neighbours.
+AROMA_BAR_ROI = (194/1334, 11/750, 349/1334, 56/750)
+
+
+def crop_roi(frame, bounds):
+    h, w = frame.shape[:2]
+    x0, y0, x1, y1 = (round(n * size) for n, size in zip(bounds, (w, h, w, h)))
+    return frame[y0:y1, x0:x1]
+
+
+def _canonical(roi, size):
+    if (not isinstance(roi, np.ndarray) or roi.dtype != np.uint8 or roi.ndim != 3
+            or roi.shape[2] != 3 or min(roi.shape[:2]) < 12):
+        return None
+    return roi if roi.shape[:2] == size[::-1] else cv2.resize(roi, size)
+
+
+_Y, _X = np.mgrid[-66:67, -66:67]
+_ANNULUS = np.where((_X**2 + _Y**2 > 22**2) & (_X**2 + _Y**2 < 34**2))
+_ANGLE = np.deg2rad(np.arange(360))[:, None]
+_RADII = np.arange(32, 59)
+_RY = np.rint(66 - np.cos(_ANGLE)*_RADII).astype(int)
+_RX = np.rint(66 + np.sin(_ANGLE)*_RADII).astype(int)
+_WINDOW = np.arange(-8, 9)[:, None]
+_INSIDE = _WINDOW + [-29, -27, 27, 29]
+_OUTSIDE = _WINDOW + [-43, -41, 41, 43]
+
+
+def read_heading(roi):
+    """Return clockwise degrees from map-up and a 0..1 evidence score."""
+    im = _canonical(roi, (141, 139))
+    if im is None:
+        return None, 0.0
+    patch = im[3:136, 4:137]
+    hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+    h, s, v = hsv[_ANNULUS].T
+    gold = (h >= 15) & (h <= 41) & (s > 100) & (v > 124)
+    if gold.sum() < 15:
+        return None, 0.0
+    ys, xs = _ANNULUS
+    x, y = xs[gold] - 66, ys[gold] - 66
+    concentration = np.hypot(x.sum(), y.sum()) / np.hypot(x, y).sum()
+    if concentration < 0.75:
+        return None, 0.0
+    bearing = np.degrees(np.arctan2(x.sum(), -y.sum())) % 360
+    grey = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
+    if cv2.Laplacian(grey, cv2.CV_16S)[_ANNULUS].std() < 3:
+        return None, 0.0
+    # Only the flanks near the pointer can contribute to this search.
+    angles = np.r_[np.arange(-51, -18), np.arange(19, 52)] + round(bearing)
+    samples = grey[_RY[angles % 360], _RX[angles % 360]]
+    profile = np.zeros(360, dtype=np.int16)
+    profile[angles % 360] = np.partition(samples, 13, axis=1)[:, 13]
+    scores = (profile[(_INSIDE + round(bearing)) % 360]
+              - profile[(_OUTSIDE + round(bearing)) % 360]).mean(axis=1)
+    best = int(scores.argmax())
+    strength = scores[best]
+    if strength < 5:
+        return None, 0.0
+    refined = round(bearing) + best - 8 if strength > 10 else bearing
+    return float((bearing + 0.3*(refined-bearing)) % 360), float(concentration * min(1, strength/25))
+
+
+# Phase-1 TRAIN glyphs, 4-bit contrast-normalized features. First two are
+# wind and party icons (25x23), then the eleven observed 0..100 labels (15x25).
+_PACKED = (
+    b"c-lRce{2)y8OKSg{kes^KqaOs&b{Z59|gPIYbeo34{~<8X=>cYcG7=_OGun{>hK7yoiId}K<sn=nCS?`mre6ZtBz"
+    b"RetTEO<+G!EpRISsfH~M2RX;`G|iqOVupX0=KoO|}19r*A2-22-4-1olE^DJl)Mc_E=U^up@MLaxj>In@cK`DrR6"
+    b"Q+zlyS0HA`z9lvuD@{&cwg*`c<swudBUL{^4N+zhfh&^I^ke5N3h^Ufvrl-M8G?|V1sF%7qG&6%n%9r37f`CZLlF"
+    b"8YS{$|!U^pFM;sq?!;gfm-CP|0-7Hy+zmP|V=`JWrl8^=GGLg2!7vv0ygF(dJE_m~sgct3r5+#14OX3I%mOMN$Zh"
+    b"R>bckapCR|R*e=Mvcuq7wX%)gWn!Fyo$(c_n+ayGq>a9M}Dc?2+zEozTy5SHG@UZ}m2_I~&|%4r%}Jw$tv_ty{Ki"
+    b"G4VN5Y-!+lLh8DKBV<!I@c39jD^PFcIf8dM)ObT6lIa9`M|c6R*F53{N<_*0Eg@FPD%Jl7e<g{MXlf$jIaP>RNOa"
+    b"yh(BYBVuVMj3u?J4{flf#Ue*0~xQh;%MWOy^i7j~$KSTD<9>;t$$-B5L48HW<t32;6L)$amOl7v-!JkOxe+XHYk3"
+    b"#BOl@hN~}7OH-L)!hIqOHg$KfDTZK1DFyr0R0C12@JD<H}Pc26gdXxMXBqb%?D<s<{bdTjuzO6SMj}fG4RaZKdHk"
+    b"X3Ga}hxWQz1x@^9f8{Gbq4%ulUKCJ{-^1%G%RYF~1Pg3@OTmljGiy`G!sWM>65!x44L&|*ejaI+}h9?uRI`>ydla"
+    b"9$$V;2L|z1&`L^o^;i79BkZ9Ehl+u|#CFr<7cFp`K9H@TdiJ)M{8Yi}vHDj{caz%-&x*>CWq3!Xx_;*65f8zz?zu"
+    b"z^>megV!LuQ-*c$gT0!`NusA8EG4L{8jM(xT{o8QvzE%5V=(HCTdI)OJ@NU$$*AWBeDoYNwwDK0Y_Fze(v;`Z5p`"
+    b"}ca;Pe_LZeMr6RFD~_Z8BTmy8Z=E|mzCc_DLD{z^+MEGFV71l~ASh$UhvZEj5wyPzD?R87-dI~B*?*_Sl+9Kg)Wx"
+    b"2$yEb+6Ri$sh<u8?yIGqz9I&Q+kb^IPI&@lAV&PnLMRl_mpm|mFw)Dm*Gjn#w;d##QFMT{&J1oHyKiHPOTw(M|p7"
+    b"Ka=<%h@J)G=j!ewqM*yi69<dcvby1yx8Dc~BZY`#rW!Ho{yS8{Sv;O{X2(oM1LTVlZ(%1!+Nli<o=6&AY8oPFm!S"
+    b"v7nyve=;iU8HUb@pAbbVaVS^Hk2<VOh6aUCK*D>0y?jUSlV1^pzKWVElpED{F*$mADKRll?sH^GTm(%FhAcQKrsO"
+    b"ucFv<Ci@v@U+8-|i5&voR&Y8)BOtb{SaJeva}5O!=P5L1hTWgKeBp5VE?nW^aKYyr8XM2THPQ(crw<QKyf`3<ZL@"
+    b"oQzGnf>JU;H+^xe!1|BxM~7ANZLnD^T{Z2GRaS3s`RGUFIjg28v;e%<$w^K?OG^~^*A2Vr{M^u02qMnnGJ*~h<;6"
+    b"O$NZ^;qH2A_vX3LQK=n0%Lbua;EPI^)xUT&Wy-+Q;P}BNuhy<V}(>Ik<ip&o?vF?%meMB%Zk3AOr<b0b3erf+;@G"
+    b"H@?Dr}fbFj%J4N>R`ulHJU=#>1*;Y3G`Y(|Gn?c`6zvc2ARMsGCPN}0C@VUY4>m@=Z5;Wl6l0K5Wghj{t>mUG+eM"
+    b"zard3Uch<w$ylI_SOu!j7B1Q#@e2rC`amLNgZjJgND912s+FWS0o|%}aET={sfyr9$_-G=Sgxf=KBTIA>_6mKn--"
+    b";Mfc5PSbah9KZp!g1zc9Bu=s!{t`p>k8{W_uWu}w?3fvmjKI(-gW1f?P!a_Ah3UKLh7IoF)ZjaCdQt)(U^Mb1d8U"
+    b"q-Jpz17jU5^-D-YQFE5ZYICv}(EHDuQnN*ziX?x3;v@Shx1din^m&st4(BN2{`*D}L*LKc1hn#qoH#+ZmsRZF$ZD"
+    b"0V28N=&ZJ8AXO?n7!VseK;fKim{m)CAn{XbIxE#-ejGdnMs5^a*m+y$#85T5mF3ZFny0{I9f8}yd@_==K_uve@-O"
+    b"z%%m1y!+pTPVLg>vSk!|5aGG;wA*C&97d&Be&dj~Hh`svSJ0Ch8^y&&grR_o9lQ*6!*5{05udb~J{bt@JBFXU&mk"
+    b"PDKi&Po`_SLU3Gi#z#p>vS0<^8<F=agWnP@9nspI2ey$>pXyBz@L5>a*lq@q;wl3ci5v5HwqImfRlL9vJo6^(TNw"
+    b"-@gn5e7>d6ve&Rz^#C3WWZ>`EtL4E!z~%EiKWz4DUm)-TW7DTTdN^mQ>4$UX0LW{>l{!1M|8M<%)?VvXQ8~bxO2s"
+    b"<6OL6Bntfx(O>Ix|Aa`5*xcGuXb3!vVsu0V8TKLcXUnc2WZ_|-j4c?`#HeJqT7M%mykc?sIX6VdQ!RwBs$c^Fqv1"
+    b"fym4YB)ThhR+(*?A0;zKy|t(`aTv7{}6sQBT{p(&b;$R=L(#t?bTHVH@=n4cp}EhJOuBgw>4E(aj(kh+d8fE2IJ;"
+    b"lWuF1xwCXC>_o{t)4}_Ak+uW;dRfoNFDvx{BW68ze@<1Z{$c5ykR@hM<vRC5y`d*E{dmMfRI~8-UIt_K|J^xCmwp"
+    b"W{q$Mm=0`Oq_^<R^pKnDPDoVj^M#eQ1V3_uGS$TBv<|C@~xU&bj{smI^sF"
+)
+
+
+def _templates():
+    data = np.frombuffer(zlib.decompress(base64.b85decode(_PACKED)), np.uint8)
+    unpacked = np.column_stack((data >> 4, data & 15)).ravel()
+    icons = unpacked[:1152].reshape(2, 576)[:, :575]
+    digits = unpacked[1152:].reshape(11, 376)[:, :375]
+    def normalize(rows):
+        rows = rows.astype(np.float32)
+        rows -= rows.mean(axis=1, keepdims=True)
+        return rows / np.linalg.norm(rows, axis=1, keepdims=True)
+    return normalize(icons), normalize(digits)
+
+
+_ICONS, _DIGITS = _templates()
+# Smaller source glyphs have already lost high-frequency strokes at capture.
+_SMALL_DIGITS = np.stack([cv2.GaussianBlur(t.reshape(15, 25), (5, 5), 0.75).ravel()
+                          for t in _DIGITS])
+_SMALL_DIGITS -= _SMALL_DIGITS.mean(axis=1, keepdims=True)
+_SMALL_DIGITS /= np.linalg.norm(_SMALL_DIGITS, axis=1, keepdims=True)
+
+
+def _scores(patch, templates):
+    data = patch.flatten().astype(np.float32)
+    data -= data.mean()
+    norm = np.linalg.norm(data)
+    if norm < 6*np.sqrt(data.size):
+        return np.zeros(len(templates))
+    return templates @ data / norm
+
+
+def read_aroma(roi):
+    """Read AROMA_ICON_ROI (includes digits) or the three-slot AROMA_BAR_ROI.
+
+    Absence needs a recognized party glyph as evidence of a visible HUD.
+    Active with unreadable digits is distinct from active with zero stacks.
+    """
+    if not isinstance(roi, np.ndarray) or roi.ndim != 3:
+        return None, None, 0.0
+    single_slot = roi.shape[1] < 2 * roi.shape[0]
+    im = _canonical(roi, (47 if single_slot else 155, 45))
+    if im is None:
+        return None, None, 0.0
+    grey = cv2.cvtColor(im, cv2.COLOR_BGR2GRAY)
+    centers = (23,) if single_slot else (23, 77, 131)
+    scores = np.array([_scores(grey[4:29, x-11:x+12], _ICONS) for x in centers])
+    i = int(scores[:, 0].argmax())
+    icon = float(scores[i, 0])
+    party = float(scores[:, 1].max())
+    if icon < 0.77:
+        if icon < 0.55 and party > 0.78:
+            return False, 0, min(1.0, party)
+        return None, None, 0.0
+    x = centers[i]
+    digit_scores = _scores(grey[30:45, x-12:x+13], _SMALL_DIGITS if roi.shape[0] < 45 else _DIGITS)
+    order = np.argsort(digit_scores)
+    best = int(order[-1])
+    score = float(digit_scores[best])
+    if score < 0.86 or score - digit_scores[order[-2]] < 0.001:
+        return True, None, 0.0
+    return True, best * 10, min(1.0, icon, score)
