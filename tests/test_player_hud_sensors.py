@@ -9,7 +9,8 @@ import numpy as np
 import pytest
 
 from app.player_hud_sensors import (
-    AROMA_BAR_ROI, AROMA_ICON_ROI, HEADING_ROI, crop_roi, read_aroma, read_heading,
+    AROMA_BAR_ROI, AROMA_ICON_ROI, HEADING_ROI, SPRINT_ICON_ROI, crop_roi, read_aroma,
+    read_heading, read_sprint_icon,
 )
 
 
@@ -20,6 +21,8 @@ def test_blank_invalid_and_no_cone_are_unknown():
     for roi in (None, np.zeros((0, 0, 3), np.uint8), np.zeros((139, 141, 3), np.uint8)):
         assert read_heading(roi) == (None, 0.0)
         assert read_aroma(roi) == (None, None, 0.0)
+        assert read_sprint_icon(roi) == (None, 0.0)
+    assert read_sprint_icon(np.full((40, 44, 3), (65,175,215), np.uint8)) == (None, 0.0)
     marker = np.zeros((139, 141, 3), np.uint8)
     cv2.circle(marker, (70, 41), 4, (0, 210, 245), -1)
     assert read_heading(marker)[0] is None
@@ -97,3 +100,31 @@ def test_aroma_resizing_and_unreadable_digits():
     assert read_aroma(cv2.GaussianBlur(roi, (17, 17), 4))[0] is None
     roi[30:45, 65:90] = 0
     assert read_aroma(roi)[:2] == (True, None)
+
+
+def test_real_sprint_icons_and_latency():
+    # Visual labels from hall_off's chronological contact sheet. Some first
+    # frames retain the previous gait, including the start of the reverse legs.
+    labels = {
+        "00":"000", "01":"000", "02":"000000", "03":"000000",
+        "04":"000000000", "05":"000000000", "06":"111", "07":"100",
+        "08":"011111", "09":"100000", "10":"011111111", "11":"100000000",
+        "13":"000", "14":"000", "15":"000",
+    }
+    images = []
+    for leg, sequence in labels.items():
+        for i, state in enumerate(sequence):
+            if (leg, i) == ("00", 1):
+                continue  # Shape template frame.
+            roi = sample("hall_off", f"{leg}_moving0_{i:03}", SPRINT_ICON_ROI)
+            value, confidence = read_sprint_icon(roi)
+            assert value is (state == "1") and confidence > 0, (leg, i)
+            images.append(roi)
+            if leg in ("00","06") and i == 2:
+                for factor in (0.75, 1.5, 2):
+                    resized = cv2.resize(roi, None, fx=factor, fy=factor)
+                    assert read_sprint_icon(resized)[0] is value
+                assert read_sprint_icon(cv2.GaussianBlur(roi,(17,17),4))[0] is None
+    exhausted = sample("hall_stamina_near_empty","late_forward_000",SPRINT_ICON_ROI)
+    assert read_sprint_icon(exhausted)[0] is True
+    latency(read_sprint_icon, images + [exhausted], 10)

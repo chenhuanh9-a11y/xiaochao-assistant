@@ -50,12 +50,14 @@ def reference():
 class Sampler:
     focused = True
     held = {"W"}
+    sprint = None
     def foreground(self, hwnd):
         return self.focused
     def keys(self):
         return self.held
     def capture(self, hwnd):
-        return (0, (False,0,1), StaminaObservation(StaminaState.NORMAL), np.zeros((40,40), np.uint8))
+        return (0, (False,0,1), StaminaObservation(StaminaState.NORMAL),
+                np.zeros((40,40), np.uint8), self.sprint)
 
 
 @pytest.mark.parametrize("mode", ["nightmare", "difficult"])
@@ -94,6 +96,9 @@ def test_worker_integrates_calibrates_and_releases_keys_on_focus_loss():
     assert session.tick(12,3,lambda:False) is None
     sampler.focused, sampler.held = True, set()
     assert session.tick(12,10,lambda:False)[0] == pytest.approx((50,30))
+    sampler.held, sampler.sprint = {"W"}, True
+    session.tick(12,11,lambda:False)
+    assert session.tick(12,12,lambda:False)[0][1] == pytest.approx(30-33.45*.5391, abs=.01)
 
 
 def test_owner_reprojection_lifetime_and_qml_image_geometry(gui, tmp_path):
@@ -154,7 +159,7 @@ def test_owner_reprojection_lifetime_and_qml_image_geometry(gui, tmp_path):
         tracker.shutdown()
 
 
-def test_native_sampler_requests_only_three_context_bound_client_rectangles(monkeypatch):
+def test_native_sampler_requests_four_context_bound_client_rectangles(monkeypatch):
     import client_region_capture as capture
     ctx = capture.ClientCaptureContext((2560,1417),(0,0,2560,1417),96)
     boxes = []
@@ -165,6 +170,8 @@ def test_native_sampler_requests_only_three_context_bound_client_rectangles(monk
         return SimpleNamespace(frame_bgr=np.zeros((b-t,r-l,3),np.uint8))
     monkeypatch.setattr(capture,"client_capture_context",lambda hwnd:ctx)
     monkeypatch.setattr(capture,"capture_client_region",grab)
-    heading, aroma, _, flow = NativeSampler().capture(41)
+    heading, aroma, _, flow, sprint = NativeSampler().capture(41)
     assert heading is None and aroma[0] is None and flow.shape == (221,230,3)
-    assert len(boxes) == 3 and all((r-l)*(b-t)<60000 for l,t,r,b in boxes)
+    assert sprint is None and len(boxes) == 4
+    assert boxes[-1] == (157, 1289, 242, 1364)
+    assert all((r-l)*(b-t)<60000 for l,t,r,b in boxes)

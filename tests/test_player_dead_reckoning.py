@@ -175,6 +175,21 @@ def test_missing_structure_cannot_advertise_clear_motion():
     assert engine.wall_collision_unknown and engine.position == ORIGIN
 
 
+@pytest.mark.parametrize(("icon", "shift", "exhausted", "expected"), [
+    (True, False, False, 0.5391), (True, True, True, 0.29894),
+    (False, True, False, 0.29894), (None, True, False, 0.5391),
+    (True, False, None, 0.5391), (None, False, None, 0.29894),
+])
+def test_sprint_icon_precedence(icon, shift, exhausted, expected):
+    engine, token = anchored()
+    engine.observe(token, 0, replace(NORTH, sprint_active=icon, exhausted=exhausted))
+    if shift:
+        engine.key_event(token, 0, "Shift", True)
+    engine.key_event(token, 0, "W", True)
+    engine.advance(token, 1)
+    assert dist(ORIGIN, engine.position) / 50 == pytest.approx(expected, abs=0.001)
+
+
 def test_offline_real_tap_event_clock():
     path = CALIBRATION / "formal/hall_off/timing.json"
     if not path.is_file():

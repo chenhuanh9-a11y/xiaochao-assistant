@@ -12,6 +12,7 @@ import numpy as np
 
 
 HEADING_ROI = (0.039, 0.110, 0.094, 0.208)
+SPRINT_ICON_ROI = (82/1334, 682/750, 126/1334, 722/750)
 AROMA_ICON_ROI = (0.186, 0.015, 0.221, 0.075)
 AROMA_DIGITS_ROI = (0.194, 0.055, 0.213, 0.075)
 # One small acquisition covering the calibrated slot and its two neighbours.
@@ -29,6 +30,54 @@ def _canonical(roi, size):
             or roi.shape[2] != 3 or min(roi.shape[:2]) < 12):
         return None
     return roi if roi.shape[:2] == size[::-1] else cv2.resize(roi, size)
+
+
+# Quantized local contrast of the running figure in hall_off/00_moving0_001.
+# Its silhouette persists in both states; colour is sampled on its bright strokes.
+_SPRINT_PACKED = np.frombuffer(bytes.fromhex(
+    "777777765443222244567777777665444322225677777666555544221594466777667665554439cf"
+    "ff545677777655457679afffb246667789abbdfffecfca0256776786769ecfcf9ed0035677678998"
+    "7454be8ef80246666565542100ecbd000145667666643206fcb01cf924567766564437cdafffef93"
+    "447776798bcc9cbfe10bf745778abb9526fc9401339ff8888754448afe62445559a4666556576cfb"
+    "1347656656666564333dd224776566667776455aba44567677777877649efcd55566677777786665"
+    "e634555666676666675655682334444455554556"
+), np.uint8)
+_RUNNER = np.column_stack((_SPRINT_PACKED >> 4, _SPRINT_PACKED & 15)).astype(np.float32).reshape(20, 22)
+_STROKES = _RUNNER >= 12
+_STROKE_MID = np.count_nonzero(_STROKES) // 2
+# Reject scenery using the figure and its immediate outline only.
+_OUTLINE = cv2.dilate(_STROKES.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+_RUNNER = _RUNNER[_OUTLINE]
+_RUNNER -= _RUNNER.mean()
+_RUNNER /= np.linalg.norm(_RUNNER)
+_OUTLINE_PIXELS = np.flatnonzero(_OUTLINE)
+_STROKE_PIXELS = np.flatnonzero(_STROKES)
+
+
+def read_sprint_icon(roi):
+    """Return the visible Shift-icon state and evidence score, independent of stamina."""
+    if (not isinstance(roi, np.ndarray) or roi.dtype != np.uint8 or roi.ndim != 3
+            or roi.shape[2] != 3 or min(roi.shape[:2]) < 16):
+        return None, 0.0
+    small = cv2.resize(roi, (22, 20), interpolation=cv2.INTER_AREA)
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    detail = (gray - cv2.GaussianBlur(gray, (0, 0), 2)).take(_OUTLINE_PIXELS)
+    detail -= detail.mean()
+    norm = np.linalg.norm(detail)
+    if norm < 20 or cv2.meanStdDev(cv2.Laplacian(gray, cv2.CV_32F))[1][0, 0] < 5:
+        return None, 0.0
+    match = float((detail @ _RUNNER) / norm)
+    if match < 0.24:
+        return None, 0.0
+    # A few strokes can overlap bright scenery. Use their median colour.
+    strokes = small.reshape(-1, 3).take(_STROKE_PIXELS, axis=0)
+    strokes.partition(_STROKE_MID, axis=0)
+    blue, green, red = map(int, strokes[_STROKE_MID])
+    if red-blue >= 31 and green-blue >= 18:
+        return True, min(1.0, match)
+    if red-blue <= 27 and green-blue <= 14 and min(blue, green, red) >= 55:
+        return False, min(1.0, match)
+    return None, 0.0
 
 
 _Y, _X = np.mgrid[-66:67, -66:67]

@@ -87,7 +87,8 @@ class NativeSampler:
         heading = hud.read_heading(flow[t-y:b-y,l-x:r-x])[0]
         aroma = hud.read_aroma(grab(rect(hud.AROMA_BAR_ROI)))
         stamina = sensors.analyze_stamina_roi(grab(rect((684/1334,450/750,731/1334,587/750))))
-        return heading, aroma, stamina, cv2.resize(flow, (230,221))
+        sprint, _ = hud.read_sprint_icon(grab(rect(hud.SPRINT_ICON_ROI)))
+        return heading, aroma, stamina, cv2.resize(flow, (230,221)), sprint
 
 
 class TrackingSession:
@@ -128,7 +129,7 @@ class TrackingSession:
         keys = self.sampler.keys()
         capture = now >= self.next_capture
         if capture:
-            heading, aroma, raw, image = self.sampler.capture(hwnd)
+            heading, aroma, raw, image, sprint = self.sampler.capture(hwnd)
         if cancelled():
             return None
         if not self.sampler.foreground(hwnd):
@@ -152,7 +153,8 @@ class TrackingSession:
             self.previous = image, heading, now, keys
             self.next_capture = now+0.1
             exhausted = None if stamina == sensors.StaminaState.UNKNOWN else stamina == sensors.StaminaState.NEAR_EMPTY
-            self.engine.observe(self.token, now, MotionObservation(heading, exhausted, aroma[0], aroma[1], blocked))
+            self.engine.observe(self.token, now, MotionObservation(
+                heading, exhausted, aroma[0], aroma[1], blocked, sprint_active=sprint))
         self.engine.advance(self.token, now)
         moving = (("W" in keys) != ("S" in keys) or ("A" in keys) != ("D" in keys))
         if moving and (self.engine.structure_units_per_hall_width is None or self.engine.wall_collision_unknown):
