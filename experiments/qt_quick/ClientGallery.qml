@@ -91,10 +91,20 @@ Item {
     readonly property string selectedRuntimeProfile: selectedProfile.runtimeProfileId || selectedProfile.id || ""
     readonly property bool selectedStructure: selectedRuntimeProfile === "shared-structure"
     readonly property bool selectableAuthor: selectedProfile.runtimeSelectable === true
-    readonly property bool currentAuthor: sameMode && selectedRuntimeProfile === session.currentProfile
-    readonly property bool canUseAuthor: selectableAuthor && sameMode && selectedProfile.available > 0 && !currentAuthor
+    readonly property string selectedSavedProfile: {
+        const values = settingsService.persistedValues
+        return (values.contextRouteProfiles || {})[backend.season + ":" + backend.mode]
+            || (backend.season === "s0" ? (values.modeRouteProfiles || {})[backend.mode] || values.routeProfileId : "") || ""
+    }
+    readonly property bool currentAuthor: selectedRuntimeProfile === (sameMode ? session.currentProfile : selectedSavedProfile)
+    readonly property bool canUseAuthor: selectableAuthor && selectedProfile.available > 0 && !currentAuthor
         && !backend.busy
-        && !session.busy && !settingsService.busy && !resourceService.busy
+        && (!sameMode || !session.busy) && !settingsService.busy && !resourceService.busy
+    readonly property string authorActionText: {
+        if (!selectableAuthor) return "此图包仅供预览"
+        if (sameMode) return (currentAuthor ? "正在使用" : "使用") + (selectedStructure ? "结构底图" : "此作者")
+        return (currentAuthor ? "已设为该模式" : "设为该模式") + (selectedStructure ? "结构底图" : "作者")
+    }
     function floorLabel(value) {
         var options = backend.floorOptions || []
         for (var i = 0; i < options.length; i++) if (options[i].value === value) return options[i].name
@@ -400,7 +410,7 @@ Item {
                         }
                     }
                     Label { id: detailCoverage; text: "本地覆盖 " + page.selectedProfile.availableMaps + " / " + page.selectedProfile.mapCount + " 份图"; color: "#526785"; font.pixelSize: 11 }
-                    AppButton { id: detailUseAuthor; objectName: "galleryUseAuthor"; text: !page.selectableAuthor ? "此图包仅供预览" : !page.sameMode ? "请先切换游戏赛季与难度" : page.currentAuthor ? (page.selectedStructure ? "正在使用结构底图" : "正在使用此作者") : (page.selectedStructure ? "使用结构底图" : "使用此作者"); Layout.fillWidth: true; primary: true; enabled: page.canUseAuthor; onClicked: clientCoordinator.useGalleryAuthor(backend.season, backend.mode, backend.profileId) }
+                    AppButton { id: detailUseAuthor; objectName: "galleryUseAuthor"; text: page.authorActionText; Layout.fillWidth: true; primary: true; enabled: page.canUseAuthor; onClicked: clientCoordinator.useGalleryAuthor(backend.season, backend.mode, backend.profileId) }
                     RowLayout {
                         id: detailActions
                         Layout.fillWidth: true; spacing: 8

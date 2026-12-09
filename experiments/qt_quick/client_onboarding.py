@@ -31,7 +31,8 @@ class OnboardingService(QObject):
         coordinator.controlVisibilityChanged.connect(self._observe)
         coordinator.changed.connect(self._closing_changed)
         if resources is not None:
-            for sig_name in ("changed", "resourcesChanged", "inventoryChanged", "availabilityChanged"):
+            resources.changed.connect(self.changed)
+            for sig_name in ("resourcesChanged", "inventoryChanged", "availabilityChanged"):
                 sig = getattr(resources, sig_name, None)
                 if sig is not None:
                     sig.connect(self._resources_updated)
@@ -134,6 +135,7 @@ class OnboardingService(QObject):
     routePrompted = Property(bool, lambda s: s._route_prompted, notify=changed)
     canDismiss = Property(bool, lambda s: s._step_kind() != "structure" or s._has_structure, notify=changed)
     resourceBusy = Property(bool, lambda s: bool(getattr(s.resources, "busy", False)), notify=changed)
+    canCancelImport = Property(bool, lambda s: bool(getattr(s.resources, "canCancel", False)), notify=changed)
     resourceMessage = Property(str, lambda s: str(getattr(s.resources, "message", "") or ""), notify=changed)
     message = Property(str, lambda s: s._message or s.settings.message if s._pending else s._message, notify=changed)
 
@@ -192,20 +194,28 @@ class OnboardingService(QObject):
 
     @Slot(str)
     def importStructurePackage(self, file_url):
-        if self.resources is None or not file_url or getattr(self.resources, "busy", False):
-            return
-        self._message = ""
-        self.resources.importArchive(file_url)
-        self.changed.emit()
+        self.importPackages([file_url] if file_url else [])
 
     @Slot(str)
     def importRoutePackage(self, file_url):
-        if self.resources is None or not file_url or getattr(self.resources, "busy", False):
+        self.importPackages([file_url] if file_url else [])
+
+    @Slot('QVariantList')
+    def importPackages(self, urls):
+        if self.resources is None or not urls or self.resources.busy:
             return
         self._message = ""
         self._route_prompted = False
-        self.resources.importArchive(file_url)
+        if len(urls) == 1:
+            self.resources.importArchive(urls[0])
+        else:
+            self.resources.importArchives(urls)
         self.changed.emit()
+
+    @Slot()
+    def cancelImport(self):
+        if self.canCancelImport:
+            self.resources.cancel()
 
     @Slot()
     def openRoutePlaza(self):

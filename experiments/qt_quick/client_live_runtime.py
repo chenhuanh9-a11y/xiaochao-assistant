@@ -21,7 +21,7 @@ from client_paths import APP_ROOT, WORK_ROOT
 if str(APP_ROOT) not in sys.path:
     sys.path.insert(0, str(APP_ROOT))
 from alignment_core_v2 import AlignmentCoreV2
-from season_context import normalize_season, context_key
+from season_context import normalize_season, context_key, selected_profile
 from client_engine import (EngineAdapter, clone_similarity_state, stage_similarity_rank, automatic_identity_candidates, registered_logical_family, ranked_entrance_kind, similarity_evidence_summary, initial_group_display_member, is_registered_identity_group,
                            INITIAL_IDENTITY_BUDGET_SECONDS)
 from floor_observation_policy import (MANUAL_FLOOR_HOLD_SECONDS,
@@ -4087,7 +4087,13 @@ class LiveRuntime:
             set_preferences(LandmarkPreferences.from_settings(settings))
             numbers_display_changed = ((numbers_changed and self._profile.startswith("custom:"))
                                        or (landmarks_changed and self._season == "s1"))
-            settings_changed = dict(settings) != self._settings
+            # An author preference for another context cannot retire a captured
+            # frame in this one. Keep the full saved map for later context changes.
+            route_fields = {'contextRouteProfiles', 'modeRouteProfiles', 'routeProfileId'}
+            settings_changed = (selected_profile(settings, self._mode, self._season)
+                                != selected_profile(self._settings, self._mode, self._season)
+                                or any(settings.get(k) != self._settings.get(k)
+                                       for k in (settings.keys() | self._settings.keys()) - route_fields))
             solver_changed = self._s1_solver_policy(settings) != self._s1_solver_policy(self._settings)
             self._settings = copy.deepcopy(dict(settings))
             if solver_changed:

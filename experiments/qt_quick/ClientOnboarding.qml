@@ -47,14 +47,16 @@ Popup {
     FileDialog {
         id: structureDialog
         title: "选择基础结构包"
-        nameFilters: ["星图结构包 (*.xingtu-map *.xingtu-base *.zip)", "全部文件 (*)"]
-        onAccepted: onboardingService.importStructurePackage(selectedFile.toString())
+        fileMode: FileDialog.OpenFiles
+        nameFilters: ["星图资源包 (*.xingtu-map *.xingtu-base *.xingtu-route *.zip)", "全部文件 (*)"]
+        onAccepted: onboardingService.importPackages(selectedFiles)
     }
     FileDialog {
         id: routeDialog
         title: "选择路线包"
-        nameFilters: ["星图路线包 (*.xingtu-route *.xingtu-map *.zip)", "全部文件 (*)"]
-        onAccepted: onboardingService.importRoutePackage(selectedFile.toString())
+        fileMode: FileDialog.OpenFiles
+        nameFilters: ["星图资源包 (*.xingtu-route *.xingtu-map *.xingtu-base *.zip)", "全部文件 (*)"]
+        onAccepted: onboardingService.importPackages(selectedFiles)
     }
     component Note: Label {
         Layout.fillWidth: true; wrapMode: Text.WordWrap
@@ -70,6 +72,11 @@ Popup {
             Note { text: onboardingService.stepKind === "structure" || onboardingService.stepKind === "route" ? "按顺序完成资源导入与快捷键核对，马上就能开始跑图。完整图解在帮助页的“使用教程”。" : "先核对地图键是否和游戏里打开地图的键一样，再把游戏控件显示、隐藏各一次。完整图解在帮助页的“使用教程”。" }
             Label { text: root.stepTitle(); color: "#183a73"; font.pixelSize: 16; font.bold: true }
             Note { text: root.stepDescription() }
+            AppButton {
+                visible: onboardingService.canCancelImport && (onboardingService.stepKind === "structure" || onboardingService.stepKind === "route")
+                text: "取消操作"
+                onClicked: onboardingService.cancelImport()
+            }
             ColumnLayout {
                 visible: onboardingService.stepKind === "structure"
                 Layout.fillWidth: true; spacing: 10

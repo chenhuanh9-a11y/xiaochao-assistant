@@ -824,6 +824,25 @@ class SettingsService(QObject):
             return False
         return self._save_fields(keys)
 
+    def saveRouteProfile(self, season, mode, profile, *, current):
+        """Save one gallery choice without committing other contexts' open drafts."""
+        if self._busy:
+            return False
+        entries = {"contextRouteProfiles": context_key(mode, season)}
+        if season == "s0":
+            entries["modeRouteProfiles"] = mode
+        edits = {}
+        for field, key in entries.items():
+            if not self.setValue(field, {**self._draft[field], key: profile}):
+                return False
+            edits[field] = {**self._baseline[field], key: profile}
+        if season == "s0" and current:
+            if not self.setValue("routeProfileId", profile):
+                return False
+            edits["routeProfileId"] = profile
+        changed = {k: v for k, v in edits.items() if v != self._baseline[k] or k in self._repairs}
+        return self._save_fields(changed, explicit_edits=changed)
+
     def _save_fields(self, keys, explicit_edits=None):
         if self._busy:
             return False

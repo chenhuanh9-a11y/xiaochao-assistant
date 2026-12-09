@@ -1483,39 +1483,26 @@ class ClientCoordinator(QObject):
     @Slot(str, str, str)
     def useGalleryAuthor(self, season, mode, profile):
         """Apply an installed display choice, never the gallery's browsing context."""
-        if (season not in SEASONS or self.backend.busy or self.session.busy
+        current = (season, mode) == (self.session.currentSeason, self.session.currentMode)
+        if (self.backend.busy or (current and self.session.busy)
                 or self.settings.busy or self.resources.busy
-                or (season, mode, profile) != (self.backend.season, self.backend.mode, self.backend.profileId)
-                or (season, mode) != (self.session.currentSeason, self.session.currentMode)):
+                or (season, mode, profile) != (self.backend.season, self.backend.mode, self.backend.profileId)):
             return
         row = next((row for row in self.backend.profiles if row.get("id") == profile), None)
         if not row or row.get("runtimeSelectable") is not True or row.get("available", 0) <= 0:
             return
         target = row.get("runtimeProfileId") or profile
-        if target != self.session.currentProfile:
-            self.setRouteProfile(target)
+        if current:
+            if target != self.session.currentProfile:
+                self.setRouteProfile(target)
+        else:
+            self.settings.saveRouteProfile(season, mode, target, current=False)
 
     @Slot(str)
     def setRouteProfile(self, profile):
         if self.settings.busy or self.resources.busy:
             return
-        values = self.settings.values
-        season = self.session.currentSeason
-        choices = dict(values.get("contextRouteProfiles", {}))
-        choices[context_key(self.session.currentMode, season)] = profile
-        fields = ["contextRouteProfiles"]
-        if not self.settings.setValue("contextRouteProfiles", choices):
-            return
-        if season == "s0":
-            if not self.settings.setValue("routeProfileId", profile):
-                return
-            fields.append("routeProfileId")
-            legacy = dict(values.get("modeRouteProfiles", {}))
-            legacy[self.session.currentMode] = profile
-            if not self.settings.setValue("modeRouteProfiles", legacy):
-                return
-            fields.append("modeRouteProfiles")
-        self.settings.saveFields(fields)
+        self.settings.saveRouteProfile(self.session.currentSeason, self.session.currentMode, profile, current=True)
 
     def _sync_reference_payload(self, payload):
         if self._edit is not None and self._reference.get("previewOnly"):

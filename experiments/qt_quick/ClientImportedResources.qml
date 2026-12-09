@@ -71,7 +71,7 @@ Item {
         Label { text: "本地资源"; color: "#142b4b"; font.pixelSize: 18; font.bold: true }
         Label {
             Layout.fillWidth: true; wrapMode: Text.Wrap; color: "#354f75"; font.pixelSize: 14
-            text: "先导入结构包（.xingtu-map），楼层控件会一起启用。再导入作者路线包（.xingtu-route），路线会出现在地图资源里，可以直接预览和选用。"
+            text: "可同时选择多个结构包和作者路线包。星图会先启用基础结构和楼层控件，再导入配套路线。"
         }
         Label {
             objectName: "resourceDirectoryLabel"
@@ -199,9 +199,10 @@ Item {
     FileDialog {
         id: archiveDialog; objectName: "resourceArchiveDialog"
         title: "选择星图结构包或作者路线包"
+        fileMode: FileDialog.OpenFiles
         nameFilters: ["星图资源包 (*.xingtu-map *.xingtu-base *.xingtu-route)",
                       "星图结构包 (*.xingtu-map *.xingtu-base)", "作者路线包 (*.xingtu-route)"]
-        onAccepted: resourceService.importArchive(selectedFile.toString())
+        onAccepted: resourceService.importArchives(selectedFiles)
         onRejected: panel.importSelectionCancelled()
     }
     Dialog {

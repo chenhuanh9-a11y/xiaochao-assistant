@@ -4,6 +4,7 @@ Workers return values only. The UI thread owns operation state and the stable
 package model. Shutdown stops admission and drains an accepted store operation.
 """
 from copy import deepcopy
+from dataclasses import dataclass, field
 from pathlib import Path
 import re
 import threading
@@ -34,6 +35,18 @@ class PackageRows(ResourceRows):
 
 class _Signals(QObject):
     done = Signal(int, object, object)
+
+
+@dataclass
+class _ImportBatch:
+    urls: list
+    index: int = 0
+    successes: int = 0
+    failures: list = field(default_factory=list)
+    cancelled: bool = False
+    cancelled_item: str = ''
+    resources_changed: bool = False
+    activated_contexts: set = field(default_factory=set)
 
 
 def _failure(error):
@@ -195,6 +208,7 @@ class ImportedResourceService(QObject):
         self._automatic_import = False
         self._import_inventory_pending = False
         self._import_report = None
+        self._batch = None
         self._activation_plan, self._activation_choices = None, {}
         self._activation_plan_id = ''
         self._removal_plan, self._removal_plan_id = None, ''
@@ -227,14 +241,21 @@ class ImportedResourceService(QObject):
     packageModel = Property(QObject, lambda s: s.model, constant=True)
     packageRows = Property('QVariantList', lambda s: deepcopy(s._rows), notify=inventoryChanged)
     activationOptions = Property('QVariantList', lambda s: s._activation_options(), notify=inventoryChanged)
-    busy = Property(bool, lambda s: s._busy, notify=changed)
+    busy = Property(bool, lambda s: s._busy or s._batch is not None, notify=changed)
     availableContexts = Property('QVariantList', lambda s: list(s._available_contexts), notify=availabilityChanged)
     inventoryLoaded = Property(bool, lambda s: s._inventory_loaded, notify=changed)
     pendingKind = Property(str, lambda s: '', notify=changed)
     operationStage = Property(str, lambda s: 'cancelling' if s._busy and s._cancel.is_set() else s._kind, notify=changed)
     operationGeneration = Property(int, lambda s: s._token, notify=changed)
-    message = Property(str, lambda s: '\n'.join(filter(None, (s._startup_notice, s._message))), notify=changed)
-    canCancel = Property(bool, lambda s: s._busy and s._kind != 'recover' and not s._cancel.is_set(), notify=changed)
+    def _status_message(self):
+        batch = self._batch
+        progress = (f'正在导入第 {batch.index} / {len(batch.urls)} 个资源包…'
+                    if batch and batch.index and self._import_report is None else '')
+        return '\n'.join(filter(None, (self._startup_notice, progress, self._message)))
+
+    message = Property(str, _status_message, notify=changed)
+    canCancel = Property(bool, lambda s: s._busy and s._kind != 'recover'
+                         and s._import_report is None and not s._cancel.is_set(), notify=changed)
     pendingWrites = Property(bool, lambda s: s._busy and s._kind in {
         'save', 'activate', 'remove', 'recover', 'migrate', 'cleanup-legacy'}, notify=changed)
     recoveryRequired = Property(bool, lambda s: s._catalog_issue in {
@@ -308,6 +329,8 @@ class ImportedResourceService(QObject):
         self._scan(True)
 
     def _scan(self, verify):
+        if self._batch:
+            return
         self._begin('refresh' if verify else 'list', lambda cancelled:
                     self._read_inventory(verify=verify, cancelled=cancelled))
 
@@ -372,11 +395,44 @@ class ImportedResourceService(QObject):
     @Slot(str)
     @Slot(str, str)
     def importArchive(self, file_url, season='s0'):
-        return self._import(file_url)
+        return self._batch is None and self._import(file_url)
+
+    @Slot('QVariantList', result=bool)
+    def importArchives(self, urls):
+        if (not urls or self._closed or self.busy or self.activationPlanOpen or self.removalPlanOpen):
+            return False
+        if len(urls) == 1:
+            return self.importArchive(urls[0])
+        def priority(url):
+            from resource_package_types import BASE_SUFFIXES, ROUTE_SUFFIX
+            suffix = Path(url.toLocalFile()).suffix.lower()
+            if suffix in BASE_SUFFIXES:
+                return 0
+            return 2 if suffix == ROUTE_SUFFIX else 1
+        self._batch = _ImportBatch(sorted(map(QUrl, urls), key=priority))
+        self._next_archive()
+        return True
+
+    def _next_archive(self):
+        batch = self._batch
+        while not batch.cancelled and batch.index < len(batch.urls):
+            url = batch.urls[batch.index]
+            batch.index += 1
+            if self._import(url):
+                return
+            batch.failures.append(f'{url.fileName()}：{self._message}')
+        message = f'已导入 {batch.successes} 个资源包'
+        if batch.failures:
+            message += f'，失败 {len(batch.failures)} 个'
+        if batch.cancelled:
+            message += f'。已取消，剩余 {len(batch.urls) - batch.index} 个未处理'
+        details = filter(None, [message + '。', *batch.failures, batch.cancelled_item])
+        self._import_report = ('批量导入结果', '\n'.join(details))
+        self._begin('list', lambda cancelled: self._read_inventory())
 
     @Slot(str, 'QVariantMap', int, result=bool)
     def importVerifiedArchive(self, file_url, expected, generation):
-        if generation != self._token:
+        if generation != self._token or self._batch is not None:
             return False
         return self._import(file_url, dict(expected))
 
@@ -386,6 +442,7 @@ class ImportedResourceService(QObject):
             self._problem('resource-archive-local-file-required')
             return False
         path = Path(url.toLocalFile())
+        defer_inventory = self._batch is not None
         def save(cancelled):
             from imported_resource_archive import save_archive
             from client_imported_admission import admit_import
@@ -420,7 +477,7 @@ class ImportedResourceService(QObject):
             # A completed save is reported even if a cancellation arrives during
             # the following read. The immutable version may already be present.
             try:
-                inventory = self._read_inventory(include_availability=False)
+                inventory = {} if defer_inventory else self._read_inventory(include_availability=False)
             except (OSError, ValueError, RuntimeError):
                 inventory = dict(inventory=None)
             return dict(summary=summary, baseContexts=admission['contexts'],
@@ -448,7 +505,7 @@ class ImportedResourceService(QObject):
 
     def _plan_result(self, plan):
         result = dict(activationPlan=plan)
-        if plan.rows:
+        if plan.rows and self._batch is None:
             # A plan can remain interactive indefinitely. Finish the deferred
             # availability read before exposing it, not only after dismissal.
             try:
@@ -462,7 +519,7 @@ class ImportedResourceService(QObject):
             self._message = '资源版本已保存，但当前资源服务未配置启用入口。'
             self._problem('resource-activation-unavailable')
             self._message = '资源版本已保存，但未启用。' + self._message
-            self._report_import('基础资源未启用')
+            self._report_import('基础资源未启用', success=False)
             self.changed.emit()
             return
         self._automatic_import = 'base'
@@ -479,11 +536,24 @@ class ImportedResourceService(QObject):
             self._automatic_import = False
             if not success:
                 self._message = '新导入版本已保存，但未启用。' + self._message
-            self._report_import(name + ('已启用' if success else '未启用'))
+            self._report_import(name + ('已启用' if success else '未启用'), success=success)
             self.changed.emit()
 
-    def _report_import(self, title):
+    def _report_import(self, title, *, success=True):
         if self._closed:
+            return
+        if self._batch:
+            batch = self._batch
+            if success:
+                batch.successes += 1
+            else:
+                name = batch.urls[batch.index - 1].fileName()
+                detail = f'{name}：{self._message}'
+                if batch.cancelled:
+                    batch.cancelled_item = detail
+                else:
+                    batch.failures.append(detail)
+            self._next_archive()
             return
         if self._import_inventory_pending:
             # The normal activate worker owns the final full read. Early exits
@@ -602,6 +672,8 @@ class ImportedResourceService(QObject):
         if self._activation_plan is None or plan_id != self._activation_plan_id:
             return False
         self._clear_activation_plan()
+        if self._batch:
+            self._batch.cancelled = True
         self._message = '已取消配套更新，当前资源选择未改变。'
         self._finish_automatic_import(False)
         self.changed.emit()
@@ -647,6 +719,7 @@ class ImportedResourceService(QObject):
             self.changed.emit()
             return False
 
+        defer_inventory = self._batch is not None and kind == 'activate'
         def activate(cancelled):
             outcome, failure, retry = None, None, False
             try:
@@ -663,7 +736,7 @@ class ImportedResourceService(QObject):
             # failed rollback. A committed change remains success if this read
             # fails; a retained pending operation must expose recovery.
             try:
-                inventory = self._read_inventory()
+                inventory = {} if defer_inventory else self._read_inventory()
             except (OSError, ValueError, RuntimeError):
                 inventory = dict(inventory=None, availableContexts=())
             return dict(activated=outcome, activationRole=role, retryPreparation=retry,
@@ -821,8 +894,9 @@ class ImportedResourceService(QObject):
             self.changed.emit()
             return
         if value is not None:
-            inventory = value['inventory']
-            self._apply_inventory(value)
+            inventory = value.get('inventory')
+            if 'inventory' in value:
+                self._apply_inventory(value)
             error = error or value.get('operationError')
         if error:
             if kind in {'list', 'refresh'}:
@@ -830,6 +904,9 @@ class ImportedResourceService(QObject):
                 self._set_rows([])
                 self._set_available_contexts(())
             self._problem(error['code'], operation=kind, failure=error)
+            if self._batch and kind == 'save':
+                self._report_import('导入失败', success=False)
+                return
         else:
             self._message = ('资源切换尚未完成，请处理后再使用。' if self.recoveryRequired else
                              '资源选择记录无法读取；已保存的版本仍予保留。' if self._catalog_issue else
@@ -841,7 +918,7 @@ class ImportedResourceService(QObject):
                 if contexts or display_refs:
                     if self._cancel.is_set():
                         self._message = '资源版本已保存；已取消启用，当前资源选择未改变。'
-                        self._report_import('启用已取消')
+                        self._report_import('启用已取消', success=False)
                         self.changed.emit()
                     elif contexts:
                         self._activate_imported_base(contexts)
@@ -886,14 +963,21 @@ class ImportedResourceService(QObject):
                     self._message += ' 自动楼层识别尚未验证，暂不可用。'
                 if not display and ('s0', 'difficult') in contexts:
                     self._message += ' ' + _ACTIVATION_CONTEXTS[('s0', 'difficult')]['notice']
-                if inventory is None:
+                if inventory is None and self._batch is None:
                     self._message += ' 列表暂时无法读取，请重新核对。'
-                elif inventory.generation != outcome['generation']:
+                elif inventory is not None and inventory.generation != outcome['generation']:
                     self._message = '资源选择随后发生了变化，请重新核对当前版本。'
                 if not duplicate or value['retryPreparation']:
-                    self.resourcesChanged.emit()
+                    if self._batch:
+                        self._batch.resources_changed = True
+                    else:
+                        self.resourcesChanged.emit()
                 if not display and not duplicate:
-                    self.baseActivated.emit([f'{s}:{m}' for s, m in contexts])
+                    keys = [f'{s}:{m}' for s, m in contexts]
+                    if self._batch:
+                        self._batch.activated_contexts.update(keys)
+                    else:
+                        self.baseActivated.emit(keys)
                 self._finish_automatic_import(True)
         if error and kind == 'activate':
             self._finish_automatic_import(False)
@@ -919,11 +1003,17 @@ class ImportedResourceService(QObject):
                 # Also invalidate after a post-publication error: a committed
                 # directory must not remain hidden behind an empty-root cache.
                 self.resourcesChanged.emit()
-        if error and kind in {'activate', 'remove', 'recover'} and self.recoveryRequired:
+        if error and not self._batch and kind in {'activate', 'remove', 'recover'} and self.recoveryRequired:
             self.resourcesChanged.emit()
         if kind == 'list' and self._import_report is not None:
             title, message = self._import_report
             self._import_report = None
+            batch, self._batch = self._batch, None
+            if batch:
+                if batch.resources_changed or self.recoveryRequired:
+                    self.resourcesChanged.emit()
+                if batch.activated_contexts:
+                    self.baseActivated.emit(sorted(batch.activated_contexts))
             self._import_inventory_pending = False
             self._message = message
             if error or self._catalog_issue:
@@ -990,6 +1080,10 @@ class ImportedResourceService(QObject):
             self._message = '楼层控件包与当前客户端版本不兼容，请使用配套版本的工具出包。'
         elif code.startswith('original-controls-'):
             self._message = '楼层控件校验未通过，请在帮助页查看具体错误码和资源校验详情。'
+        if code in {'resource-archive-invalid-zip', 'resource-archive-directory-format'}:
+            self._message = '资源包压缩文件已损坏或格式无效。'
+        if self._batch:
+            self._message += f'（{code}）'
         self.errorReported.emit(dict(title='资源操作未完成', summary=self._message,
                                      raw=code, errorCode=code, action='resource:' + (operation or self._kind),
                                      errorDetails=(failure or {}).get('errorDetails', {}),
@@ -1001,12 +1095,15 @@ class ImportedResourceService(QObject):
     @Slot()
     def cancel(self):
         if self.canCancel:
+            if self._batch:
+                self._batch.cancelled = True
             self._cancel.set()
             self.changed.emit()
 
     @Slot()
     def shutdown(self):
         self._closed = True
+        self._batch = None
         self._import_report = None
         self._clear_activation_plan()
         self._clear_removal_plan()
