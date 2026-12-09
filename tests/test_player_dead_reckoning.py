@@ -22,6 +22,40 @@ ORIGIN = (200.0, 200.0)
 CALIBRATION = Path(__file__).resolve().parents[1] / "experiments/dead_reckoning_calibration"
 
 
+@pytest.mark.parametrize(("name","distance","tolerance"), [
+    ("run_3s_off", 1.53449, .04), ("single_jump_off", .57550, .025),
+    ("jump_run_3s_off", 1.58175, .11), ("run_3s_aroma100", 1.14483, .045),
+    ("jump_run_3s_aroma100", 1.72308, .025),
+])
+def test_recorded_hall_jump_replay(name, distance, tolerance):
+    # Endpoint truth: fixed wall-corner translation minus player-marker shift,
+    # normalized to the 77 px entrance on the 750 px high calibration grid.
+    import cv2
+    from app import player_hud_sensors as hud
+    folder = CALIBRATION / "formal/hall_jump_aroma" / name
+    if not folder.is_dir():
+        pytest.skip("optional red-hall capture unavailable")
+    events = json.loads((folder / "timing.json").read_text())["events"]
+    engine, token = anchored(1)
+    active = name.endswith("aroma100")
+    for tag, t in events:
+        if tag.endswith("hud0") or "moving" in tag:
+            im = cv2.imread(str(folder / (tag + ".jpg")))
+            sprint, _ = hud.read_sprint_icon(hud.crop_roi(im, hud.SPRINT_ICON_ROI))
+            engine.observe(token, t, replace(NORTH, aroma_active=active, stacks=100 if active else 0,
+                                            sprint_active=sprint))
+        elif tag in ("shift+w_down","00_down0","shift+w_up","00_up0"):
+            for key in ("SHIFT","W"):
+                engine.key_event(token, t, key, "down" in tag)
+        elif tag.startswith("space_"):
+            engine.key_event(token, t, "SPACE", tag == "space_down")
+        elif tag.endswith("hud1"):
+            # Jump recorder waits 250 ms after the release HUD before G.
+            engine.advance(token, t + (.25 if tag == "hud1" else 0))
+            break
+    assert dist(ORIGIN,engine.position) == pytest.approx(distance, abs=tolerance)
+
+
 def room():
     walkable = np.zeros((400, 400), np.uint8)
     walkable[1:-1, 1:-1] = 1

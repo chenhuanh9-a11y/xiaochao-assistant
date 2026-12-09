@@ -178,6 +178,7 @@ class PlayerDeadReckoning:
     def end_session(self) -> None:
         self.binding: ContextBinding | None = None
         self._reference: SharedStructureReference | None = None
+        self.display_planes = ()
         self.position: tuple[float, float] | None = None
         self.structure_units_per_hall_width = self.config.structure_units_per_hall_width
         self._scale_measured = not self._using_native_prior
@@ -185,6 +186,8 @@ class PlayerDeadReckoning:
         self._anchor = None
         self._clock = None
         self._keys: set[str] = set()
+        self._icon_gait = None
+        self._icon_time = float("-inf")
         self._hud = MotionObservation()
         self._last_aroma = 1.0
         self._aroma_expires = float("-inf")
@@ -194,6 +197,8 @@ class PlayerDeadReckoning:
         self._clipped_hall_distance = 0.0
         self._calibratable = False
         self._land()
+        self._repeat_jump = False
+        self._last_space_edge = float("-inf")
 
     def _land(self):
         self.air_time = None
@@ -233,6 +238,9 @@ class PlayerDeadReckoning:
         if key not in ("W", "A", "S", "D", "SHIFT", "SPACE") or not self.advance(binding, timestamp):
             return False
         if down:
+            if key == "SPACE" and key not in self._keys:
+                self._repeat_jump = timestamp - self._last_space_edge < _FLIGHT_TIME
+                self._last_space_edge = timestamp
             if key == "SPACE" and key not in self._keys and self.position is not None and self.air_time is None:
                 direction = self._direction(*self._input_vector())
                 speed = self.ground_speed()
@@ -245,6 +253,8 @@ class PlayerDeadReckoning:
             self._keys.add(key)
         else:
             self._keys.discard(key)
+        if key == "SHIFT":
+            self._icon_gait = None
         if self._input_vector() == (0, 0):
             self._hold_s = 0.0
         return True
@@ -253,6 +263,8 @@ class PlayerDeadReckoning:
         if not self.advance(binding, timestamp):
             return False
         self._hud = sample
+        if sample.sprint_active is not None:
+            self._icon_gait, self._icon_time = sample.sprint_active, timestamp
         item = aroma_multiplier(sample.aroma_active, sample.stacks, self.config.faction, sample.aroma_potency)
         if item is not None:
             self._last_aroma = item
@@ -275,6 +287,9 @@ class PlayerDeadReckoning:
             self._aroma_expires = float("-inf")
             self._blocked = False
             self._land()
+            self._icon_gait = None
+            self._repeat_jump = False
+            self._last_space_edge = float("-inf")
             if lost_observation:
                 self._calibratable = False
 
@@ -308,7 +323,10 @@ class PlayerDeadReckoning:
 
     def _sprinting(self):
         sample = self._hud
-        selected = "SHIFT" in self._keys if sample.sprint_active is None else sample.sprint_active
+        recent = self._clock is not None and self._clock - self._icon_time <= HUD_HOLD_SECONDS
+        selected = self._icon_gait if recent and self._icon_gait is not None else "SHIFT" in self._keys
+        if sample.sprint_active is not None:
+            selected = sample.sprint_active
         return self._input_vector()[1] > 0 and selected and sample.exhausted is not True
 
     def ground_speed(self) -> float:
@@ -345,8 +363,21 @@ class PlayerDeadReckoning:
                 self._calibratable = False
                 dx = dy = 0.0
             else:
-                dx = (vx + _AIR_ADDITION*direction[0])*elapsed
-                dy = (vy + _AIR_ADDITION*direction[1])*elapsed
+                # Repeated jump input at sprint gait did not sustain an extra
+                # 15 units/s in the red-hall traversal. Preserve lateral steering.
+                addition = _AIR_ADDITION
+                if self._input_vector()[1] > 0 and self._hud.sprint_active is False:
+                    magnitude = hypot(vx, vy)
+                    if magnitude > self.ground_speed():
+                        ratio = self.ground_speed()/magnitude
+                        vx, vy = vx*ratio, vy*ratio
+                        self._air_velocity = vx, vy
+                if self._repeat_jump and self._sprinting() and hypot(vx, vy):
+                    along = max(0., (vx*direction[0]+vy*direction[1])/hypot(vx, vy))
+                    addition *= 1-min(1., along)
+                dx = (vx + addition*direction[0])*elapsed
+                dy = (vy + addition*direction[1])*elapsed
+                self._hold_s += elapsed
         else:
             speed = hypot(vx, vy)
             braking = min(elapsed, speed/_AIR_DRAG)
@@ -360,7 +391,7 @@ class PlayerDeadReckoning:
             self._move(dx*HALL_WIDTHS_PER_CLIENT_UNIT, dy*HALL_WIDTHS_PER_CLIENT_UNIT)
         if self.air_time >= _FLIGHT_TIME:
             self._land()
-            self._hold_s = 0
+            self._repeat_jump = False
         return dt - elapsed
 
     def _integrate(self, dt: float, right: int, forward: int) -> None:
@@ -384,10 +415,22 @@ class PlayerDeadReckoning:
         if scale is not None:
             delta = (dx * scale, dy * scale)
             target = tuple(p+d for p, d in zip(self.position, delta))
+            fraction = 1.
+            for a,b,c in self.display_planes:
+                distance = a*self.position[0] + b*self.position[1] + c
+                towards = -(a*delta[0] + b*delta[1])
+                if towards > 0:
+                    fraction = min(fraction, max(0., distance/towards))
+            delta = tuple(v*fraction for v in delta)
             result = clip_motion(self._reference, self.position, delta)
-            self.position = result.position
+            # Sliding along a native wall can cross an oblique display edge.
+            if self._inside_display(result.position):
+                self.position = result.position
             self.wall_collision_unknown = result.wall_collision_unknown
-            self._clipped_hall_distance += hypot(target[0]-result.position[0], target[1]-result.position[1]) / scale
+            self._clipped_hall_distance += hypot(target[0]-self.position[0], target[1]-self.position[1]) / scale
+
+    def _inside_display(self, xy):
+        return all(a*xy[0] + b*xy[1] + c >= -1e-8 for a,b,c in self.display_planes)
 
     def _learn_scale(self, xy: tuple[float, float]) -> None:
         if self._anchor is None or not self._calibratable:
@@ -428,6 +471,11 @@ class PlayerDeadReckoning:
         """Commit a trusted alignment at capture time and reset pending input/observations."""
         if len(position) != 2 or not all(isfinite(v) for v in position):
             return False
+        if not self._inside_display(position):
+            return False
+        mask = getattr(self._reference, "clean_mask", None)
+        if mask is not None and not (0 <= position[0] <= mask.shape[1]-1 and 0 <= position[1] <= mask.shape[0]-1):
+            return False
         if not self.advance(binding, timestamp):
             return False
         xy = tuple(map(float, position))
@@ -442,5 +490,8 @@ class PlayerDeadReckoning:
         self._blocked = False
         self._hud = MotionObservation()
         self._aroma_expires = float("-inf")
+        self._icon_gait = None
+        self._repeat_jump = False
+        self._last_space_edge = float("-inf")
         self.wall_collision_unknown = clip_motion(self._reference, xy, (0.0, 0.0)).wall_collision_unknown
         return True

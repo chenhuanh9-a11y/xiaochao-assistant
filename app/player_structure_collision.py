@@ -20,7 +20,7 @@ def _cell(reference, x, y):
     clean = reference.clean_mask
     if not (0 <= y < clean.shape[0] and 0 <= x < clean.shape[1]):
         return None
-    if reference.unknown_mask[y, x]:
+    if reference.unknown_mask is not None and reference.unknown_mask[y, x]:
         return None
     return bool(clean[y, x])
 
@@ -43,6 +43,18 @@ def _first_contact(reference, start, delta, has_mask):
 
     if not has_mask:
         return limit, normals, False
+
+    height, width = reference.clean_mask.shape
+    for axis, last in enumerate((width - 1, height - 1)):
+        endpoint = start[axis] + delta[axis]
+        if endpoint < 0 or endpoint > last:
+            boundary = 0 if endpoint < 0 else last
+            t = (boundary - start[axis]) / delta[axis]
+            if t <= limit:
+                if t < limit:
+                    normals.clear()
+                limit = t
+                normals.add(axis)
 
     # Visit every crossed cell face, including both neighbours at exact
     # corners. This prevents even a long integration step skipping a thin wall.
@@ -80,17 +92,22 @@ def clip_motion(reference, start_xy, delta_xy) -> MotionClip:
     delta = tuple(map(float, delta_xy))
     if len(start) != 2 or len(delta) != 2 or not all(map(isfinite, start + delta)):
         raise ValueError("expected finite 2-D native canvas coordinates")
-    has_mask = (reference is not None and reference.clean_mask is not None and reference.unknown_mask is not None
-                and reference.clean_mask.ndim == 2 and reference.clean_mask.shape == reference.unknown_mask.shape)
+    has_mask = reference is not None and reference.clean_mask is not None and reference.clean_mask.ndim == 2
+    incomplete = not has_mask or reference.unknown_mask is None
     if has_mask:
+        h, w = reference.clean_mask.shape
+        if reference.unknown_mask is not None and reference.unknown_mask.shape != (h, w):
+            return MotionClip(start, True, False)
+        if not (0 <= start[0] <= w-1 and 0 <= start[1] <= h-1):
+            return MotionClip(start, True, False)
         initial = _cell(reference, *(floor(p + 0.5) for p in start))
         if not initial:
-            return MotionClip(start, initial is None, initial is False)
+            return MotionClip(start, incomplete or initial is None, initial is False)
     collided = False
     for _ in range(2):  # at most two distinct normal axes in this representation
         t, normals, unknown = _first_contact(reference, start, delta, has_mask)
         if t > 1:
-            return MotionClip(tuple(p+d for p, d in zip(start, delta)), not has_mask, collided)
+            return MotionClip(tuple(p+d for p, d in zip(start, delta)), incomplete, collided)
         before = max(0.0, t - 1e-7 / max(map(abs, delta)))
         start = tuple(p + before*d for p, d in zip(start, delta))
         if unknown:
@@ -99,4 +116,4 @@ def clip_motion(reference, start_xy, delta_xy) -> MotionClip:
         delta = tuple(0.0 if i in normals else (1-before)*d for i, d in enumerate(delta))
         if not any(delta):
             break
-    return MotionClip(start, not has_mask, collided)
+    return MotionClip(start, incomplete, collided)

@@ -105,6 +105,37 @@ def test_worker_integrates_calibrates_and_releases_keys_on_focus_loss():
     assert session.tick(12,12,lambda:False)[0][1] == pytest.approx(30-33.45*.52423, abs=.01)
 
 
+def test_reference_bridge_projects_native_wall_and_footprint():
+    from dataclasses import replace
+    from player_live_tracker import project_marker
+    sampler = Sampler()
+    sampler.held = {"D"}
+    session = TrackingSession(PlayerContext("difficult","map","1","res",3), sampler)
+    ref = reference()
+    ref.metadata["calibration"] = {"matrixCurrentReferenceToNative":[[2,0,8],[0,2,4],[0,0,1]]}
+    ref = replace(ref, unknown_mask=None, native_wall_segments=[dict(axis=0,normal=45,lo=0,hi=99)])
+    ref.clean_mask[:,70:] = 0
+    bridge = np.array([[1,0,3],[0,1,1],[0,0,1]])
+    session.set_display(bridge, 80, 60)
+    session.anchor((13,11),ref,0)
+    assert session.engine.position == (34,26)
+    session.tick(12,0,lambda:False)
+    pose = session.tick(12,1,lambda:False)
+    assert session.engine.position[0] == pytest.approx(45)
+    assert project_marker(pose, bridge, 80,60)["u"] == pytest.approx(15.5/80)
+    session.anchor((20,11),ref,1)
+    session.tick(12,1,lambda:False)
+    session.tick(12,4,lambda:False)
+    assert session.engine.position[0] == pytest.approx(69.5)
+    assert session.engine.wall_collision_unknown
+    session.anchor((13,11),None,4)
+    session.tick(12,4,lambda:False)
+    for t in range(5, 13):
+        pose = session.tick(12,t,lambda:False)
+    assert project_marker(pose,bridge,80,60)["u"] == pytest.approx(79/80)
+    assert session.anchor((90,11),None,13) is None
+
+
 @pytest.fixture
 def aligned_runtime():
     # Seed the alignment result at the core's normal commit boundary. Only

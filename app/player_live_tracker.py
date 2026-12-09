@@ -28,6 +28,15 @@ def _point(matrix, xy):
     return tuple(p[:2] / p[2])
 
 
+def _pose_in(matrix, xy, heading):
+    point = _point(matrix, xy)
+    if heading is None:
+        return point, None
+    angle = radians(heading)
+    tip = _point(matrix, (xy[0]+sin(angle), xy[1]-cos(angle)))
+    return point, degrees(atan2(tip[0]-point[0], point[1]-tip[1]))
+
+
 def project_marker(pose, display_to_structure, width, height):
     """Normalized image coordinates; the QML image owns letterboxing/placement."""
     if not pose or min(width, height) <= 0:
@@ -132,6 +141,8 @@ class TrackingSession:
         self.engine = PlayerDeadReckoning(config) if config is not None else PlayerDeadReckoning()
         self.token = None
         self.wait_space_release = False
+        self.to_canvas = self.from_canvas = np.eye(3)
+        self.display = None
         self.reset_inputs()
 
     def reset_inputs(self, lost=False):
@@ -150,20 +161,41 @@ class TrackingSession:
         self.contact = sensors.WallContactDetector()
 
     def anchor(self, point, reference, now, heading_sample=(None, None)):
+        matrix = reference.reference_to_canvas_matrix if reference is not None else None
         identity = None if reference is None else (
-            str(reference.path), reference.metadata.get("binding"), reference.metadata.get("structureVersionKey"))
+            str(reference.path), reference.metadata.get("binding"), reference.metadata.get("structureVersionKey"),
+            None if matrix is None else tuple(matrix.flat))
         if self.token is None or self.reference_identity != identity:
+            if matrix is None and reference is not None and (reference.metadata.get("calibration") or {}).get("matrixCurrentReferenceToNative") is not None:
+                raise ValueError("invalid reference-to-canvas calibration")
+            self.to_canvas = np.eye(3) if matrix is None else matrix
+            self.from_canvas = np.linalg.inv(self.to_canvas)
             self.reference_identity = identity
             bound = replace(self.context, resource_identity=repr((self.context.resource_identity, identity)))
+            if reference is not None and reference.unknown_mask is None and reference.clean_mask is not None:
+                # Texture footprints certify an outer contour, not internal walls.
+                outline = np.zeros(reference.clean_mask.shape, np.uint8)
+                contours, _ = cv2.findContours(reference.clean_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                cv2.drawContours(outline, contours, -1, 1, cv2.FILLED)
+                reference = replace(reference, clean_mask=outline)
             self.token = self.engine.bind_context(bound, reference)
-        if not self.engine.reanchor_from_big_map(self.token, now, point):
+            if self.display is not None:
+                self.set_display(*self.display)
+        if not self.engine.reanchor_from_big_map(self.token, now, _point(self.to_canvas, point)):
             return None
         self.reset_inputs()
         heading, observed_at = heading_sample
         if heading is not None and 0 <= now - observed_at < HUD_HOLD_SECONDS:
             self.last_heading, self.heading_time = heading, observed_at
             self.engine.observe(self.token, now, MotionObservation(heading_deg=heading))
-        return self.engine.position, self.engine.heading_deg
+        return _pose_in(self.from_canvas, self.engine.position, self.engine.heading_deg)
+
+    def set_display(self, bridge, width, height):
+        self.display = bridge, width, height
+        inverse = np.linalg.inv(self.to_canvas @ bridge)
+        # Four native-space half planes of the actual rendered image.
+        x, y, w = inverse
+        self.engine.display_planes = (x, y, (width-1)*w-x, (height-1)*w-y)
 
     def tick(self, hwnd, now, cancelled):
         if cancelled():
@@ -222,7 +254,7 @@ class TrackingSession:
         if "SPACE" in changes:
             self.engine.key_event(self.token, now, "SPACE", "SPACE" in keys)
         self.engine.advance(self.token, now)
-        return self.engine.position, self.engine.heading_deg
+        return _pose_in(self.from_canvas, self.engine.position, self.engine.heading_deg)
 
 
 class PlayerLiveTracker(QObject):
@@ -289,10 +321,15 @@ class PlayerLiveTracker(QObject):
         ctx = PlayerContext(sheet["mode"], sheet["mapId"], str(sheet["floor"]),
             repr((sheet["season"], sheet["engineIdentity"], sheet["captureGeneration"], hwnd)), sheet["roundId"],
             variant=sheet.get("variantId") or "")
-        if not self.session or self.session.context != ctx:
+        new_context = not self.session or self.session.context != ctx
+        if new_context:
             self.clear("waiting-for-anchor")
             self.session = TrackingSession(ctx, self.sampler, self.config)
-        self.hwnd, self.bridge = hwnd, sheet["playerDisplayBridge"]
+        bridge = sheet["playerDisplayBridge"]
+        h, w = sheet["pixels"].shape[:2]
+        if new_context or (w,h) != (self.width,self.height) or not np.array_equal(bridge,self.bridge):
+            self.pool.submit(self.session.set_display, np.array(bridge), w, h)
+        self.hwnd, self.bridge = hwnd, bridge
         self.height, self.width = sheet["pixels"].shape[:2]
         if source and self.frame != source[0]:
             self.pause()
