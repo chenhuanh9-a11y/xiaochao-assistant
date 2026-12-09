@@ -4265,7 +4265,8 @@ class LiveRuntime:
                     displayGeneration=generation, referencePath=layer.get("referencePath", ""))
                 if sheet is not None:
                     self._reference_sheet = dict(sheet, **metadata)
-                    self._reference_sheet.update(token=uuid4().hex, pixels=pixels)
+                    self._reference_sheet.update(token=uuid4().hex, pixels=pixels,
+                        playerDisplayBridge=layer["matrixDisplayToReference"].tolist())
                     self._reference_capture_context = sheet_context
                 render_token = ""
                 if (pose_current and self._render is source and self._display_current(source)
@@ -4358,6 +4359,37 @@ class LiveRuntime:
                 return None
             return {key: value if key == "pixels" else copy.deepcopy(value) for key, value in row.items()}
 
+    def player_anchor_source(self, sheet_token, previous_frame):
+        """Hand off immutable current material. The player worker owns IO/vision."""
+        with self._lock:
+            row, sheet = self._render, self._reference_sheet
+            if (not row or not sheet or sheet["token"] != sheet_token or row["frameId"] == previous_frame
+                    or not row.get("liveAuthorization") or not row.get("poseFinalVerified")
+                    or row.get("transient") or row.get("requiresMaterialAck")
+                    or not self._display_current(row) or not self._identity_fields().get("identityLocked")
+                    or any(row.get(k) != sheet.get(k) for k in ("roundId", "mapId", "floor",
+                        "engineIdentity", "displayGeneration", "captureGeneration", "resourceIdentity"))
+                    or not self._capture_is_current(self._render_capture_context, row["captureGeneration"])):
+                return None
+            proposal = self._remember_proposals.get(row["token"])
+            if not proposal or sheet.get("playerDisplayBridge") is None:
+                return None
+            group = proposal.get("group")
+            tracking = group.tracking_by_floor.get(str(row["floor"]), {}) if group else {}
+            point = None
+            if (tracking.get("verifiedPlayerSourceFrameGeneration") == row["generation"]
+                    and tracking.get("verifiedPlayerSourceCycleId") == row["cycleId"]):
+                point = tracking.get("verifiedPlayerAuthorPoint")
+            engine, mid, floor = self._engine, row["mapId"], row["floor"]
+            def reference(cancelled):
+                scope = getattr(engine, "qt_resource_read_scope", None)
+                with scope(cancelled=cancelled) if scope else nullcontext():
+                    result = engine.qt_shared_provider("shared-structure", mid, floor)
+                    self._verify_resource_read_scope(engine)
+                    return result
+            return row["frameId"], (point, sheet["playerDisplayBridge"], proposal["frame"],
+                proposal["fit"].get("observationComponent"), row["matrix"], reference)
+
     @staticmethod
     def _reference_owner_context(row):
         return tuple(row.get(key) for key in ("season", "mode", "roundId", "mapId", "floor",
@@ -4399,6 +4431,7 @@ class LiveRuntime:
                     or profile != self._profile or generation != self._display_generation):
                 return
             self._reference_sheet = dict(token=uuid4().hex, pixels=pixels,
+                playerDisplayBridge=display["matrixDisplayToReference"].tolist(),
                 season=self._season, mode=self._mode, profileId=profile, mapId=map_id,
                 floor=str(floor), roundId=self._round, engineIdentity=id(engine),
                 captureGeneration=self._capture_generation(), displayGeneration=generation,
@@ -6642,6 +6675,7 @@ class LiveRuntime:
             if capture_generation != self._capture_generation():
                 return self._receipt(action, payload, success=False, reason="capture-context-changed", stale=True)
             reference_sheet = dict(token=uuid4().hex, pixels=reference_pixels,
+                playerDisplayBridge=display["matrixDisplayToReference"].tolist(),
                 season=self._season, mode=self._mode, profileId=self._profile, mapId=map_id, floor=floor, roundId=self._round,
                 variantId=display.get("variantId"), displayGeneration=display_generation,
                 resourceIdentity=display["resourceIdentity"], captureGeneration=capture_generation, engineIdentity=id(engine),

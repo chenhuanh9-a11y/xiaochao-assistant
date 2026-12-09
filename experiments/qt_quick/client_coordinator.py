@@ -229,6 +229,8 @@ class ClientCoordinator(QObject):
         self._bound = ""
         self._message = "选择游戏窗口后，再按需启用实时功能"
         self._reference = {}
+        from player_live_tracker import PlayerLiveTracker
+        self._player_tracker = PlayerLiveTracker(self)
         self._focus_notice = ""
         self._aligned = {}
         self._pending_aligned = {}
@@ -328,6 +330,7 @@ class ClientCoordinator(QObject):
     gameWindows = Property("QVariantList", lambda s: deepcopy(s._window_rows), notify=changed)
     boundWindow = Property(str, lambda s: s._bound, notify=changed)
     referenceData = Property("QVariantMap", lambda s: dict(s._reference), notify=changed)
+    playerTracker = Property(QObject, lambda s: s._player_tracker, constant=True)
     referenceEditing = Property(bool, lambda s: s._edit is not None, notify=changed)
     alignedData = Property("QVariantMap", lambda s: dict(s._aligned), notify=changed)
     pendingAlignedData = Property("QVariantMap", lambda s: dict(s._pending_aligned), notify=changed)
@@ -1152,7 +1155,11 @@ class ClientCoordinator(QObject):
     def _window_identity(row):
         return (str(row["hwnd"]), row.get("pid"), row.get("processCreateTime"), row.get("executable"))
 
-    def _clear_reference(self):
+    def _clear_reference(self, *, preserve_player=False):
+        if preserve_player:
+            self._player_tracker.pause()
+        else:
+            self._player_tracker.clear()
         if not self._reference and not self._edit and self._reference_preview_context is None:
             return
         self.cancelReferenceEdit()
@@ -1799,7 +1806,7 @@ class ClientCoordinator(QObject):
         if (numbers_changed and str(profile).startswith("custom:")) or (landmarks_changed and season == "s1"):
             self.cancelReferenceEdit()
             self._cancel_pending_material("route-point-numbers-changed")
-            self._clear_reference()
+            self._clear_reference(preserve_player=True)
             self._pending_display_refresh = True
         # Context includes season; a display-only refresh must not erase it.
         if (mode, profile, season) != self._applied_context or self._pending_display_refresh:
@@ -1881,6 +1888,10 @@ class ClientCoordinator(QObject):
         self.images.clear_aligned()
 
     def _revoke_runtime(self, reason):
+        if reason in ("foreground-lost", "map-key-open", "map-closed"):
+            self._player_tracker.pause(lost=reason == "foreground-lost")
+        else:
+            self._player_tracker.clear()
         self.runtime.invalidate(reason)
         self._invalidate_display(reason)
 
@@ -1972,7 +1983,9 @@ class ClientCoordinator(QObject):
         its new frameId into Session's transaction state here would stale that
         very command, so presentation consumes immutable payloads separately.
         """
-        self._sync_reference_payload(self.runtime.reference_payload())
+        sheet = self.runtime.reference_payload()
+        self._sync_reference_payload(sheet)
+        self._sync_player(sheet, state)
         render = state.get("render") or {}
         token = render.get("token") or state.get("renderToken")
         if not token or not render.get("liveAuthorization"):
@@ -2099,6 +2112,23 @@ class ClientCoordinator(QObject):
                         self.session.dispatch("observe_candidate_floor")
                 except OSError:
                     pass
+
+    def _sync_player(self, sheet, state):
+        tracker = self._player_tracker
+        if (not self._automatic_live or not self._bound or not state.get("roundActive")
+                or self._binding_suspended or self._closing or self._closed):
+            tracker.clear()
+            return
+        if (self._pending_context or self._waiting_foreground or self.resources.busy
+                or self.resources.pendingKind or self._edit is not None):
+            tracker.pause()
+            return
+        if (not sheet or self._reference.get("previewOnly") or not sheet.get("identityLocked")
+                or (state.get("mapOpen") and sheet.get("referenceFloorCurrent") is False)):
+            tracker.clear()
+            return
+        source = self.runtime.player_anchor_source(sheet["token"], tracker.frame) if state.get("mapOpen") else None
+        tracker.sync(sheet, int(self._bound), not state.get("mapOpen"), source)
 
     def _notify_first_valid_output(self, public):
         if public.get("provisional") or public.get("identityPhase") in {"UNLOCKED", "GROUP_LOCKED"}:
@@ -2389,6 +2419,7 @@ class ClientCoordinator(QObject):
                                                      dict(foregroundReturn=True))
                 else:
                     self.showReference()
+                    self._sync_player(self.runtime.reference_payload(), actual)
             elif self._aligned:
                 if self.session.busy:
                     return
@@ -2775,6 +2806,7 @@ class ClientCoordinator(QObject):
 
     def shutdown(self):
         self._closed = True
+        self._player_tracker.shutdown()
         self._discovery_timer.stop()
         self._startup_timer.stop()
         self._close_timer.stop()

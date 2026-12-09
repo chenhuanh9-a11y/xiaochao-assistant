@@ -187,6 +187,16 @@ class PlayerDeadReckoning:
             self._blocked = sample.obstructed
         return True
 
+    def suspend(self, binding: ContextBinding, *, lost_observation=False) -> None:
+        """Drop held inputs without extrapolating across a capture/focus gap."""
+        if binding is self.binding:
+            self._keys.clear()
+            self._hold_s = 0.0
+            self._hud = MotionObservation()
+            self._blocked = False
+            if lost_observation:
+                self._calibratable = False
+
     def advance(self, binding: ContextBinding, timestamp: float) -> bool:
         if not self._accepts(binding, timestamp):
             return False

@@ -58,6 +58,25 @@ Window {
             opacity: reference.editing ? Math.max(0.4, reference.preferences.referenceOpacity) : reference.preferences.referenceOpacity
             onStatusChanged: reference.scheduleReport()
             onOpacityChanged: reference.scheduleReport()
+            Item {
+                id: playerMarker
+                objectName: "livePlayerMarker"
+                readonly property var point: clientCoordinator.playerTracker ? clientCoordinator.playerTracker.value : ({})
+                visible: mapImage.status === Image.Ready && !reference.previewOnly && !reference.editing
+                         && point.u !== undefined && mapImage.source.toString() === reference.referenceData.imageUrl
+                x: (mapImage.width-mapImage.paintedWidth)/2 + (point.u || 0)*mapImage.paintedWidth
+                y: (mapImage.height-mapImage.paintedHeight)/2 + (point.v || 0)*mapImage.paintedHeight
+                rotation: point.heading || 0
+                Rectangle {
+                    visible: playerMarker.point.heading !== undefined
+                    x: -3.5; y: -10; width: 7; height: 7; rotation: 45
+                    color: "#fff5ae"; border.color: "#312610"
+                }
+                Rectangle {
+                    x: -5; y: -5; width: 10; height: 10; radius: 5
+                    color: "#ffd345"; border.width: 2; border.color: "#32240e"
+                }
+            }
         }
         Label {
             objectName: "referencePreviewBadge"
