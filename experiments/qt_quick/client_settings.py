@@ -56,12 +56,14 @@ FRESH_ACTIONS = ["F9", "F6", "F7", "F8", "", "", "F11", "", "F10",
 BOOL_DEFAULTS = {"automaticFailureEvidence": True, "referenceSheetVisible": True, "sheetVisibilityEnabled": True,
                  "orbVisible": True, "qtControlsVisible": True, "reduceMotion": False, "uiSoundEnabled": False,
                  "difficultGridEnabled": False, "onboardingCompleted": False, "routePointNumbers": False,
-                 "manualMapLock": False, "mapLandmarkRooms": True, "mapLandmarkMinecarts": True}
+                 "manualMapLock": False, "mapLandmarkRooms": True, "mapLandmarkMinecarts": True,
+                 "playerWeaponEnabled": False, "playerTreasureRoute": False}
 RANGES = {"sheetOpacity": (0., 1.), "referenceOpacity": (0., 1.),
           "interfaceOpacity": (.65, .95), "sheetScale": (.5, 1.5)}
 DEFAULTS = {**BOOL_DEFAULTS, "sheetOpacity": .55, "referenceOpacity": .55,
             "interfaceOpacity": .82, "sheetScale": 1., "gameMode": "nightmare", "gameSeason": "s0",
-            "mapSelectionMode": "auto",
+            "mapSelectionMode": "auto", "playerRole": "generic", "playerChargeButton": "RMB",
+            "playerLoadLevel": 3, "playerDashSeconds": 0.,
             "routeProfileId": "wang-qingxin", "modeRouteProfiles": {}, "contextRouteProfiles": {},
             "zhan10CoffinVariantId": "variant-01", "hotkey": "G",
             "actionHotkeys": FRESH_ACTIONS, "gameControlLayout": preset_layout(),
@@ -81,6 +83,16 @@ def _validate(key, value):
         if type(value) not in (int, float) or not math.isfinite(value) or not low <= value <= high:
             raise ValueError(f"需要 {low:g}–{high:g} 之间的数值")
         value = float(value)
+    elif key == "playerRole" and value not in ("generic", "protagonist", "hero", "sage"):
+        raise ValueError("未知角色")
+    elif key == "playerLoadLevel":
+        if type(value) not in (int, float) or value not in (1, 2, 3):
+            raise ValueError("负重养成等级必须为 1、2 或 3")
+        value = int(value)
+    elif key == "playerChargeButton" and value not in ("RMB", "LMB"):
+        raise ValueError("请选择鼠标左键或右键")
+    elif key == "playerDashSeconds" and (type(value) not in (int, float) or not math.isfinite(value) or value < 0):
+        raise ValueError("奔袭时长须为非负秒数")
     elif key == "gameMode":
         if value not in KNOWN_MODES:
             raise ValueError("未知地图模式")

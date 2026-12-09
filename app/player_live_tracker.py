@@ -14,11 +14,13 @@ from PySide6.QtCore import QObject, Property, QTimer, Qt, Signal, Slot
 
 if __package__:
     from . import player_hud_sensors as hud, player_motion_sensors as sensors
-    from .player_dead_reckoning import HUD_HOLD_SECONDS, MotionObservation, PlayerContext, PlayerDeadReckoning
+    from .player_dead_reckoning import HUD_HOLD_SECONDS, EncumbranceState, MotionObservation, PlayerContext, PlayerDeadReckoning, SkillState
+    from .player_skill_inputs import SkillInputs, TrackingOptions
 else:
     import player_hud_sensors as hud
     import player_motion_sensors as sensors
-    from player_dead_reckoning import HUD_HOLD_SECONDS, MotionObservation, PlayerContext, PlayerDeadReckoning
+    from player_dead_reckoning import HUD_HOLD_SECONDS, EncumbranceState, MotionObservation, PlayerContext, PlayerDeadReckoning, SkillState
+    from player_skill_inputs import SkillInputs, TrackingOptions
 
 
 def _point(matrix, xy):
@@ -78,10 +80,11 @@ class NativeSampler:
         return api.GetForegroundWindow() == hwnd and api.IsWindowVisible(hwnd) and not api.IsIconic(hwnd)
 
     def keys(self):
-        return {key for key, vk in (("W",87), ("A",65), ("S",83), ("D",68), ("SHIFT",16), ("SPACE",32))
+        return {key for key, vk in (("W",87), ("A",65), ("S",83), ("D",68), ("SHIFT",16), ("SPACE",32),
+                                    ("E",69), ("F",70), ("LMB",1), ("RMB",2))
                 if ctypes.windll.user32.GetAsyncKeyState(vk) & 0x8000}
 
-    def capture(self, hwnd, cancelled=lambda: False):
+    def capture(self, hwnd, cancelled=lambda: False, *, extra_rois=()):
         from client_region_capture import (CaptureContextChanged, client_capture_context,
                                            capture_client_region, capture_screen_regions)
         ctx = client_capture_context(hwnd)
@@ -90,7 +93,7 @@ class NativeSampler:
             return tuple(round(n*s) for n, s in zip(bounds, (w,h,w,h)))
         flow_box = rect((55/2560,115/1417,285/2560,336/1417))
         boxes = (flow_box, rect(hud.AROMA_BAR_ROI), rect((684/1334,450/750,731/1334,587/750)),
-                 rect(hud.SPRINT_ICON_ROI))
+                 rect(hud.SPRINT_ICON_ROI)) + tuple(rect(roi) for roi in extra_rois)
         def check_context():
             if cancelled() or not self.foreground(hwnd) or client_capture_context(hwnd) != ctx:
                 raise CaptureContextChanged("HUD capture context changed")
@@ -106,7 +109,7 @@ class NativeSampler:
                     pixels = capture_client_region(hwnd, box, expected_context=ctx).frame_bgr
                 except OSError:
                     break
-                if pixels.max() <= 4:
+                if len(frames) < 4 and pixels.max() <= 4:
                     break
                 frames.append(pixels)
         used_screen = len(frames) != len(boxes)
@@ -115,22 +118,25 @@ class NativeSampler:
             frames = capture_screen_regions(ctx, boxes, cancelled=cancelled)
         check_context()
         self.prefer_screen_dc = used_screen
-        flow, bar, arc, icon = frames
+        flow, bar, arc, icon = frames[:4]
         l,t,r,b = rect(hud.HEADING_ROI)
         x,y = flow_box[:2]
         heading = hud.read_heading(flow[t-y:b-y,l-x:r-x])[0]
         stamina = (sensors.analyze_stamina_roi(arc) if arc.max() > 4
                    else sensors.StaminaObservation(sensors.StaminaState.UNKNOWN))
         image = cv2.resize(flow, (230,221)) if flow.max() > 4 else None
-        return heading, hud.read_aroma(bar), stamina, image, hud.read_sprint_icon(icon)[0]
+        result = heading, hud.read_aroma(bar), stamina, image, hud.read_sprint_icon(icon)[0]
+        return (*result, frames[4:]) if extra_rois else result
 
 
 class TrackingSession:
     """One worker-owned structure context, independent of author/display source."""
-    def __init__(self, context, sampler, config=None):
+    def __init__(self, context, sampler, config=None, options=TrackingOptions()):
         self.context, self.sampler = context, sampler
         self.engine = PlayerDeadReckoning(config) if config is not None else PlayerDeadReckoning()
         self.token = None
+        self.options = options
+        self.to_canvas = self.from_canvas = None
         self.wait_space_release = False
         self.reset_inputs()
 
@@ -148,6 +154,25 @@ class TrackingSession:
         self.previous = None
         self.stamina = sensors.StaminaDebouncer()
         self.contact = sensors.WallContactDetector()
+        self.actions = SkillInputs(self.options)
+
+    def configure(self, options):
+        if options != self.options:
+            self.options = options
+            self.actions = SkillInputs(options)
+            self.engine.reset_skills()
+            self.next_capture = 0
+
+    def pose(self):
+        xy, heading = self.engine.position, self.engine.heading_deg
+        if self.from_canvas is None:
+            return xy, heading
+        p = _point(self.from_canvas, xy)
+        if heading is not None:
+            angle = radians(heading)
+            tip = _point(self.from_canvas, (xy[0]+sin(angle), xy[1]-cos(angle)))
+            heading = degrees(atan2(tip[0]-p[0], p[1]-tip[1]))
+        return p, heading
 
     def anchor(self, point, reference, now, heading_sample=(None, None)):
         identity = None if reference is None else (
@@ -156,14 +181,17 @@ class TrackingSession:
             self.reference_identity = identity
             bound = replace(self.context, resource_identity=repr((self.context.resource_identity, identity)))
             self.token = self.engine.bind_context(bound, reference)
-        if not self.engine.reanchor_from_big_map(self.token, now, point):
+            self.to_canvas = reference.reference_to_canvas_matrix if reference is not None and self.engine.scale_locked else None
+            self.from_canvas = np.linalg.inv(self.to_canvas) if self.to_canvas is not None else None
+        native_point = _point(self.to_canvas, point) if self.to_canvas is not None else point
+        if not self.engine.reanchor_from_big_map(self.token, now, native_point):
             return None
         self.reset_inputs()
         heading, observed_at = heading_sample
         if heading is not None and 0 <= now - observed_at < HUD_HOLD_SECONDS:
             self.last_heading, self.heading_time = heading, observed_at
             self.engine.observe(self.token, now, MotionObservation(heading_deg=heading))
-        return self.engine.position, self.engine.heading_deg
+        return self.pose()
 
     def tick(self, hwnd, now, cancelled):
         if cancelled():
@@ -175,9 +203,15 @@ class TrackingSession:
         if self.wait_space_release:
             self.wait_space_release = "SPACE" in keys
             keys = keys - {"SPACE"}
-        capture = now >= self.next_capture
+        capture = now >= self.next_capture or self.actions.confirmation_due(now)
+        extras, active = (), None
         if capture:
-            heading, aroma, raw, image, sprint = self.sampler.capture(hwnd, cancelled)
+            rois = self.actions.rois
+            if rois:
+                heading, aroma, raw, image, sprint, extras = self.sampler.capture(hwnd, cancelled, extra_rois=rois)
+            else:
+                heading, aroma, raw, image, sprint = self.sampler.capture(hwnd, cancelled)
+            active = aroma[0]
         if cancelled():
             return None
         if not self.sampler.foreground(hwnd):
@@ -187,7 +221,7 @@ class TrackingSession:
             self.engine.expire_heading(self.token, self.heading_time + HUD_HOLD_SECONDS)
             self.last_heading = None
         changes = self.keys ^ keys
-        for key in changes - {"SPACE"}:
+        for key in changes & {"W", "A", "S", "D", "SHIFT"}:
             self.engine.key_event(self.token, now, key, key in keys)
         self.keys = keys
         if capture:
@@ -216,13 +250,16 @@ class TrackingSession:
             self.next_capture = now+0.1
             exhausted = None if stamina == sensors.StaminaState.UNKNOWN else stamina == sensors.StaminaState.NEAR_EMPTY
             self.engine.observe(self.token, now, MotionObservation(
-                heading, exhausted, aroma[0], aroma[1], blocked, sprint_active=sprint))
+                heading, exhausted, aroma[0], aroma[1], blocked, sprint_active=sprint,
+                encumbrance=EncumbranceState(upgrade_level=self.options.upgrade_level),
+                skill_state=SkillState(treasure_route=self.options.role == "sage" and self.options.treasure_route)))
+        self.actions.update(self.engine, self.token, now, keys, sampled=capture, extras=extras, aroma=active)
         # A poll has one timestamp. Resolve its direction, gait and HUD before
         # taking the jump edge, regardless of set iteration order.
         if "SPACE" in changes:
             self.engine.key_event(self.token, now, "SPACE", "SPACE" in keys)
         self.engine.advance(self.token, now)
-        return self.engine.position, self.engine.heading_deg
+        return self.pose()
 
 
 class PlayerLiveTracker(QObject):
@@ -235,6 +272,7 @@ class PlayerLiveTracker(QObject):
         self.pool = ThreadPoolExecutor(1, thread_name_prefix="player-roi")
         self.sampler = sampler or NativeSampler()
         self.config = config
+        self.options = TrackingOptions()
         self.session = self.frame = self.pose = self.pending = None
         self.marker = {}
         self._status = "waiting-for-anchor"
@@ -254,6 +292,13 @@ class PlayerLiveTracker(QObject):
         if self._status != reason:
             self._status = reason
             self.statusChanged.emit()
+
+    def configure(self, values):
+        options = TrackingOptions.from_settings(values)
+        if options != self.options and not self.closed:
+            self.options = options
+            if self.session is not None:
+                self.pool.submit(self.session.configure, options)
 
     def _publish(self, marker):
         if marker != self.marker:
@@ -291,7 +336,7 @@ class PlayerLiveTracker(QObject):
             variant=sheet.get("variantId") or "")
         if not self.session or self.session.context != ctx:
             self.clear("waiting-for-anchor")
-            self.session = TrackingSession(ctx, self.sampler, self.config)
+            self.session = TrackingSession(ctx, self.sampler, self.config, self.options)
         self.hwnd, self.bridge = hwnd, sheet["playerDisplayBridge"]
         self.height, self.width = sheet["pixels"].shape[:2]
         if source and self.frame != source[0]:

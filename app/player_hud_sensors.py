@@ -221,3 +221,55 @@ def read_aroma(roi):
     if score < 0.86 or score - digit_scores[order[-2]] < 0.001:
         return True, None, 0.0
     return True, best * 10, min(1.0, icon, score)
+
+
+# Interior and immediate surround of the E disc in base_0.jpg (exclude key label).
+SKILL_ICON_ROI = (.872, .869, .930, .963)
+DAMAGE_EDGE_ROIS = ((.004, .46, .018, .50), (.982, .46, .996, .50))
+
+
+def skill_icon_sample(roi):
+    """Keep a small HSV tile, including surrounding pixels as a lighting control."""
+    if roi is None or roi.size == 0 or roi.ndim != 3 or roi.max() <= 4:
+        return None
+    tile = cv2.resize(roi, (32, 32), interpolation=cv2.INTER_AREA)
+    return cv2.cvtColor(tile, cv2.COLOR_BGR2HSV)[:, :, 1:].astype(np.int16)
+
+
+def skill_entered_cooldown(before, after):
+    if before is None or after is None:
+        return False
+    yy, xx = np.ogrid[-16:16, -16:16]
+    radius = xx*xx + yy*yy
+    raw_delta = before - after
+    surround_v = raw_delta[:, :, 1][radius > 230]
+    # Reject whole-scene fades and require a coherent change inside the disc.
+    delta = raw_delta - np.median(raw_delta[radius > 230], axis=0)
+    sat, value = delta[radius < 110].T
+    ready = before[:, :, 1][radius < 110]
+    if not (np.percentile(ready, 85) > 48 and np.ptp(ready) > 20):
+        return False
+    # Single-charge cooldown overlay: interior disc darkens or desaturates.
+    if np.mean((value > 22) | ((sat > 32) & (value > 5))) >= .32:
+        return True
+    # Multi-charge skill (e.g. 2/3 -> 1/3): icon stays bright, but the
+    # lower-right charge counter or outer progress arc changes sharply while
+    # the surrounding HUD background remains stable.
+    if np.median(np.abs(surround_v)) >= 12:
+        return False
+    badge = (radius < 165) & (xx >= -2) & (yy >= 1)
+    ring = (radius >= 100) & (radius <= 200)
+    badge_v = np.abs(delta[:, :, 1][badge])
+    ring_v = np.abs(delta[:, :, 1][ring])
+    return bool(np.mean(badge_v > 26) >= .10 or np.mean(ring_v > 28) >= .18)
+
+
+def damage_edge_score(left, right):
+    """Bilateral red excess. Black/unavailable frames cannot establish a baseline."""
+    scores = []
+    for patch in (left, right):
+        if patch is None or patch.size == 0 or patch.max() <= 4:
+            return None
+        b, g, r = cv2.split(patch.astype(np.int16))
+        scores.append(float(np.median(r - np.maximum(g, b))))
+    return min(scores)

@@ -449,6 +449,49 @@ Item {
                     }
                     Rectangle { Layout.fillWidth: true; height: 1; color: "#edf2fa" }
                     ClientChestAutoTap { Layout.fillWidth: true }
+                    Heading { text: "实时定位" }
+                    GridLayout {
+                        columns: root.width < 600 ? 1 : 2
+                        columnSpacing: 16
+                        Label { text: "当前角色" }
+                        ComboBox {
+                            objectName: "setting_playerRole"
+                            model: ["通用（不含角色技能）", "主角（奔袭/拾取）", "英雄（斩途）", "智者（受伤加速）"]
+                            readonly property var roles: ["generic", "protagonist", "hero", "sage"]
+                            currentIndex: roles.indexOf(root.preferences.playerRole)
+                            onActivated: settingsService.setValue("playerRole", roles[currentIndex])
+                        }
+                        Label { visible: root.preferences.playerRole === "protagonist"; text: "奔袭持续秒数（0 表示未知）" }
+                        TextField {
+                            visible: root.preferences.playerRole === "protagonist"
+                            objectName: "setting_playerDashSeconds"
+                            text: String(root.preferences.playerDashSeconds)
+                            validator: DoubleValidator { bottom: 0; locale: "C" }
+                            onEditingFinished: if (acceptableInput) settingsService.setValue("playerDashSeconds", Number(text))
+                        }
+                        CheckBox {
+                            visible: root.preferences.playerRole === "sage"; Layout.columnSpan: parent.columns
+                            text: "正在寻宝路线上"; checked: root.preferences.playerTreasureRoute
+                            onToggled: settingsService.setValue("playerTreasureRoute", checked)
+                        }
+                        Label { text: "负重养成等级" }
+                        ComboBox {
+                            objectName: "setting_playerLoadLevel"; model: ["1 级", "2 级", "3 级"]
+                            currentIndex: root.preferences.playerLoadLevel - 1
+                            onActivated: settingsService.setValue("playerLoadLevel", currentIndex + 1)
+                        }
+                        CheckBox {
+                            objectName: "setting_playerWeaponEnabled"; Layout.columnSpan: parent.columns
+                            text: "被遗忘的信仰蓄力测算"; checked: root.preferences.playerWeaponEnabled
+                            onToggled: settingsService.setValue("playerWeaponEnabled", checked)
+                        }
+                        Label { visible: root.preferences.playerWeaponEnabled; text: "蓄力按键" }
+                        ComboBox {
+                            visible: root.preferences.playerWeaponEnabled; objectName: "setting_playerChargeButton"
+                            model: ["鼠标右键", "鼠标左键"]; currentIndex: root.preferences.playerChargeButton === "LMB" ? 1 : 0
+                            onActivated: settingsService.setValue("playerChargeButton", currentIndex === 1 ? "LMB" : "RMB")
+                        }
+                    }
                     Rectangle { Layout.fillWidth: true; height: 1; color: "#edf2fa" }
                     ClientFloorRegion {
                         Layout.fillWidth: true

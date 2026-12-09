@@ -39,7 +39,7 @@ class ContextBinding:
 class EncumbranceState:
     category: str | None = None
     weight: float | None = None
-    upgrade_level: int = 1
+    upgrade_level: int = 3
 
     def __post_init__(self):
         if self.upgrade_level not in (1, 2, 3):
@@ -95,9 +95,12 @@ class ReckoningConfig:
     scale_learning_rate: float = 0.25
     encumbrance_multiplier: EncumbranceMultiplierProvider = encumbrance_multiplier
     faction: str = "survivor"
+    cell_px: float | None = None
 
     def __post_init__(self):
         low, high = self.scale_bounds
+        if self.cell_px is not None and not (isfinite(self.cell_px) and self.cell_px > 0):
+            raise ValueError("invalid native grid spacing")
         if self.faction not in _GROUND_SPEED:
             raise ValueError("unknown faction")
         if not (0 < low <= high and isfinite(high) and 0 < self.scale_learning_rate <= 1):
@@ -193,12 +196,20 @@ class PlayerDeadReckoning:
         self._hall_vector = (0.0, 0.0)
         self._clipped_hall_distance = 0.0
         self._calibratable = False
+        self.scale_locked = False
+        self.reset_skills()
         self._land()
+
+    def reset_skills(self):
+        self._forced = None
+        self._pending_lunge = None
+        self._pickup_until = self._hit_until = self._next_hit = self._dash_until = float("-inf")
 
     def _land(self):
         self.air_time = None
         self.z = self.vertical_speed = 0.0
         self._air_velocity = (0.0, 0.0)
+        self._takeoff_direction = (0.0, 0.0)
 
     def bind_context(
         self, context: PlayerContext, reference: SharedStructureReference | None = None
@@ -214,6 +225,12 @@ class PlayerDeadReckoning:
             ("mapId", context.map_id), ("floor", context.floor_id), ("variant", context.variant),
         )):
             self._reference = reference
+            spacing = reference.cell_pixels if reference is not None else None
+            if spacing is None:
+                spacing = self.config.cell_px
+            if spacing is not None:
+                self.structure_units_per_hall_width = spacing / (60.0 * HALL_WIDTHS_PER_CLIENT_UNIT)
+                self.scale_locked = True
         return self.binding
 
     @property
@@ -233,7 +250,8 @@ class PlayerDeadReckoning:
         if key not in ("W", "A", "S", "D", "SHIFT", "SPACE") or not self.advance(binding, timestamp):
             return False
         if down:
-            if key == "SPACE" and key not in self._keys and self.position is not None and self.air_time is None:
+            if (key == "SPACE" and key not in self._keys and self.position is not None
+                    and self.air_time is None and self._forced is None):
                 direction = self._direction(*self._input_vector())
                 speed = self.ground_speed()
                 self.air_time = 0.0
@@ -241,6 +259,7 @@ class PlayerDeadReckoning:
                 if direction is None:
                     self._calibratable = False
                 elif not self._blocked:
+                    self._takeoff_direction = direction
                     self._air_velocity = tuple(v * speed for v in direction)
             self._keys.add(key)
         else:
@@ -266,6 +285,56 @@ class PlayerDeadReckoning:
         if self.advance(binding, timestamp):
             self._hud = replace(self._hud, heading_deg=None)
 
+    def trigger_skill(self, binding, timestamp, skill_id, *, charge=0., duration=None):
+        """Timestamped confirmed action. Fixed lunges use the release bearing."""
+        if not self.advance(binding, timestamp) or self.position is None:
+            return False
+        if skill_id == 2004:
+            self._pickup_until = timestamp + 8.
+        elif skill_id == 2023:
+            if timestamp < self._next_hit:
+                return False
+            self._hit_until, self._next_hit = timestamp + 4., timestamp + 10.
+        elif skill_id == 2001:
+            if duration is None or not isfinite(duration) or duration <= 0:
+                return False
+            self._dash_until = timestamp + duration
+        elif skill_id in (2042, 1302, 1303):
+            direction = self._direction(0, 1)
+            if direction is None or self._forced is not None or not isfinite(charge):
+                return False
+            windup, travel, speed = (0., .40, 180.) if skill_id == 2042 else (
+                .13, .30, 40. + 195. * min(1., max(0., charge)))
+            start = timestamp + windup
+            self._forced = (start, start + travel, speed, direction)
+            self._pending_lunge = None
+            self._land()
+        else:
+            return False
+        return True
+
+    def await_weapon_confirmation(self, binding, timestamp, charge):
+        """Keep the release anchor while the shared mouse button is disambiguated."""
+        if not self.advance(binding, timestamp) or self.position is None or self._forced:
+            return
+        direction = self._direction(0, 1)
+        if direction is not None:
+            self._pending_lunge = (timestamp, charge, direction, self.position, self._hall_vector,
+                                   self._clipped_hall_distance)
+
+    def confirm_weapon(self, binding, now):
+        if not self.advance(binding, now) or not self._pending_lunge:
+            return False
+        release, charge, direction, position, vector, clipped = self._pending_lunge
+        self._pending_lunge = None
+        if now > release + .13:
+            return False
+        # No horizontal motion was possible during this confirmed windup.
+        self.position, self._hall_vector, self._clipped_hall_distance = position, vector, clipped
+        self._forced = (release + .13, release + .43, 40. + 195.*min(1., max(0., charge)), direction)
+        self._land()
+        return True
+
     def suspend(self, binding: ContextBinding, *, lost_observation=False) -> None:
         """Drop held inputs without extrapolating across a capture/focus gap."""
         if binding is self.binding:
@@ -275,6 +344,8 @@ class PlayerDeadReckoning:
             self._aroma_expires = float("-inf")
             self._blocked = False
             self._land()
+            self._forced = None
+            self._pending_lunge = None
             if lost_observation:
                 self._calibratable = False
 
@@ -286,15 +357,34 @@ class PlayerDeadReckoning:
         if (self._clock is not None and self._clock < self._aroma_expires < timestamp
                 and (self._hud.aroma_active is None or self._hud.aroma_active and self._hud.stacks is None)):
             self.advance(binding, self._aroma_expires)
-        dt = 0.0 if self._clock is None else timestamp - self._clock
-        right, forward = self._input_vector()
-        if dt > 0 and self.position is not None:
-            if self.air_time is not None:
-                dt = self._advance_air(dt, right, forward)
-            if dt > 0 and (right or forward):
-                self._integrate(dt, right, forward)
+        if self._clock is not None and self.position is not None:
+            deadlines = [self._pickup_until, self._hit_until, self._dash_until]
+            if self._forced:
+                deadlines.extend(self._forced[:2])
+            for end in sorted({t for t in deadlines if self._clock < t < timestamp}) + [timestamp]:
+                dt = end - self._clock
+                if dt > 0:
+                    self._step(dt)
+                self._clock = end
+                if self._forced and end >= self._forced[1]:
+                    self._forced = None
         self._clock = timestamp
         return True
+
+    def _step(self, dt):
+        if self._forced is not None:
+            start, _, speed, direction = self._forced
+            if self._clock >= start and not self._blocked:
+                distance = speed * dt * HALL_WIDTHS_PER_CLIENT_UNIT
+                self._move(direction[0]*distance, direction[1]*distance)
+            elif self._blocked:
+                self._calibratable = False
+            return
+        right, forward = self._input_vector()
+        if self.air_time is not None:
+            dt = self._advance_air(dt, right, forward)
+        if dt > 0 and (right or forward):
+            self._integrate(dt, right, forward)
 
     def _direction(self, right, forward):
         if not (right or forward):
@@ -321,10 +411,12 @@ class PlayerDeadReckoning:
         if not isfinite(load) or load <= 0:
             raise ValueError("invalid encumbrance multiplier")
         skill = sample.skill_state or SkillState()
+        now = self._clock if self._clock is not None else 0.
+        pickup = skill.pickup or now < self._pickup_until
         base = _GROUND_SPEED[self.config.faction][self._sprinting()]
-        speed = (80 * (item + 0.10 * skill.pickup) if skill.dash else
-                 base * item * (1.10 if skill.pickup else 1))
-        return speed * load * (1.10 if skill.treasure_route else 1) * (1.15 if skill.hit_boost else 1)
+        speed = (80 * (item + 0.10 * pickup) if skill.dash or now < self._dash_until else
+                 base * item * (1.10 if pickup else 1))
+        return speed * load * (1.10 if skill.treasure_route else 1) * (1.15 if skill.hit_boost or now < self._hit_until else 1)
 
     def _advance_air(self, dt, right, forward):
         # Closed-form flat-ground flight, including any terminal-velocity segment.
@@ -345,8 +437,11 @@ class PlayerDeadReckoning:
                 self._calibratable = False
                 dx = dy = 0.0
             else:
-                dx = (vx + _AIR_ADDITION*direction[0])*elapsed
-                dy = (vy + _AIR_ADDITION*direction[1])*elapsed
+                fx, fy = self._takeoff_direction
+                forward_input = _AIR_INPUT * (direction[0]*fx + direction[1]*fy)
+                excess = max(0., forward_input - _AIR_ADDITION)
+                dx = (vx + _AIR_INPUT*direction[0] - excess*fx)*elapsed
+                dy = (vy + _AIR_INPUT*direction[1] - excess*fy)*elapsed
         else:
             speed = hypot(vx, vy)
             braking = min(elapsed, speed/_AIR_DRAG)
@@ -372,7 +467,7 @@ class PlayerDeadReckoning:
             return
         sprint = self._sprinting()
         elapsed = self._hold_s + dt
-        offset = _settled_offset(elapsed, sprint) - _settled_offset(self._hold_s, sprint)
+        offset = 0. if self.scale_locked else _settled_offset(elapsed, sprint) - _settled_offset(self._hold_s, sprint)
         self._hold_s = elapsed
         distance = speed * (HALL_WIDTHS_PER_CLIENT_UNIT*dt + offset/_GROUND_SPEED["survivor"][sprint])
         self._move(direction[0]*distance, direction[1]*distance)
@@ -390,7 +485,7 @@ class PlayerDeadReckoning:
             self._clipped_hall_distance += hypot(target[0]-result.position[0], target[1]-result.position[1]) / scale
 
     def _learn_scale(self, xy: tuple[float, float]) -> None:
-        if self._anchor is None or not self._calibratable:
+        if self.scale_locked or self._anchor is None or not self._calibratable:
             return
         hx, hy = self._hall_vector
         predicted = hypot(hx, hy)
@@ -433,6 +528,8 @@ class PlayerDeadReckoning:
         xy = tuple(map(float, position))
         self._learn_scale(xy)
         self._anchor = self.position = xy
+        self._forced = None
+        self._pending_lunge = None
         self._land()
         self._hall_vector = (0.0, 0.0)
         self._clipped_hall_distance = 0.0

@@ -50,6 +50,26 @@ class SharedStructureReference:
         return self.metadata
 
     @property
+    def cell_pixels(self) -> float | None:
+        """Horizontal 60-unit cell in product pixels, when declared by the pack."""
+        source = self.metadata.get("sourceGeometry") or {}
+        canvas = self.metadata.get("canvas") or {}
+        for owner in (canvas, source):
+            spacing = owner.get("cellPixels", owner.get("cell_px"))
+            if type(spacing) in (int, float) and np.isfinite(spacing) and spacing > 0:
+                if owner is source and "matrixRendererPixelToProduct" in source:
+                    factor = _uniform_scale(source["matrixRendererPixelToProduct"])
+                    return spacing * factor if factor is not None else None
+                return float(spacing)
+        if str(canvas.get("coordinateSpace", "")).startswith("game-native-pixels:"):
+            if "imageToMapPlaneXZ" in source:
+                factor = _uniform_scale(source["imageToMapPlaneXZ"])
+                return 60. / factor if factor is not None else None
+            if self.metadata.get("sourceKind") == "game-rendered-shared-structure":
+                return 60.
+        return None
+
+    @property
     def reference_to_canvas_matrix(self) -> np.ndarray | None:
         """Explicit current-reference -> shared-canvas bridge, if supplied."""
         calibration = self.metadata.get("calibration")
@@ -61,6 +81,17 @@ class SharedStructureReference:
         if matrix.shape != (3, 3) or not np.isfinite(matrix).all() or not np.allclose(matrix[2], [0.0, 0.0, 1.0]):
             return None
         return matrix
+
+
+def _uniform_scale(raw):
+    try:
+        matrix = np.asarray(raw, dtype=float)
+    except (ValueError, TypeError):
+        return None
+    if matrix.shape != (3, 3) or not np.isfinite(matrix).all() or not np.allclose(matrix[2], (0, 0, 1)):
+        return None
+    gram = matrix[:2, :2].T @ matrix[:2, :2]
+    return float(np.sqrt(gram[0, 0])) if gram[0, 0] > 0 and np.allclose(gram, np.eye(2)*gram[0, 0]) else None
 
 
 class SharedStructureResourceStore:

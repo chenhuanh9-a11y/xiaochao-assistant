@@ -4090,10 +4090,12 @@ class LiveRuntime:
             # An author preference for another context cannot retire a captured
             # frame in this one. Keep the full saved map for later context changes.
             route_fields = {'contextRouteProfiles', 'modeRouteProfiles', 'routeProfileId'}
+            tracker_fields = {'playerRole', 'playerWeaponEnabled', 'playerChargeButton',
+                              'playerLoadLevel', 'playerDashSeconds', 'playerTreasureRoute'}
             settings_changed = (selected_profile(settings, self._mode, self._season)
                                 != selected_profile(self._settings, self._mode, self._season)
                                 or any(settings.get(k) != self._settings.get(k)
-                                       for k in (settings.keys() | self._settings.keys()) - route_fields))
+                                       for k in (settings.keys() | self._settings.keys()) - route_fields - tracker_fields))
             solver_changed = self._s1_solver_policy(settings) != self._s1_solver_policy(self._settings)
             self._settings = copy.deepcopy(dict(settings))
             if solver_changed:

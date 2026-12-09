@@ -294,7 +294,7 @@ def test_skill_speed_with_full_item(skill,speed):
     assert engine.ground_speed() == pytest.approx(speed)
     engine.observe(token,0,replace(NORTH,aroma_active=True,stacks=100,aroma_potency=.8,
                                     encumbrance=EncumbranceState(weight=70)))
-    assert engine.ground_speed() == pytest.approx(25*1.28*.8)
+    assert engine.ground_speed() == pytest.approx(25*1.28*.85)
 
 
 def test_jump_forward_steer_release_and_land_without_retrigger():
@@ -309,7 +309,7 @@ def test_jump_forward_steer_release_and_land_without_retrigger():
     engine.key_event(token,.1,"W",False)
     engine.key_event(token,.1,"D",True)
     engine.advance(token,.2)
-    assert engine.position == pytest.approx((x+1.5,y-4.6))
+    assert engine.position == pytest.approx((x+2.5,y-4.6))
     engine.key_event(token,.2,"D",False)
     p = engine.position
     engine.advance(token,.4)
@@ -349,6 +349,83 @@ def test_air_release_reaches_zero_before_landing():
     stopped = engine.position
     engine.advance(token,.7)
     assert engine.z > 0 and engine.position == stopped
+
+
+@pytest.mark.parametrize("metadata, ratio", [
+    ({"sourceGeometry": {"cellPixels": 60}}, 1),
+    ({"sourceGeometry": {"cellPixels": 60, "matrixRendererPixelToProduct": [[2,0,5],[0,2,7],[0,0,1]]}}, 2),
+    ({"canvas":{"coordinateSpace":"game-native-pixels:map:1"},
+      "sourceGeometry":{"imageToMapPlaneXZ":[[1,0,540],[0,-1,1920],[0,0,1]]}}, 1),
+])
+def test_resource_grid_locks_physical_scale_across_bad_alignment(metadata, ratio):
+    e = PlayerDeadReckoning()
+    token = e.bind_context(CONTEXT, replace(room(), metadata=metadata))
+    for t, sprint, speed in [(0,False,25), (1,True,46)]:
+        e.reanchor_from_big_map(token, t, ORIGIN)
+        e.observe(token, t, NORTH)
+        e.key_event(token, t, "W", True)
+        e.key_event(token, t, "SHIFT", sprint)
+        e.advance(token, t + 1)
+        assert dist(e.position, ORIGIN) == pytest.approx(speed*ratio)
+    initial = e.structure_units_per_hall_width
+    e.reanchor_from_big_map(token, 2, (200, 180))
+    assert e.scale_locked and e.structure_units_per_hall_width == initial
+
+
+def test_exact_air_distance_and_diagonal_input():
+    engine, token = anchored(cell_px=60)
+    for key in ("W","SHIFT","SPACE"):
+        engine.key_event(token,0,key,True)
+    flight = 75/170 + (2*(75**2/340)/260)**.5
+    engine.advance(token,flight)
+    assert dist(engine.position, ORIGIN) == pytest.approx(61*flight)
+    assert dist(engine.position, ORIGIN)/60 == pytest.approx(.81,abs=.003)
+    engine.key_event(token,flight,"SPACE",False)
+    engine.key_event(token,flight,"SPACE",True)
+    engine.key_event(token,flight,"D",True)
+    x,y = engine.position
+    engine.advance(token,flight+.1)
+    assert engine.position == pytest.approx((x+2.5/2**.5,y-6.1))
+
+
+@pytest.mark.parametrize("skill,charge,travel,end", [(2042,0,72,.4),(1302,.5,41.25,.43),
+                                                     (1303,1,70.5,.43),(1303,3,70.5,.43)])
+def test_forced_travel_replaces_walking_then_resumes(skill,charge,travel,end):
+    for ticks in ([.1, .6], [.13,.2,.3,end,.6]):
+        e,b = anchored(cell_px=60)
+        e.key_event(b,0,"W",True)
+        assert e.trigger_skill(b,0,skill,charge=charge)
+        for t in ticks:
+            e.advance(b,t)
+            if skill != 2042 and t <= .13:
+                assert e.position == ORIGIN
+        assert dist(e.position, ORIGIN) == pytest.approx(travel + 25*(.6-end))
+    e,b = anchored(cell_px=60)
+    e._reference.clean_mask[185,:] = 0
+    e.trigger_skill(b,0,skill,charge=charge)
+    e.advance(b,1)
+    assert e.position[1] == pytest.approx(185.5)
+
+
+def test_timed_character_bonuses_and_cooldown():
+    e,b = anchored(cell_px=60)
+    e.key_event(b,0,"W",True)
+    e.observe(b,0,replace(NORTH, aroma_active=True, stacks=100))
+    assert e.trigger_skill(b,0,2004) and e.trigger_skill(b,0,2001,duration=.5)
+    assert e.ground_speed() == pytest.approx(116)
+    e.advance(b,1)
+    assert dist(e.position,ORIGIN) == pytest.approx(58+25*1.35*1.1*.5)
+    e.trigger_skill(b,7,2004)
+    e.advance(b,14.99)
+    assert e.ground_speed() == pytest.approx(25*1.35*1.1)
+    e.advance(b,15)
+    assert e.ground_speed() == pytest.approx(25*1.35)
+    assert e.trigger_skill(b,15,2023)
+    assert e.ground_speed() == pytest.approx(25*1.35*1.15)
+    assert not e.trigger_skill(b,19,2023)
+    assert e.ground_speed() == pytest.approx(25*1.35)
+    assert not e.trigger_skill(b,24.99,2023) and e.trigger_skill(b,25,2023)
+    assert encumbrance_multiplier(EncumbranceState(weight=70)) == .85
 
 
 @pytest.mark.parametrize("native", [False, True])

@@ -231,6 +231,8 @@ class ClientCoordinator(QObject):
         self._reference = {}
         from player_live_tracker import PlayerLiveTracker
         self._player_tracker = PlayerLiveTracker(self)
+        self._player_tracker.configure(settings.persistedValues)
+        settings.saved.connect(lambda: self._player_tracker.configure(settings.persistedValues))
         self._focus_notice = ""
         self._aligned = {}
         self._pending_aligned = {}
