@@ -137,12 +137,24 @@ def _detect_s1_floor_original(frame, *, season, mode, frame_id=None, expected_fr
     out.update(mapObservation=map_observation,
                mapOpen=map_observation.get("detected") is True)
     independent = None
+    texture = map_observation.get("backdropTexture") or {}
+    explored_tinted_canvas = (
+        map_observation.get("reason") == "map-canvas-texture-mismatch"
+        and map_observation.get("tintedMatchedAnchors", 0) >= 4
+        and texture.get("darkRatio", 0.0) >= 0.72
+        and texture.get("grayStd", 999.0) <= 30.0
+    )
     damage_tint_ready = (
-        map_observation.get("reason") == "tinted-map-controls-unlocalized"
-        and map_observation.get("detectionMode") == "damage-tint"
-        and map_observation.get("flatMapCanvas") is True
-        and map_observation.get("tintedMatchedAnchors", 0) >= 3
+        map_observation.get("detectionMode") == "damage-tint"
         and map_observation.get("backdropRatio", 0.0) >= 0.80
+        and (
+            (
+                map_observation.get("reason") == "tinted-map-controls-unlocalized"
+                and map_observation.get("flatMapCanvas") is True
+                and map_observation.get("tintedMatchedAnchors", 0) >= 3
+            )
+            or explored_tinted_canvas
+        )
     )
     if out["mapOpen"] is not True and not damage_tint_ready:
         # Preserve the cheap closed-frame exit. This is only a precheck; a
