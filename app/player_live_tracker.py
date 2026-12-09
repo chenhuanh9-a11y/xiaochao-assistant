@@ -55,7 +55,7 @@ def resolve_anchor(source, cancelled):
             found = visible_map_component(frame)
             if found is None:
                 return None
-            component = found[2]
+            component = dict(found[2], bounds=found[1])
         marker, detected = map_anchor_focus_point(frame, component, return_detection=True)
         if not detected:
             return None
@@ -97,7 +97,6 @@ class TrackingSession:
         self.context, self.sampler = context, sampler
         self.engine = PlayerDeadReckoning(config) if config is not None else PlayerDeadReckoning()
         self.token = None
-        self.location_known = False
         self.wait_space_release = False
         self.reset_inputs()
 
@@ -121,9 +120,10 @@ class TrackingSession:
             self.reference_identity = identity
             bound = replace(self.context, resource_identity=repr((self.context.resource_identity, identity)))
             self.token = self.engine.bind_context(bound, reference)
-        self.engine.reanchor_from_big_map(self.token, now, point)
-        self.location_known = True
+        if not self.engine.reanchor_from_big_map(self.token, now, point):
+            return None
         self.reset_inputs()
+        return self.engine.position, self.engine.heading_deg
 
     def tick(self, hwnd, now, cancelled):
         if cancelled():
@@ -169,16 +169,12 @@ class TrackingSession:
         if "SPACE" in changes:
             self.engine.key_event(self.token, now, "SPACE", "SPACE" in keys)
         self.engine.advance(self.token, now)
-        moving = (("W" in keys) != ("S" in keys) or ("A" in keys) != ("D" in keys))
-        if moving and (self.engine.structure_units_per_hall_width is None or self.engine.wall_collision_unknown):
-            self.location_known = False
-        if not self.location_known:
-            return None
         return self.engine.position, self.engine.heading_deg
 
 
 class PlayerLiveTracker(QObject):
     changed = Signal()
+    statusChanged = Signal()
     delivered = Signal(object)
 
     def __init__(self, parent=None, sampler=None, config=None):
@@ -188,6 +184,7 @@ class PlayerLiveTracker(QObject):
         self.config = config
         self.session = self.frame = self.pose = self.pending = None
         self.marker = {}
+        self._status = "waiting-for-anchor"
         self.cancel = Event()
         self.anchor_cancel = Event()
         self.hwnd = 0
@@ -198,6 +195,12 @@ class PlayerLiveTracker(QObject):
         self.delivered.connect(self._receive, Qt.QueuedConnection)
 
     value = Property("QVariantMap", lambda s: s.marker, notify=changed)
+    statusReason = Property(str, lambda s: s._status, notify=statusChanged)
+
+    def _set_status(self, reason):
+        if self._status != reason:
+            self._status = reason
+            self.statusChanged.emit()
 
     def _publish(self, marker):
         if marker != self.marker:
@@ -205,31 +208,36 @@ class PlayerLiveTracker(QObject):
             self.changed.emit()
 
     def pause(self, lost=False):
+        if lost:
+            self.clear("foreground-lost")
+            return
         self.timer.stop()
         self.cancel.set()
         if self.running and self.session:
             self.pool.submit(self.session.reset_inputs, lost)
         self.running = False
-        self.pose = None
-        self._publish({})
 
-    def clear(self):
+    def clear(self, reason="context-cleared"):
         self.pause()
         self.anchor_cancel.set()
         self.session = self.frame = None
         self.ready = False
+        self.pose = None
+        self._publish({})
+        self._set_status(reason)
 
     def sync(self, sheet, hwnd, running, source=None):
         if self.closed:
             return
         if not (sheet and hwnd and sheet.get("identityLocked") and sheet.get("referenceAuthorized")
                 and sheet.get("playerDisplayBridge") is not None and sheet.get("mapId") == sheet.get("durableMapId")):
-            self.clear()
+            self.clear("reference-unavailable")
             return
         ctx = PlayerContext(sheet["mode"], sheet["mapId"], str(sheet["floor"]),
-            repr((sheet["season"], sheet["engineIdentity"], sheet["captureGeneration"], hwnd)), sheet["roundId"])
+            repr((sheet["season"], sheet["engineIdentity"], sheet["captureGeneration"], hwnd)), sheet["roundId"],
+            variant=sheet.get("variantId") or "")
         if not self.session or self.session.context != ctx:
-            self.clear()
+            self.clear("waiting-for-anchor")
             self.session = TrackingSession(ctx, self.sampler, self.config)
         self.hwnd, self.bridge = hwnd, sheet["playerDisplayBridge"]
         self.height, self.width = sheet["pixels"].shape[:2]
@@ -239,16 +247,19 @@ class PlayerLiveTracker(QObject):
             self.anchor_cancel = Event()
             self.frame, args = source
             self.ready = False
+            self._set_status("resolving-anchor")
             cancel, session = self.anchor_cancel, self.session
             def work():
+                pose, reason = None, "map-marker-undetected"
                 try:
                     anchor = None if cancel.is_set() else resolve_anchor(args, cancel.is_set)
                     if anchor is not None and not cancel.is_set():
-                        session.anchor(*anchor, monotonic())
-                except Exception:
-                    anchor = None
+                        pose = session.anchor(*anchor, monotonic())
+                        reason = "anchored" if pose is not None else "anchor-rejected"
+                except Exception as exc:
+                    reason = f"anchor-error/{type(exc).__name__}"
                 if not cancel.is_set():
-                    self.delivered.emit(("anchor", cancel, anchor is not None))
+                    self.delivered.emit(("anchor", cancel, pose, reason))
             self.pool.submit(work)
         if not running:
             self.pause()
@@ -258,13 +269,18 @@ class PlayerLiveTracker(QObject):
         if self.running and self.ready:
             if not self.timer.isActive():
                 self.timer.start()
+        if self.pose:
             self._draw()
 
-    def _draw(self):
+    def _draw(self, reason=None):
         try:
             marker = project_marker(self.pose, self.bridge, self.width, self.height)
         except (ValueError, TypeError, np.linalg.LinAlgError):
             marker = {}
+        if self.pose and not marker:
+            reason = "outside-display-or-invalid-bridge"
+        if reason:
+            self._set_status(reason)
         self._publish(marker)
 
     @Slot()
@@ -276,26 +292,34 @@ class PlayerLiveTracker(QObject):
         def work():
             try:
                 pose = session.tick(hwnd, monotonic(), token.is_set)
-            except Exception:
+                reason = ("foreground-lost" if pose is None else
+                          "tracking-wall-unknown" if session.engine.wall_collision_unknown else "tracking")
+            except Exception as exc:
                 session.reset_inputs(True)
                 pose = None
-            self.delivered.emit(("tick", token, pose))
+                reason = f"sample-error/{type(exc).__name__}"
+            self.delivered.emit(("tick", token, pose, reason))
         self.pool.submit(work)
 
     @Slot(object)
     def _receive(self, result):
-        kind, token, value = result
+        kind, token, value, reason = result
         if kind == "tick":
             self.pending = None
         if self.closed or token.is_set():
             return
+        if reason == "foreground-lost":
+            self.clear(reason)
+            return
+        if value is not None:
+            self.pose = value
+            self._draw(reason)
+        else:
+            self._set_status(reason)
         if kind == "anchor":
-            self.ready = value
+            self.ready = self.pose is not None
             if self.running and self.ready:
                 self.timer.start()
-        else:
-            self.pose = value
-            self._draw()
 
     def shutdown(self):
         self.closed = True

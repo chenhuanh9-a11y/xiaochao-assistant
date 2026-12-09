@@ -27,6 +27,7 @@ Window {
         var labels = ["empty", "ready", "loading", "error"]
         clientCoordinator.reportPresentation("reference", {visible: visible,
             imageStatus: labels[mapImage.status] || "unknown", materialReady: mapImage.status === Image.Ready,
+            playerStatus: clientCoordinator.playerTracker ? clientCoordinator.playerTracker.statusReason : "",
             effectiveOpacity: opacity * mapImage.opacity, geometry: [x,y,width,height],
             paintedSize: [mapImage.paintedWidth, mapImage.paintedHeight],
             preferredSize: [preferredWidth, preferredHeight], previewOnly: previewOnly})
@@ -63,18 +64,30 @@ Window {
                 objectName: "livePlayerMarker"
                 readonly property var point: clientCoordinator.playerTracker ? clientCoordinator.playerTracker.value : ({})
                 visible: mapImage.status === Image.Ready && !reference.previewOnly && !reference.editing
-                         && point.u !== undefined && mapImage.source.toString() === reference.referenceData.imageUrl
+                         && point.u !== undefined
+                z: 20
                 x: (mapImage.width-mapImage.paintedWidth)/2 + (point.u || 0)*mapImage.paintedWidth
                 y: (mapImage.height-mapImage.paintedHeight)/2 + (point.v || 0)*mapImage.paintedHeight
                 rotation: point.heading || 0
                 Rectangle {
+                    x: -12; y: -12; width: 24; height: 24; radius: 12
+                    color: "#6647f5ff"; border.color: "#996ffaff"
+                }
+                Canvas {
                     visible: playerMarker.point.heading !== undefined
-                    x: -3.5; y: -10; width: 7; height: 7; rotation: 45
-                    color: "#fff5ae"; border.color: "#312610"
+                    x: -9; y: -21; width: 18; height: 18
+                    onPaint: {
+                        var ctx = getContext("2d")
+                        ctx.clearRect(0, 0, width, height)
+                        ctx.beginPath()
+                        ctx.moveTo(9, 2); ctx.lineTo(16, 16); ctx.lineTo(2, 16); ctx.closePath()
+                        ctx.fillStyle = "#ffda55"; ctx.fill()
+                        ctx.strokeStyle = "#102331"; ctx.lineWidth = 2; ctx.stroke()
+                    }
                 }
                 Rectangle {
-                    x: -5; y: -5; width: 10; height: 10; radius: 5
-                    color: "#ffd345"; border.width: 2; border.color: "#32240e"
+                    x: -8; y: -8; width: 16; height: 16; radius: 8
+                    color: "#43f5ff"; border.width: 2; border.color: "#102331"
                 }
             }
         }

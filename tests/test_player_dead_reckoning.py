@@ -172,7 +172,12 @@ def test_missing_structure_cannot_advertise_clear_motion():
     engine.observe(token, 0, NORTH)
     engine.key_event(token, 0, "D", True)
     engine.advance(token, 1)
-    assert engine.wall_collision_unknown and engine.position == ORIGIN
+    assert engine.wall_collision_unknown
+    assert engine.position == pytest.approx((ORIGIN[0] + 50 * .29894, ORIGIN[1]), abs=.001)
+    engine.observe(token, 1, replace(NORTH, obstructed=True))
+    stopped = engine.position
+    engine.advance(token, 2)
+    assert engine.position == stopped
 
 
 @pytest.mark.parametrize(("icon", "shift", "exhausted", "expected"), [

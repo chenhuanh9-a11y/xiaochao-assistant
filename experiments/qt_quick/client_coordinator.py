@@ -398,8 +398,11 @@ class ClientCoordinator(QObject):
                                     or abs(a-b) > 1 for a,b in zip(geometry, expected)):
             return
         if self._last_material_ack != token:
-            self.runtime.acknowledge_render_material(token)
-            self._last_material_ack = token
+            receipt = self.runtime.acknowledge_render_material(token)
+            if receipt.get("success"):
+                self._last_material_ack = token
+                if self._automatic_live:
+                    self._sync_player(*self.runtime.player_reference_state())
         if current.get("provisional") or current.get("previewOnly"):
             return
         from route_display_notice import DisplayNoticeContext
@@ -1989,9 +1992,12 @@ class ClientCoordinator(QObject):
         its new frameId into Session's transaction state here would stale that
         very command, so presentation consumes immutable payloads separately.
         """
-        sheet = self.runtime.reference_payload()
+        if self._automatic_live:
+            sheet, tracking_state = self.runtime.player_reference_state()
+        else:
+            sheet, tracking_state = self.runtime.reference_payload(), state
         self._sync_reference_payload(sheet)
-        self._sync_player(sheet, state)
+        self._sync_player(sheet, tracking_state)
         render = state.get("render") or {}
         token = render.get("token") or state.get("renderToken")
         if not token or not render.get("liveAuthorization"):
@@ -2133,7 +2139,7 @@ class ClientCoordinator(QObject):
                 or (state.get("mapOpen") and sheet.get("referenceFloorCurrent") is False)):
             tracker.clear()
             return
-        source = self.runtime.player_anchor_source(sheet["token"], tracker.frame) if state.get("mapOpen") else None
+        source = self.runtime.player_anchor_source(sheet["token"], tracker.frame)
         tracker.sync(sheet, int(self._bound), not state.get("mapOpen"), source)
 
     def _notify_first_valid_output(self, public):
@@ -2632,6 +2638,8 @@ class ClientCoordinator(QObject):
             # continues. Present it without changing Session's request/frame ID.
             self._present_runtime_state(state, trigger=name)
         elif name == "render-revoked":
+            if event.get("mapClosed") and self._automatic_live:
+                self._sync_player(*self.runtime.player_reference_state())
             if self._reference.get("s1CandidateReference"):
                 # Read the current owner, never replay a queued event's sheet.
                 # A normal close retains it; switching/failed work clears it

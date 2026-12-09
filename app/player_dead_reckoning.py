@@ -80,9 +80,15 @@ class SkillState:
     hit_boost: bool = False
 
 
+# A single physical length bridge from hall_off survivor walking; no screen units.
+HALL_WIDTHS_PER_CLIENT_UNIT = 0.2730705767 / 25
+
+
 @dataclass(frozen=True)
 class ReckoningConfig:
-    structure_units_per_hall_width: float | None = None
+    # Native packages map one canvas pixel to one map-plane unit. Seed with
+    # client walking speed / measured hall widths per second until two fixes.
+    structure_units_per_hall_width: float | None = 1 / HALL_WIDTHS_PER_CLIENT_UNIT
     # Operational limits for the scale estimator, configurable by the resource owner.
     scale_bounds: tuple[float, float] = (0.25, 4096.0)
     scale_learning_rate: float = 0.25
@@ -124,8 +130,6 @@ class MotionObservation:
             raise ValueError("invalid aroma stack count")
 
 
-# A single physical length bridge from hall_off survivor walking; no screen units.
-HALL_WIDTHS_PER_CLIENT_UNIT = 0.2730705767 / 25
 _WALK_OFFSET = 0.0258703559
 # Mean distance minus 46 * bridge * held_time for the three hall_off sprint
 # trials. Refit only the settled endpoint bias with the client slope fixed.
@@ -165,8 +169,9 @@ def _settled_offset(hold_s: float, sprint: bool) -> float:
 
 
 class PlayerDeadReckoning:
-    def __init__(self, config: ReckoningConfig = ReckoningConfig()):
-        self.config = config
+    def __init__(self, config: ReckoningConfig | None = None):
+        self._using_native_prior = config is None
+        self.config = config or ReckoningConfig()
         self.end_session()
 
     def end_session(self) -> None:
@@ -174,6 +179,7 @@ class PlayerDeadReckoning:
         self._reference: SharedStructureReference | None = None
         self.position: tuple[float, float] | None = None
         self.structure_units_per_hall_width = self.config.structure_units_per_hall_width
+        self._scale_measured = not self._using_native_prior
         self.wall_collision_unknown = True
         self._anchor = None
         self._clock = None
@@ -357,10 +363,12 @@ class PlayerDeadReckoning:
         self._hall_vector = (hx + dx, hy + dy)
         scale = self.structure_units_per_hall_width
         if scale is not None:
-            result = clip_motion(self._reference, self.position, (dx * scale, dy * scale))
+            delta = (dx * scale, dy * scale)
+            target = tuple(p+d for p, d in zip(self.position, delta))
+            result = clip_motion(self._reference, self.position, delta)
             self.position = result.position
             self.wall_collision_unknown = result.wall_collision_unknown
-            if result.collided or result.wall_collision_unknown:
+            if result.collided or result.position != target:
                 self._calibratable = False
 
     def _learn_scale(self, xy: tuple[float, float]) -> None:
@@ -378,11 +386,11 @@ class PlayerDeadReckoning:
         if not low <= estimate <= high:
             return
         old = self.structure_units_per_hall_width
-        if old is None:
-            # Without a previously registered scale we couldn't clip the prediction.
+        if old is None or not self._scale_measured:
             path = clip_motion(self._reference, self._anchor, (dx, dy))
-            if not path.collided and not path.wall_collision_unknown:
+            if not path.collided and hypot(path.position[0]-xy[0], path.position[1]-xy[1]) < 1e-6:
                 self.structure_units_per_hall_width = estimate
+                self._scale_measured = True
         elif 0.5 * old <= estimate <= 2 * old:
             self.structure_units_per_hall_width = old + self.config.scale_learning_rate * (estimate - old)
 

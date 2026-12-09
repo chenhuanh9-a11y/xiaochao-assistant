@@ -15,6 +15,8 @@ ROOT = Path(__file__).resolve().parents[1]
 QT_ROOT = ROOT / "experiments/qt_quick"
 sys.path[:0] = [str(QT_ROOT), str(ROOT / "app")]
 from client_live_runtime import LiveRuntime
+from client_coordinator import ClientCoordinator
+from alignment_core_v2 import AlignmentCandidate
 from player_live_tracker import NativeSampler, PlayerLiveTracker, TrackingSession, resolve_anchor
 from player_dead_reckoning import PlayerContext
 from player_motion_sensors import StaminaObservation, StaminaState
@@ -70,7 +72,7 @@ def test_committed_frame_to_structure_anchor(mode):
     ref = reference()
     runtime = SimpleNamespace(_render=row, _reference_sheet=current, _lock=RLock(),
         _render_capture_context=None, _display_current=lambda r: True,
-        _capture_is_current=lambda *a: True, _identity_fields=lambda: dict(identityLocked=True),
+        _capture_is_current=lambda *a: True, _identity_fields=lambda: dict(identityLocked=True, durableMapId="map"),
         _verify_resource_read_scope=lambda e: None,
         _engine=SimpleNamespace(qt_shared_provider=lambda *a:ref),
         _remember_proposals={"sheet":dict(frame=np.zeros((100,100,3),np.uint8),fit={},group=group)})
@@ -99,6 +101,103 @@ def test_worker_integrates_calibrates_and_releases_keys_on_focus_loss():
     sampler.held, sampler.sprint = {"W"}, True
     session.tick(12,11,lambda:False)
     assert session.tick(12,12,lambda:False)[0][1] == pytest.approx(30-33.45*.52423, abs=.01)
+
+
+@pytest.fixture
+def aligned_runtime():
+    # Seed the alignment result at the core's normal commit boundary. Only
+    # window capture, input and the absent wall resource are stand-ins.
+    rt = LiveRuntime(engine_factories={}, evidence_kind="live-client-capture",
+        capture_provider=SimpleNamespace(generation=2, is_current=lambda ctx, generation: generation == 2))
+    rt._engine = SimpleNamespace(qt_shared_provider=lambda *args: None)
+    rt._active = rt._map_open = True
+    rt._map_id = rt._durable_map_id = "map"
+    rt._gate = SimpleNamespace(confirmed_id="map")
+    rt._floor = rt._observed_floor = "1"
+    rt._floor_required = False
+    data = dict(sheet(), engineIdentity=id(rt._engine), profileId=rt._profile,
+                roundId=rt._round, displayGeneration=rt._display_generation)
+    rt._reference_sheet = data
+    rt._core.begin_observation(cycle_id=rt._cycle, map_id="map", floor="1", frame_generation=1)
+    fit = AlignmentCandidate("map", "1", np.eye(3), "initial-structure-v2", 1,
+        confidence=1, anchor_count=1, current_frame_verified=True, residual_verified=True,
+        global_residual_verified=True)
+    grant = rt._core.authorize(rt._core.adjudicate(fit))
+    assert rt._core.commit(grant)
+    rt._render = dict(data, token="render", authorizationId=grant.authorization_id,
+        epoch=rt._epoch, cycleId=rt._cycle, generation=1, frameId="frame", matrix=np.eye(3),
+        poseFinalVerified=True, liveAuthorization=True, requiresMaterialAck=True)
+    rt._group = SimpleNamespace(tracking_by_floor={"1":dict(verifiedPlayerAuthorPoint=(30,40),
+        verifiedPlayerSourceFrameGeneration=1, verifiedPlayerSourceCycleId=rt._cycle)})
+    rt._register_material_proposal(rt._render, None, {}, None, rt._group)
+    return rt
+
+
+@pytest.mark.parametrize("close_before_sync", [False, True])
+def test_material_ack_first_move_reopen_and_clear(gui, aligned_runtime, close_before_sync):
+    rt = aligned_runtime
+    tracker = PlayerLiveTracker(sampler=Sampler())
+    coord = SimpleNamespace(runtime=rt, _player_tracker=tracker, _automatic_live=True,
+        _bound=12, _closing=False, _closed=False, _binding_suspended=False, _pending_context=None,
+        _waiting_foreground=False, resources=SimpleNamespace(busy=False, pendingKind=None),
+        _reference={}, _edit=None, _last_material_ack=None)
+    coord._sync_player = lambda *args: ClientCoordinator._sync_player(coord, *args)
+    try:
+        coord._sync_player(*rt.player_reference_state())
+        assert not tracker.marker and tracker.frame is None
+        if close_before_sync:
+            assert rt.acknowledge_render_material("render")["success"]
+            rt.invalidate("map-closed")
+            rt.invalidate("map-closed")  # urgent close followed by queued close_map
+            assert rt._render is None
+            coord._sync_player(*rt.player_reference_state())
+        else:
+            # Use the actual Image.Ready receipt path, including its geometry checks.
+            from route_display_notice import FallbackNoticeTracker
+            coord._fallback_notices = FallbackNoticeTracker()
+            data = dict(rt._render, originX=0, originY=0, clientWidth=100, clientHeight=60, deviceScale=1)
+            ClientCoordinator._accept_current_material(coord, data, dict(token="render", visible=True,
+                validPayload=True, materialReady=True, sourceMatchesPayload=True, geometry=[0,0,100,60]))
+            wait(gui, lambda: tracker.ready)
+            assert tracker.marker == pytest.approx(dict(u=.3, v=2/3))
+            assert not tracker.timer.isActive()
+            rt.invalidate("map-closed")
+            coord._sync_player(*rt.player_reference_state())
+        wait(gui, lambda: tracker.marker.get("v", 1) < 2/3)
+        assert tracker.statusReason == "tracking-wall-unknown"
+        tracker.sync(rt.reference_payload(), 12, False)
+        last = tracker.marker.copy()
+        assert last and not tracker.timer.isActive()
+        tracker.sync(rt.reference_payload(), 12, False, ("next-frame",
+            ((40,30), np.eye(3), None,None,None,lambda cancelled:None)))
+        assert tracker.marker == last
+        wait(gui, lambda: tracker.marker.get("u") == .4)
+        assert tracker.marker["v"] == .5
+        old = tracker.anchor_cancel
+        tracker.clear()
+        tracker._receive(("anchor", old, ((40,30),None), "anchored"))
+        assert not tracker.marker
+    finally:
+        tracker.shutdown()
+
+
+def test_close_anchor_revoked_on_floor_change(aligned_runtime):
+    rt = aligned_runtime
+    assert rt.acknowledge_render_material("render")["success"]
+    rt.invalidate("map-closed")
+    rt.invalidate("floor-changed")
+    assert rt.player_anchor_source("sheet", None) is None
+
+
+def test_recorded_map_anchor_without_precomputed_component():
+    import cv2
+    path = ROOT / "experiments/dead_reckoning_calibration/formal/hall_off/00_map0.jpg"
+    if not path.is_file():
+        pytest.skip("phase-one map capture unavailable")
+    frame = cv2.imread(str(path))
+    point, _ = resolve_anchor((None, np.eye(3), frame, None, np.eye(3), lambda _:None), lambda:False)
+    # Independent phase-one hall_analysis.player measurement of the yellow disc.
+    assert point == pytest.approx((754.23,374.65), abs=1)
 
 
 def test_space_native_poll_and_simultaneous_takeoff(monkeypatch):
@@ -137,7 +236,7 @@ def test_owner_reprojection_lifetime_and_qml_image_geometry(gui, tmp_path):
         tracker.sync(data,12,False,source)
         wait(gui,lambda:tracker.ready)
         tracker.sync(data,12,True)
-        wait(gui,lambda:bool(tracker.marker))
+        wait(gui,lambda:tracker.marker.get("heading") == 0)
         owner = tracker.session
         assert tracker.marker["u"] == pytest.approx(.3)
         tracker.sync(dict(data,resourceIdentity="new author",
@@ -170,15 +269,24 @@ def test_owner_reprojection_lifetime_and_qml_image_geometry(gui, tmp_path):
             pw,ph = image.property("paintedWidth"),image.property("paintedHeight")
             assert dot.property("x") == pytest.approx((w-pw)/2+.2*pw)
             assert dot.property("y") == pytest.approx((h-ph)/2+ph/3)
+            def marker_painted():
+                captured = window.grabWindow()
+                if captured.isNull():
+                    return False
+                ratio = captured.devicePixelRatio()
+                x, y = (round(dot.property(axis)*ratio) for axis in ("x", "y"))
+                return (captured.pixelColor(x, y).name() == "#43f5ff" and
+                        captured.pixelColor(x, y-round(13*ratio)).name() == "#ffda55")
+            wait(gui, marker_painted)
         window.hide()
         for update in (dict(floor="2"),dict(mapId="next",durableMapId="next"),dict(engineIdentity=5)):
             old = tracker.cancel
             data.update(update)
             tracker.sync(data,12,True)
-            tracker._receive(("tick",old,((25,30),0)))
+            tracker._receive(("tick",old,((25,30),0),"tracking"))
             assert not tracker.marker and tracker.session is not owner
         tracker.clear()
-        tracker._receive(("anchor",tracker.anchor_cancel,True))
+        tracker._receive(("anchor",tracker.anchor_cancel,((30,20),None),"anchored"))
         assert not tracker.ready and not tracker.marker
         engine.deleteLater()
         gui.processEvents()

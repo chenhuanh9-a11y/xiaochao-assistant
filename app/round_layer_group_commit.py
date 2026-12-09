@@ -358,7 +358,7 @@ def map_anchor_focus_point(
     count, _labels, stats, centers = cv2.connectedComponentsWithStats(
         yellow, 8,
     )
-    candidates: list[tuple[float, np.ndarray]] = []
+    candidates = []
     scale = max(frame.shape[:2]) / 2560.0
     for index in range(1, count):
         _x, _y, width, height, area = (
@@ -375,11 +375,19 @@ def map_anchor_focus_point(
             float(centers[index][0] + x0),
             float(centers[index][1] + y0),
         ], dtype=np.float32)
-        candidates.append((float(np.linalg.norm(point - fallback)), point))
+        candidates.append((float(np.linalg.norm(point - fallback)), point, area, width, height))
     if not candidates:
         return (fallback, False) if return_detection else fallback
-    candidates.sort(key=lambda row: row[0])
-    point = candidates[0][1]
+    _, point, area, _, _ = min(candidates, key=lambda row: row[0])
+    if return_detection:
+        # The small directional tip can disconnect from the circular body.
+        # Use the body centre when that tip wins the viewport-focus ranking.
+        bodies = [(float(np.linalg.norm(center - point)), center)
+                  for _, center, size, w, h in candidates
+                  if size >= 4 * area and min(w, h) >= 0.75 * max(w, h)
+                  and size >= .45 * w * h and np.linalg.norm(center - point) <= .9 * max(w, h)]
+        if bodies:
+            point = min(bodies, key=lambda row: row[0])[1]
     return (point, True) if return_detection else point
 
 

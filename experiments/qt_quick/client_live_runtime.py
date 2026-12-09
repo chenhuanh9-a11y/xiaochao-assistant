@@ -971,6 +971,7 @@ class LiveRuntime:
         self._steady.reset()
         self._steady_material_ready = False
         self._remember_proposals = {}
+        self._closed_player_anchor = None
         self._pending_sibling = None
         self._manual_group_choice = None
         self._group_member_preference = None
@@ -1129,6 +1130,7 @@ class LiveRuntime:
                         resource_key=session.catalog.resource_key,
                     )
             proposal["accepted"] = True
+            self._render["requiresMaterialAck"] = False
             candidate_only = proposal.get("candidateOnly", False)
         if candidate_only:
             self._notify("candidate-material-accepted", token=token, reason="current-material-accepted")
@@ -3864,6 +3866,16 @@ class LiveRuntime:
     def invalidate(self, reason="invalidated", *, source="", input_sequence=None):
         """Revoke immediately; return whether this close emitted a fit summary."""
         with self._lock:
+            # A map close revokes aligned pixels. Hand the last verified frame
+            # to the player worker once, even if UI delivery trails the close.
+            if reason in ("map-closed", "escape"):
+                if self._render is not None and self._reference_sheet is not None:
+                    sheet = self._reference_sheet
+                    anchor = self.player_anchor_source(sheet["token"], None)
+                    self._closed_player_anchor = (sheet["token"], self._reference_owner_context(sheet),
+                        self._render_capture_context, anchor) if anchor else None
+            else:
+                self._closed_player_anchor = None
             # A static reference is explicitly historical, not a retained
             # pose. Normal reopen must not blank it while acquiring fresh
             # evidence; conflict/reselection/context boundaries still revoke.
@@ -4359,15 +4371,31 @@ class LiveRuntime:
                 return None
             return {key: value if key == "pixels" else copy.deepcopy(value) for key, value in row.items()}
 
+    def player_reference_state(self):
+        with self._lock:
+            return self.reference_payload(), dict(roundActive=self._active, mapOpen=self._map_open)
+
     def player_anchor_source(self, sheet_token, previous_frame):
         """Hand off immutable current material. The player worker owns IO/vision."""
         with self._lock:
             row, sheet = self._render, self._reference_sheet
-            if (not row or not sheet or sheet["token"] != sheet_token or row["frameId"] == previous_frame
+            if not sheet or sheet["token"] != sheet_token:
+                return None
+            if row is None:
+                cached = self._closed_player_anchor
+                self._closed_player_anchor = None
+                if (not self._map_open and self._active and cached and cached[0] == sheet_token
+                        and cached[1] == self._reference_owner_context(sheet)
+                        and sheet["floor"] == self._floor and cached[3][0] != previous_frame
+                        and self._identity_fields().get("durableMapId") == sheet["mapId"]
+                        and self._capture_is_current(cached[2], sheet["captureGeneration"])):
+                    return cached[3]
+                return None
+            if (row["frameId"] == previous_frame
                     or not row.get("liveAuthorization") or not row.get("poseFinalVerified")
                     or row.get("transient") or row.get("requiresMaterialAck")
-                    or not self._display_current(row) or not self._identity_fields().get("identityLocked")
-                    or any(row.get(k) != sheet.get(k) for k in ("roundId", "mapId", "floor",
+                    or not self._display_current(row) or self._identity_fields().get("durableMapId") != row["mapId"]
+                    or any(row.get(k) != sheet.get(k) for k in ("mode", "season", "roundId", "mapId", "floor",
                         "engineIdentity", "displayGeneration", "captureGeneration", "resourceIdentity"))
                     or not self._capture_is_current(self._render_capture_context, row["captureGeneration"])):
                 return None
