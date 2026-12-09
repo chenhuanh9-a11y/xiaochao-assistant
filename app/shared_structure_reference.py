@@ -8,7 +8,7 @@ not substituted with an author image or a zero canvas.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 import json
 from dataclasses import dataclass
 from io import BytesIO
@@ -53,7 +53,7 @@ class SharedStructureReference:
     def reference_to_canvas_matrix(self) -> np.ndarray | None:
         """Explicit current-reference -> shared-canvas bridge, if supplied."""
         calibration = self.metadata.get("calibration")
-        raw = calibration.get("matrixCurrentReferenceToNative") if isinstance(calibration, Mapping) else None
+        raw = calibration.get("matrixCurrentReferenceToNative") if isinstance(calibration, dict) else None
         try:
             matrix = np.asarray(raw, dtype=np.float64)
         except (TypeError, ValueError):
