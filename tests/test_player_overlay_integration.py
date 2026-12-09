@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 QT_ROOT = ROOT / "experiments/qt_quick"
 sys.path[:0] = [str(QT_ROOT), str(ROOT / "app")]
 from client_live_runtime import LiveRuntime
-from player_live_tracker import PlayerLiveTracker, TrackingSession, resolve_anchor
+from player_live_tracker import NativeSampler, PlayerLiveTracker, TrackingSession, resolve_anchor
 from player_dead_reckoning import PlayerContext
 from player_motion_sensors import StaminaObservation, StaminaState
 from shared_structure_reference import SharedStructureReference
@@ -98,6 +98,7 @@ def test_worker_integrates_calibrates_and_releases_keys_on_focus_loss():
 
 def test_owner_reprojection_lifetime_and_qml_image_geometry(gui, tmp_path):
     tracker = PlayerLiveTracker(sampler=Sampler())
+    tracker.sampler.held = set()
     data = sheet()
     source = ("frame", ((30,20), np.eye(3), None,None,None,lambda cancelled:reference()))
     try:
@@ -151,3 +152,19 @@ def test_owner_reprojection_lifetime_and_qml_image_geometry(gui, tmp_path):
         gui.processEvents()
     finally:
         tracker.shutdown()
+
+
+def test_native_sampler_requests_only_three_context_bound_client_rectangles(monkeypatch):
+    import client_region_capture as capture
+    ctx = capture.ClientCaptureContext((2560,1417),(0,0,2560,1417),96)
+    boxes = []
+    def grab(hwnd, box, *, expected_context):
+        assert hwnd == 41 and expected_context is ctx
+        boxes.append(box)
+        l,t,r,b = box
+        return SimpleNamespace(frame_bgr=np.zeros((b-t,r-l,3),np.uint8))
+    monkeypatch.setattr(capture,"client_capture_context",lambda hwnd:ctx)
+    monkeypatch.setattr(capture,"capture_client_region",grab)
+    heading, aroma, _, flow = NativeSampler().capture(41)
+    assert heading is None and aroma[0] is None and flow.shape == (221,230,3)
+    assert len(boxes) == 3 and all((r-l)*(b-t)<60000 for l,t,r,b in boxes)
