@@ -98,7 +98,34 @@ def test_worker_integrates_calibrates_and_releases_keys_on_focus_loss():
     assert session.tick(12,10,lambda:False)[0] == pytest.approx((50,30))
     sampler.held, sampler.sprint = {"W"}, True
     session.tick(12,11,lambda:False)
-    assert session.tick(12,12,lambda:False)[0][1] == pytest.approx(30-33.45*.5391, abs=.01)
+    assert session.tick(12,12,lambda:False)[0][1] == pytest.approx(30-33.45*.52423, abs=.01)
+
+
+def test_space_native_poll_and_simultaneous_takeoff(monkeypatch):
+    import ctypes
+    native = SimpleNamespace(GetAsyncKeyState=lambda vk: 0x8000 if vk in (32,87) else 0)
+    monkeypatch.setattr(ctypes, "windll", SimpleNamespace(user32=native), raising=False)
+    keys = NativeSampler().keys()
+    assert keys == {"W","SPACE"}
+    sampler = Sampler()
+    sampler.held, sampler.sprint = keys, True
+    from player_dead_reckoning import ReckoningConfig
+    session = TrackingSession(PlayerContext("difficult","map","1","res",3),sampler,
+                              ReckoningConfig(25/.2730705767))
+    session.anchor((50,50),reference(),0)
+    session.tick(12,0,lambda:False)
+    assert session.tick(12,.1,lambda:False)[0] == pytest.approx((50,43.9))
+    sampler.focused = False
+    session.tick(12,.2,lambda:False)
+    assert not session.keys and session.engine.air_time is None
+    sampler.focused = True
+    session.tick(12,.3,lambda:False)
+    assert session.engine.air_time is None
+    sampler.held = {"W"}
+    session.tick(12,.4,lambda:False)
+    sampler.held = keys
+    session.tick(12,.5,lambda:False)
+    assert session.engine.vertical_speed == 75
 
 
 def test_owner_reprojection_lifetime_and_qml_image_geometry(gui, tmp_path):

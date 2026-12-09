@@ -69,7 +69,7 @@ class NativeSampler:
         return api.GetForegroundWindow() == hwnd and api.IsWindowVisible(hwnd) and not api.IsIconic(hwnd)
 
     def keys(self):
-        return {key for key, vk in (("W",87), ("A",65), ("S",83), ("D",68), ("SHIFT",16))
+        return {key for key, vk in (("W",87), ("A",65), ("S",83), ("D",68), ("SHIFT",16), ("SPACE",32))
                 if ctypes.windll.user32.GetAsyncKeyState(vk) & 0x8000}
 
     def capture(self, hwnd):
@@ -93,14 +93,19 @@ class NativeSampler:
 
 class TrackingSession:
     """One worker-owned structure context, independent of author/display source."""
-    def __init__(self, context, sampler):
+    def __init__(self, context, sampler, config=None):
         self.context, self.sampler = context, sampler
-        self.engine = PlayerDeadReckoning()
+        self.engine = PlayerDeadReckoning(config) if config is not None else PlayerDeadReckoning()
         self.token = None
         self.location_known = False
+        self.wait_space_release = False
         self.reset_inputs()
 
     def reset_inputs(self, lost=False):
+        # Clearing held inputs must not turn a still-held Space into another
+        # physical press on focus return or immediately after a reanchor.
+        if "SPACE" in getattr(self, "keys", ()):
+            self.wait_space_release = True
         if self.token is not None:
             self.engine.suspend(self.token, lost_observation=lost)
         self.keys = set()
@@ -127,6 +132,9 @@ class TrackingSession:
             self.reset_inputs(True)
             return None
         keys = self.sampler.keys()
+        if self.wait_space_release:
+            self.wait_space_release = "SPACE" in keys
+            keys = keys - {"SPACE"}
         capture = now >= self.next_capture
         if capture:
             heading, aroma, raw, image, sprint = self.sampler.capture(hwnd)
@@ -135,7 +143,8 @@ class TrackingSession:
         if not self.sampler.foreground(hwnd):
             self.reset_inputs(True)
             return None
-        for key in self.keys ^ keys:
+        changes = self.keys ^ keys
+        for key in changes - {"SPACE"}:
             self.engine.key_event(self.token, now, key, key in keys)
         self.keys = keys
         if capture:
@@ -155,6 +164,10 @@ class TrackingSession:
             exhausted = None if stamina == sensors.StaminaState.UNKNOWN else stamina == sensors.StaminaState.NEAR_EMPTY
             self.engine.observe(self.token, now, MotionObservation(
                 heading, exhausted, aroma[0], aroma[1], blocked, sprint_active=sprint))
+        # A poll has one timestamp. Resolve its direction, gait and HUD before
+        # taking the jump edge, regardless of set iteration order.
+        if "SPACE" in changes:
+            self.engine.key_event(self.token, now, "SPACE", "SPACE" in keys)
         self.engine.advance(self.token, now)
         moving = (("W" in keys) != ("S" in keys) or ("A" in keys) != ("D" in keys))
         if moving and (self.engine.structure_units_per_hall_width is None or self.engine.wall_collision_unknown):
@@ -168,10 +181,11 @@ class PlayerLiveTracker(QObject):
     changed = Signal()
     delivered = Signal(object)
 
-    def __init__(self, parent=None, sampler=None):
+    def __init__(self, parent=None, sampler=None, config=None):
         super().__init__(parent)
         self.pool = ThreadPoolExecutor(1, thread_name_prefix="player-roi")
         self.sampler = sampler or NativeSampler()
+        self.config = config
         self.session = self.frame = self.pose = self.pending = None
         self.marker = {}
         self.cancel = Event()
@@ -216,7 +230,7 @@ class PlayerLiveTracker(QObject):
             repr((sheet["season"], sheet["engineIdentity"], sheet["captureGeneration"], hwnd)), sheet["roundId"])
         if not self.session or self.session.context != ctx:
             self.clear()
-            self.session = TrackingSession(ctx, self.sampler)
+            self.session = TrackingSession(ctx, self.sampler, self.config)
         self.hwnd, self.bridge = hwnd, sheet["playerDisplayBridge"]
         self.height, self.width = sheet["pixels"].shape[:2]
         if source and self.frame != source[0]:

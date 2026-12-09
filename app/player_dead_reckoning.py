@@ -7,7 +7,7 @@ Only the lifecycle owner binds a context; workers carry the returned binding.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import cos, hypot, isfinite, radians, sin
+from math import cos, hypot, isfinite, radians, sin, sqrt
 from typing import Protocol
 
 if __package__:
@@ -38,14 +38,46 @@ class ContextBinding:
 @dataclass(frozen=True)
 class EncumbranceState:
     category: str | None = None
+    weight: float | None = None
+    upgrade_level: int = 1
+
+    def __post_init__(self):
+        if self.upgrade_level not in (1, 2, 3):
+            raise ValueError("invalid encumbrance upgrade level")
+        if self.weight is not None and not (isfinite(self.weight) and self.weight >= 0):
+            raise ValueError("invalid weight")
 
 
 class EncumbranceMultiplierProvider(Protocol):
     def __call__(self, state: EncumbranceState) -> float: ...
 
 
-def _unweighted(state: EncumbranceState) -> float:
-    return 1.0
+def encumbrance_multiplier(state: EncumbranceState) -> float:
+    excess = max(0.0, (state.weight or 0.0) - 45)
+    penalty = (0.008, 0.007, 0.006)[state.upgrade_level - 1]
+    return 1.0 - min(0.40, penalty * excess)
+
+
+_GROUND_SPEED = {"survivor": (25.0, 46.0), "hunter": (27.5, 50.6)}
+# PC client 2.105.3147964. Horizontal and vertical physics use client units.
+_AIR_INPUT = 25.0
+_AIR_ADDITION = min(_AIR_INPUT, 15.0)
+_AIR_DRAG = 60.0
+_JUMP_SPEED, _RISE_DECEL, _FALL_ACCEL, _TERMINAL = 75.0, 170.0, 260.0, 100.0
+_APEX_TIME = _JUMP_SPEED / _RISE_DECEL
+_APEX_HEIGHT = _JUMP_SPEED * _APEX_TIME / 2
+_TERMINAL_TIME = _TERMINAL / _FALL_ACCEL
+_FALL_ACCEL_TIME = min(sqrt(2*_APEX_HEIGHT/_FALL_ACCEL), _TERMINAL_TIME)
+_FLIGHT_TIME = (_APEX_TIME + _FALL_ACCEL_TIME
+                + max(0.0, _APEX_HEIGHT - _FALL_ACCEL*_FALL_ACCEL_TIME**2/2) / _TERMINAL)
+
+
+@dataclass(frozen=True)
+class SkillState:
+    dash: bool = False
+    pickup: bool = False
+    treasure_route: bool = False
+    hit_boost: bool = False
 
 
 @dataclass(frozen=True)
@@ -54,10 +86,13 @@ class ReckoningConfig:
     # Operational limits for the scale estimator, configurable by the resource owner.
     scale_bounds: tuple[float, float] = (0.25, 4096.0)
     scale_learning_rate: float = 0.25
-    encumbrance_multiplier: EncumbranceMultiplierProvider = _unweighted
+    encumbrance_multiplier: EncumbranceMultiplierProvider = encumbrance_multiplier
+    faction: str = "survivor"
 
     def __post_init__(self):
         low, high = self.scale_bounds
+        if self.faction not in _GROUND_SPEED:
+            raise ValueError("unknown faction")
         if not (0 < low <= high and isfinite(high) and 0 < self.scale_learning_rate <= 1):
             raise ValueError("invalid scale estimator configuration")
         if self.structure_units_per_hall_width is not None and not (
@@ -77,35 +112,44 @@ class MotionObservation:
     obstructed: bool | None = None
     encumbrance: EncumbranceState = EncumbranceState()
     sprint_active: bool | None = None
+    aroma_potency: float = 1.0
+    skill_state: SkillState | None = None
 
     def __post_init__(self):
+        if not 0 <= self.aroma_potency <= 1:
+            raise ValueError("invalid aroma potency")
         if self.heading_deg is not None and not isfinite(self.heading_deg):
             raise ValueError("non-finite heading")
         if self.stacks is not None and not 0 <= self.stacks <= 100:
             raise ValueError("invalid aroma stack count")
 
 
-# Phase 1 hall_off slopes and settled endpoint intercepts, in red hall widths.
-_WALK = 0.2730705767
-_SPRINT = 0.4876101977
+# A single physical length bridge from hall_off survivor walking; no screen units.
+HALL_WIDTHS_PER_CLIENT_UNIT = 0.2730705767 / 25
 _WALK_OFFSET = 0.0258703559
-_RUN_OFFSET = 0.0514904366
+# Mean distance minus 46 * bridge * held_time for the three hall_off sprint
+# trials. Refit only the settled endpoint bias with the client slope fixed.
+_RUN_OFFSET = 0.02177865
 _TAP_DURATION = 1.0119 / 10
-_TAP_OFFSET = 0.45784456 / 10 - _WALK * _TAP_DURATION
+_TAP_OFFSET = 0.45784456 / 10 - 25 * HALL_WIDTHS_PER_CLIENT_UNIT * _TAP_DURATION
 
 
-def aroma_multiplier(active: bool | None, stacks: int | None) -> float | None:
-    """Continuous interpolation between observed bins; identical for both gaits."""
+def aroma_multiplier(active: bool | None, stacks: int | None, faction="survivor", aroma_potency=1.0) -> float | None:
+    """Client 2.105.3147964 item curve; resistance scales the bonus only."""
+    if faction not in _GROUND_SPEED or not 0 <= aroma_potency <= 1:
+        raise ValueError("invalid faction or potency")
     if active is False:
         return 1.0
     if active is None or stacks is None:
         return None
     if not 0 <= stacks <= 100:
         raise ValueError("invalid aroma stack count")
-    knots = ((0, 1.0), (23.71, 1.10238), (70, 1.28544), (79.54, 1.31386), (100, 1.32378))
+    high, full = (1.30, 1.35) if faction == "survivor" else (1.20, 1.25)
+    knots = ((0, 1.0), (1, 1.1), (20, 1.1), (80, high), (100, full))
     for (a, lo), (b, hi) in zip(knots, knots[1:]):
         if stacks <= b:
-            return lo + (hi - lo) * (stacks - a) / (b - a)
+            raw = lo + (hi - lo) * (stacks - a) / (b - a)
+            return 1 + (raw - 1) * aroma_potency
     raise ValueError("invalid aroma stack count")
 
 
@@ -139,6 +183,12 @@ class PlayerDeadReckoning:
         self._hold_s = 0.0
         self._hall_vector = (0.0, 0.0)
         self._calibratable = False
+        self._land()
+
+    def _land(self):
+        self.air_time = None
+        self.z = self.vertical_speed = 0.0
+        self._air_velocity = (0.0, 0.0)
 
     def bind_context(
         self, context: PlayerContext, reference: SharedStructureReference | None = None
@@ -170,9 +220,18 @@ class PlayerDeadReckoning:
 
     def key_event(self, binding: ContextBinding, timestamp: float, key: str, down: bool) -> bool:
         key = key.upper()
-        if key not in ("W", "A", "S", "D", "SHIFT") or not self.advance(binding, timestamp):
+        if key not in ("W", "A", "S", "D", "SHIFT", "SPACE") or not self.advance(binding, timestamp):
             return False
         if down:
+            if key == "SPACE" and key not in self._keys and self.position is not None and self.air_time is None:
+                direction = self._direction(*self._input_vector())
+                speed = self.ground_speed()
+                self.air_time = 0.0
+                self.vertical_speed = _JUMP_SPEED
+                if direction is None or speed is None:
+                    self._calibratable = False
+                elif not self._blocked:
+                    self._air_velocity = tuple(v * speed for v in direction)
             self._keys.add(key)
         else:
             self._keys.discard(key)
@@ -195,6 +254,7 @@ class PlayerDeadReckoning:
             self._hold_s = 0.0
             self._hud = MotionObservation()
             self._blocked = False
+            self._land()
             if lost_observation:
                 self._calibratable = False
 
@@ -203,31 +263,96 @@ class PlayerDeadReckoning:
             return False
         dt = 0.0 if self._clock is None else timestamp - self._clock
         right, forward = self._input_vector()
-        if dt > 0 and self.position is not None and (right or forward):
-            self._integrate(dt, right, forward)
+        if dt > 0 and self.position is not None:
+            if self.air_time is not None:
+                dt = self._advance_air(dt, right, forward)
+            if dt > 0 and (right or forward):
+                self._integrate(dt, right, forward)
         self._clock = timestamp
         return True
 
-    def _integrate(self, dt: float, right: int, forward: int) -> None:
+    def _direction(self, right, forward):
+        if not (right or forward):
+            return (0.0, 0.0)
+        if self._hud.heading_deg is None:
+            return None
+        angle = radians(self._hud.heading_deg)
+        length = hypot(right, forward)
+        return ((forward*sin(angle) + right*cos(angle))/length,
+                (-forward*cos(angle) + right*sin(angle))/length)
+
+    def _sprinting(self):
         sample = self._hud
         selected = "SHIFT" in self._keys if sample.sprint_active is None else sample.sprint_active
-        aroma = aroma_multiplier(sample.aroma_active, sample.stacks)
-        if self._blocked or sample.heading_deg is None or aroma is None:
-            self._calibratable = False
-            self._hold_s = 0.0
-            return
-        sprint = forward > 0 and selected and sample.exhausted is not True
+        return self._input_vector()[1] > 0 and selected and sample.exhausted is not True
+
+    def ground_speed(self):
+        """Selected ground speed in client units/s, excluding settled endpoint bias."""
+        sample = self._hud
+        item = aroma_multiplier(sample.aroma_active, sample.stacks, self.config.faction, sample.aroma_potency)
+        if item is None:
+            return None
         load = self.config.encumbrance_multiplier(sample.encumbrance)
         if not isfinite(load) or load <= 0:
             raise ValueError("invalid encumbrance multiplier")
+        skill = sample.skill_state or SkillState()
+        base = _GROUND_SPEED[self.config.faction][self._sprinting()]
+        speed = (80 * (item + 0.10 * skill.pickup) if skill.dash else
+                 base * item * (1.10 if skill.pickup else 1))
+        return speed * load * (1.10 if skill.treasure_route else 1) * (1.15 if skill.hit_boost else 1)
+
+    def _advance_air(self, dt, right, forward):
+        # Closed-form flat-ground flight, including any terminal-velocity segment.
+        elapsed = min(dt, _FLIGHT_TIME - self.air_time)
+        self.air_time += elapsed
+        if self.air_time <= _APEX_TIME:
+            self.z = self.air_time*(_JUMP_SPEED - _RISE_DECEL*self.air_time/2)
+            self.vertical_speed = _JUMP_SPEED - _RISE_DECEL*self.air_time
+        else:
+            fall = self.air_time - _APEX_TIME
+            descent = _FALL_ACCEL * min(fall, _TERMINAL_TIME)**2/2 + _TERMINAL * max(0, fall-_TERMINAL_TIME)
+            self.z = max(0.0, _APEX_HEIGHT - descent)
+            self.vertical_speed = -min(_TERMINAL, _FALL_ACCEL*fall)
+        vx, vy = self._air_velocity
+        direction = self._direction(right, forward)
+        if right or forward:
+            if direction is None:
+                self._calibratable = False
+                dx = dy = 0.0
+            else:
+                dx = (vx + _AIR_ADDITION*direction[0])*elapsed
+                dy = (vy + _AIR_ADDITION*direction[1])*elapsed
+        else:
+            speed = hypot(vx, vy)
+            braking = min(elapsed, speed/_AIR_DRAG)
+            factor = braking*(1 - _AIR_DRAG*braking/(2*speed)) if speed else 0
+            dx, dy = vx*factor, vy*factor
+            remaining = max(0.0, 1 - _AIR_DRAG*braking/speed) if speed else 0
+            self._air_velocity = vx*remaining, vy*remaining
+        if self._blocked:
+            self._calibratable = False
+        else:
+            self._move(dx*HALL_WIDTHS_PER_CLIENT_UNIT, dy*HALL_WIDTHS_PER_CLIENT_UNIT)
+        if self.air_time >= _FLIGHT_TIME:
+            self._land()
+            self._hold_s = 0
+        return dt - elapsed
+
+    def _integrate(self, dt: float, right: int, forward: int) -> None:
+        speed = self.ground_speed()
+        direction = self._direction(right, forward)
+        if self._blocked or direction is None or speed is None:
+            self._calibratable = False
+            self._hold_s = 0.0
+            return
+        sprint = self._sprinting()
         elapsed = self._hold_s + dt
         offset = _settled_offset(elapsed, sprint) - _settled_offset(self._hold_s, sprint)
         self._hold_s = elapsed
-        distance = (((_SPRINT if sprint else _WALK) * dt + offset)
-                    * aroma * load / hypot(right, forward))
-        angle = radians(sample.heading_deg)
-        dx = distance * (forward * sin(angle) + right * cos(angle))
-        dy = distance * (-forward * cos(angle) + right * sin(angle))
+        distance = speed * (HALL_WIDTHS_PER_CLIENT_UNIT*dt + offset/_GROUND_SPEED["survivor"][sprint])
+        self._move(direction[0]*distance, direction[1]*distance)
+
+    def _move(self, dx, dy):
         hx, hy = self._hall_vector
         self._hall_vector = (hx + dx, hy + dy)
         scale = self.structure_units_per_hall_width
@@ -272,6 +397,7 @@ class PlayerDeadReckoning:
         xy = tuple(map(float, position))
         self._learn_scale(xy)
         self._anchor = self.position = xy
+        self._land()
         self._hall_vector = (0.0, 0.0)
         self._calibratable = True
         self._keys.clear()

@@ -10,7 +10,7 @@ import pytest
 
 from app.player_dead_reckoning import (
     EncumbranceState, MotionObservation, PlayerContext, PlayerDeadReckoning,
-    ReckoningConfig, aroma_multiplier,
+    ReckoningConfig, SkillState, aroma_multiplier, encumbrance_multiplier,
 )
 from app.shared_structure_reference import SharedStructureReference
 from app.player_structure_collision import clip_motion
@@ -75,7 +75,7 @@ def test_timestamped_exhaustion_and_obstruction_do_not_replay_missed_motion():
     tired = replace(NORTH, exhausted=True)
     engine.observe(token, 1, tired)
     at_one = engine.position
-    assert dist(ORIGIN, at_one) / 50 == pytest.approx(0.5391, abs=0.001)
+    assert dist(ORIGIN, at_one) / 50 == pytest.approx(0.52423, abs=0.001)
     engine.observe(token, 2, replace(tired, obstructed=True))
     at_two = engine.position
     assert dist(at_two, at_one) / 50 == pytest.approx(0.2731, abs=0.001)
@@ -104,7 +104,7 @@ def test_aroma_curve_and_encumbrance_compose_for_both_gaits():
     curve = [aroma_multiplier(True, stacks) for stacks in range(101)]
     assert curve == sorted(curve)
     assert [curve[i] for i in (0, 24, 70, 80, 100)] == pytest.approx(
-        [1, 1.10, 1.285, 1.314, 1.32], abs=0.005)
+        [1, 1.113333, 1.266667, 1.30, 1.35], abs=0.00001)
     assert aroma_multiplier(False, 100) == 1
     assert aroma_multiplier(True, None) is None
     for sprint in (False, True):
@@ -114,8 +114,8 @@ def test_aroma_curve_and_encumbrance_compose_for_both_gaits():
         engine.key_event(token, 0, "Shift", sprint)
         engine.key_event(token, 0, "W", True)
         engine.advance(token, 1)
-        expected = 0.5391 if sprint else 0.29894
-        assert dist(engine.position, ORIGIN) / 50 == pytest.approx(expected * 1.32378 * 0.75, abs=0.001)
+        expected = 0.52423 if sprint else 0.29894
+        assert dist(engine.position, ORIGIN) / 50 == pytest.approx(expected * 1.35 * 0.75, abs=0.001)
 
 
 @pytest.mark.parametrize("changes", [
@@ -176,9 +176,9 @@ def test_missing_structure_cannot_advertise_clear_motion():
 
 
 @pytest.mark.parametrize(("icon", "shift", "exhausted", "expected"), [
-    (True, False, False, 0.5391), (True, True, True, 0.29894),
-    (False, True, False, 0.29894), (None, True, False, 0.5391),
-    (True, False, None, 0.5391), (None, False, None, 0.29894),
+    (True, False, False, 0.52423), (True, True, True, 0.29894),
+    (False, True, False, 0.29894), (None, True, False, 0.52423),
+    (True, False, None, 0.52423), (None, False, None, 0.29894),
 ])
 def test_sprint_icon_precedence(icon, shift, exhausted, expected):
     engine, token = anchored()
@@ -201,6 +201,100 @@ def test_offline_real_tap_event_clock():
     for name, t in edges:
         assert engine.key_event(token, t, "W", name.startswith("12_down"))
     assert dist(engine.position, ORIGIN) / 50 == pytest.approx(0.45784, abs=0.001)
+
+
+@pytest.mark.parametrize(("faction","walk","run","high","full"), [
+    ("survivor",25,46,1.30,1.35), ("hunter",27.5,50.6,1.20,1.25),
+])
+def test_client_units_and_item_nodes(faction,walk,run,high,full):
+    engine, token = anchored(faction=faction)
+    engine.key_event(token,0,"W",True)
+    assert engine.ground_speed() == walk
+    engine.key_event(token,0,"Shift",True)
+    assert engine.ground_speed() == run
+    engine.advance(token,1)
+    p = engine.position
+    engine.advance(token,2)
+    assert dist(p,engine.position) == pytest.approx(run * (.2730705767/25) * 50)
+    assert [aroma_multiplier(True,k,faction) for k in (0,1,20,50,80,100)] == pytest.approx(
+        [1,1.1,1.1,(1.1+high)/2,high,full])
+    assert aroma_multiplier(True,100,faction,.8) == pytest.approx(1+(full-1)*.8)
+
+
+@pytest.mark.parametrize(("weight","multipliers"),[
+    (None,[1,1,1]),(45,[1,1,1]),(60,[.88,.895,.91]),(70,[.8,.825,.85]),
+    (95,[.60,.65,.70]), (150,[.60,.60,.60]),
+])
+def test_load_penalties(weight,multipliers):
+    assert [encumbrance_multiplier(EncumbranceState(weight=weight,upgrade_level=n))
+            for n in (1,2,3)] == pytest.approx(multipliers)
+
+
+@pytest.mark.parametrize(("skill","speed"),[
+    (SkillState(dash=True,pickup=True),116), (SkillState(pickup=True),25*1.35*1.1),
+    (SkillState(treasure_route=True),25*1.35*1.10), (SkillState(hit_boost=True),25*1.35*1.15),
+])
+def test_skill_speed_with_full_item(skill,speed):
+    engine,token = anchored()
+    engine.observe(token,0,replace(NORTH,aroma_active=True,stacks=100,skill_state=skill))
+    assert engine.ground_speed() == pytest.approx(speed)
+    engine.observe(token,0,replace(NORTH,aroma_active=True,stacks=100,aroma_potency=.8,
+                                    encumbrance=EncumbranceState(weight=70)))
+    assert engine.ground_speed() == pytest.approx(25*1.28*.8)
+
+
+def test_jump_forward_steer_release_and_land_without_retrigger():
+    # Choose scale so one client unit maps to one structure unit.
+    engine,token = anchored(scale=25/.2730705767)
+    for key in ("W","Shift","Space"):
+        engine.key_event(token,0,key,True)
+    engine.advance(token,.1)
+    x,y = engine.position
+    assert y == pytest.approx(200-61*.1)
+    assert engine.z == pytest.approx(75*.1-85*.1**2)
+    engine.key_event(token,.1,"W",False)
+    engine.key_event(token,.1,"D",True)
+    engine.advance(token,.2)
+    assert engine.position == pytest.approx((x+1.5,y-4.6))
+    engine.key_event(token,.2,"D",False)
+    p = engine.position
+    engine.advance(token,.4)
+    assert dist(p,engine.position) == pytest.approx(46*.2-30*.2**2)
+    engine.advance(token,.5)
+    assert engine.vertical_speed == pytest.approx(-260*(.5-75/170))
+    assert engine.z == pytest.approx(75**2/340-130*(.5-75/170)**2)
+    engine.key_event(token,1,"SPACE",True)
+    assert engine.z == 0 and engine.air_time is None
+    engine.key_event(token,1,"SPACE",False)
+    engine.key_event(token,1,"SPACE",True)
+    assert engine.vertical_speed == 75
+    engine.suspend(token)
+    assert engine.air_time is None and engine.z == 0
+
+
+def test_cross_landing_in_one_tick_matches_fine_steps():
+    def finish(times):
+        engine,token = anchored()
+        for key in ("W","SHIFT","SPACE"):
+            engine.key_event(token,0,key,True)
+        for t in times:
+            engine.advance(token,t)
+        return engine.position,engine.z
+    whole,z = finish([1.2])
+    fine,_ = finish(np.linspace(.01,1.2,120))
+    assert z == 0 and whole == pytest.approx(fine)
+
+
+def test_air_release_reaches_zero_before_landing():
+    engine,token = anchored(scale=25/.2730705767)
+    engine.key_event(token,0,"W",True)
+    engine.key_event(token,0,"Space",True)
+    engine.key_event(token,0,"W",False)
+    engine.advance(token,.5)
+    assert engine.position == pytest.approx((200,200-25**2/(2*60)))
+    stopped = engine.position
+    engine.advance(token,.7)
+    assert engine.z > 0 and engine.position == stopped
 
 
 @pytest.mark.parametrize("native", [False, True])
