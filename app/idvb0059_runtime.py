@@ -22,6 +22,31 @@ def _floor_key(assistant, map_id, floor, frame):
             tuple(getattr(assistant, 'current_frame_display_signature', ()) or ()))
 
 
+def _isotropic_projection(value):
+    """Return a clean positive isotropic 3x3 affine matrix, tolerating tiny solver skew."""
+    try:
+        arr = np.asarray(value, dtype=np.float64)
+    except (TypeError, ValueError):
+        return None
+    if (arr.shape != (3, 3) or not np.isfinite(arr).all()
+            or arr[0, 0] <= 0 or arr[1, 1] <= 0
+            or not np.allclose(arr[2], [0, 0, 1], rtol=0, atol=1e-6)):
+        return None
+    if np.allclose(arr[:2, :2], np.eye(2) * arr[0, 0], rtol=0, atol=1e-8):
+        return arr.copy()
+    sx, sy = float(arr[0, 0]), float(arr[1, 1])
+    scale_mean = 0.5 * (sx + sy)
+    if (abs(sx - sy) / max(sx, sy) < 0.03
+            and abs(float(arr[0, 1])) < 0.03 * scale_mean
+            and abs(float(arr[1, 0])) < 0.03 * scale_mean):
+        return np.array([
+            [scale_mean, 0.0, float(arr[0, 2])],
+            [0.0, scale_mean, float(arr[1, 2])],
+            [0.0, 0.0, 1.0],
+        ], dtype=np.float64)
+    return None
+
+
 def remember_committed(assistant, map_id, floor, frame, fit=None):
     if not enabled() or not assistant._shared_structure_mode_enabled():
         return
@@ -34,9 +59,8 @@ def remember_committed(assistant, map_id, floor, frame, fit=None):
     canonical = group.canonical_pose_for_floor(str(floor))
     if reference is None or adapter is None or canonical is None:
         return
-    matrix = np.asarray(canonical) @ adapter
-    if not np.isfinite(matrix).all() or not np.allclose(
-            matrix[:2, :2], np.eye(2)*matrix[0, 0], rtol=0, atol=1e-8):
+    matrix = _isotropic_projection(np.asarray(canonical) @ adapter)
+    if matrix is None:
         return
     state = getattr(assistant, '_idvb0059_scales', None)
     if state is None or state['group']() is not group:
@@ -71,17 +95,54 @@ def try_alignment(assistant, frame, map_id, floor, *, cancelled=None):
         return None
     group = assistant._active_round_layer_group(map_id)
     state = getattr(assistant, '_idvb0059_scales', None)
-    if (state is None or state['group']() is not group or group is None
-            or str(floor) not in group.canonical_geometry_verified_floors):
+    if state is None or state['group']() is not group or group is None:
         return None
-    row = state['floors'].get(_floor_key(assistant, map_id, floor, frame))
     reference = assistant._shared_structure_reference('shared-structure', map_id, floor)
-    if row is None or row['reference'] is not reference:
+    if reference is None:
         return None
+    target_floor = str(floor)
+    key = _floor_key(assistant, map_id, target_floor, frame)
+    row = state['floors'].get(key)
+    if (row is not None and row.get('reference') is reference
+            and target_floor in group.canonical_geometry_verified_floors):
+        scale_val = row['scale']
+        offset_val = row.get('offset')
+        coverage_val = row.get('coverage')
+    else:
+        # Cross-floor entry on an already-locked round group: inherit verified
+        # scale from another verified floor of the same map & display signature,
+        # optionally seeded with the group's static floor-relation offset, while
+        # still requiring full current-frame VPSG3 verification.
+        if not group.canonical_geometry_verified_floors:
+            return None
+        frame_shape = tuple(frame.shape[:2])
+        display_sig = tuple(getattr(assistant, 'current_frame_display_signature', ()) or ())
+        scale_val = None
+        for (k_mid, k_fl, k_shape, k_sig), k_row in state['floors'].items():
+            if (k_mid == str(map_id) and k_shape == frame_shape and k_sig == display_sig
+                    and k_fl in group.canonical_geometry_verified_floors):
+                cand_scale = k_row.get('scale')
+                if cand_scale is not None and 0.2 <= float(cand_scale) <= 4.0:
+                    scale_val = float(cand_scale)
+                    break
+        if scale_val is None:
+            return None
+        coverage_val = None
+        offset_val = None
+        if target_floor in group.relations:
+            adapters = getattr(assistant, 'author_coordinate_adapters', None)
+            adapter = (adapters.matrix_profile_to_canonical('shared-structure', map_id, target_floor)
+                       if adapters is not None else None)
+            canonical = group.canonical_pose_for_floor(target_floor)
+            if adapter is not None and canonical is not None:
+                projected = _isotropic_projection(np.asarray(canonical) @ adapter)
+                if projected is not None:
+                    offset_val = (float(projected[0, 2]), float(projected[1, 2]))
     from idvb0059_steady import solve
     started = time.perf_counter()
-    result = solve(frame, reference, row['scale'], cancelled=cancelled,
-                   coverage_state=row['coverage'], prior_offset=row.get('offset'))
+    result = solve(frame, reference, scale_val, cancelled=cancelled,
+                   coverage_state=coverage_val, prior_offset=offset_val,
+                   trusted_map=bool(getattr(assistant, 'trusted_map', False)))
     diagnostics = dict(result['diagnostics'])
     assistant._log('idvb0059-steady', mapId=map_id, floor=str(floor),
                    accepted=result['accepted'], reason=result['reason'],

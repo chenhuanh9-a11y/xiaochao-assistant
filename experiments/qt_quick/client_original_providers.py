@@ -318,21 +318,48 @@ def attach_original_s1_scanner(engine, native, bundle):
                 universal_eliminator.clear_cache()
         universal_coordinate_prepare.clear_cache = _clear_universal_cache
         engine.qt_s1_private_coordinate_prepare = universal_coordinate_prepare
-        def same_floor_pose_prior(source, floor, owner_scope):
+        def universal_pose_prior(source, floor, owner_scope):
             from s1_pose_prior import AcknowledgedPose, PosePrior, isotropic_matrix
             if (type(source) is not AcknowledgedPose or source.material_acknowledged is not True
                     or source.current_frame_geometry_verified is not True or not source.frame_id
-                    or str(source.floor) != str(floor)
                     or source.owner_scope != owner_scope
                     or source.mode != catalog.mode or source.resource_key != catalog.resource_key):
                 return None
             matrix = isotropic_matrix(source.matrix)
             if matrix is None:
                 return None
+            src_floor, dst_floor = str(source.floor), str(floor)
+            if src_floor == dst_floor:
+                return PosePrior(catalog.mode, catalog.resource_key, '', source.map_id,
+                                 src_floor, dst_floor, source.frame_id,
+                                 owner_scope, tuple(map(tuple, matrix)))
+            adapters = getattr(engine, 'qt_adapters', None)
+            if adapters is None or not callable(getattr(adapters, 'canonical_cross_floor_search_seed', None)):
+                return None
+            try:
+                import numpy as np
+                from idvb0059_runtime import _isotropic_projection
+                src_adapter = adapters.matrix_profile_to_canonical('shared-structure', source.map_id, src_floor)
+                dst_adapter = adapters.matrix_profile_to_canonical('shared-structure', source.map_id, dst_floor)
+                if src_adapter is None or dst_adapter is None:
+                    return None
+                src_canonical_to_client = matrix @ np.linalg.inv(np.asarray(src_adapter, dtype=np.float64))
+                seed = adapters.canonical_cross_floor_search_seed(
+                    source.map_id, src_floor, dst_floor, src_canonical_to_client,
+                    authorization_profile_id='shared-structure')
+                relation = (seed or {}).get('targetToSourceMatrix')
+                if relation is None:
+                    return None
+                proposal = _isotropic_projection(
+                    src_canonical_to_client @ np.asarray(relation, dtype=np.float64) @ np.asarray(dst_adapter, dtype=np.float64))
+                if proposal is None:
+                    return None
+            except (ValueError, TypeError, KeyError, np.linalg.LinAlgError):
+                return None
             return PosePrior(catalog.mode, catalog.resource_key, '', source.map_id,
-                             str(source.floor), str(floor), source.frame_id,
-                             owner_scope, tuple(map(tuple, matrix)))
-        engine.qt_s1_pose_prior = same_floor_pose_prior
+                             src_floor, dst_floor, source.frame_id,
+                             owner_scope, tuple(map(tuple, proposal)))
+        engine.qt_s1_pose_prior = universal_pose_prior
     generic_index = [None]
     def _ensure_generic_index():
         if generic_index[0] is None:

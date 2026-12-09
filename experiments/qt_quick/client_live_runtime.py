@@ -392,6 +392,7 @@ class _AlignmentHost:
 
     def _fit_owned(self, frame, map_id, floor, cancelled, entry_candidate=None, *, observation_bounds=None, _scan_observation=None):
         _test_evidence("solver-input", frame)
+        primary_already_tried = False
         if observation_bounds is None:
             fit = self._fit_observation(frame, map_id, floor, cancelled, entry_candidate)
             if fit.get("success") and (fit.get("markerOccludedWallProposal") or fit.get("markerOccludedWallObservation")):
@@ -399,10 +400,17 @@ class _AlignmentHost:
                     cancelled, None, None)
                 if rejected is not None:
                     return rejected
-            return fit
+            fit_reason = str(fit.get("reason", ""))
+            if (fit.get("success") or entry_candidate is not None
+                    or any(word in fit_reason for word in ("obsolete", "ambiguous", "budget-unresolved"))):
+                return fit
+            # Unified multi-island fallback for S0 cross-floor / small-stairwell
+            # or bright-scenery occlusion cases when the primary fit fails.
+            observation_bounds = (0, 0, frame.shape[1], frame.shape[0])
+            primary_already_tried = True
         # Unified S0-grade steady fast path (idvb0059 VPSG3) before full-frame
         # contour extraction. Rejections cleanly fall back to fast/initial fit.
-        if self.s1_steady is not None and bool(self.settings.get("idvb0059Enabled", True)):
+        if not primary_already_tried and self.s1_steady is not None and bool(self.settings.get("idvb0059Enabled", True)):
             steady_fit = self.s1_steady(self, frame, map_id, floor, cancelled)
             if steady_fit is not None:
                 return steady_fit
@@ -414,17 +422,21 @@ class _AlignmentHost:
         from single_map_structure import current_geometry, observed_corner_chains, marker_occluded_corner_proposals
         original = (_scan_observation[0]() if _scan_observation is not None else
                     current_geometry(frame, observation_bounds=observation_bounds))
-        initial = (self._fit_observation(frame, map_id, floor, cancelled, entry_candidate,
-            observation_bounds=observation_bounds, _context=original) if original is not None
-            else dict(success=False, reason="manual-current-geometry-unavailable"))
-        initial_reason = str(initial.get("reason", ""))
-        if initial.get("success") and cancelled and cancelled():
-            return dict(success=False, reason="structure-work-obsolete")
-        if initial.get("success") and (initial.get("markerOccludedWallProposal") or initial.get("markerOccludedWallObservation")):
-            rejected = self._marker_recovery_peer_rejection(frame, map_id, floor, initial,
-                cancelled, observation_bounds, _scan_observation)
-            if rejected is not None:
-                return rejected
+        if primary_already_tried:
+            initial = fit
+            initial_reason = fit_reason
+        else:
+            initial = (self._fit_observation(frame, map_id, floor, cancelled, entry_candidate,
+                observation_bounds=observation_bounds, _context=original) if original is not None
+                else dict(success=False, reason="manual-current-geometry-unavailable"))
+            initial_reason = str(initial.get("reason", ""))
+            if initial.get("success") and cancelled and cancelled():
+                return dict(success=False, reason="structure-work-obsolete")
+            if initial.get("success") and (initial.get("markerOccludedWallProposal") or initial.get("markerOccludedWallObservation")):
+                rejected = self._marker_recovery_peer_rejection(frame, map_id, floor, initial,
+                    cancelled, observation_bounds, _scan_observation)
+                if rejected is not None:
+                    return rejected
         if (initial.get("success") or any(word in initial_reason for word in
                 ("obsolete", "ambiguous", "budget-unresolved"))
                 or original is not None and observed_corner_chains(frame, original)):
@@ -6568,7 +6580,7 @@ class LiveRuntime:
             owner.round_layer_group if owner.round_layer_group is not None
             and owner.round_layer_group.map_id == mid
             else None)
-        owner._prime_round_layer_group_relations = (lambda mid, anchor: {}) if universal_mode else (
+        owner._prime_round_layer_group_relations = (lambda mid, anchor: {}) if self._is_package_season() else (
             lambda mid, anchor: prime_round_layer_group_relations(owner, mid, anchor))
         context = captured.context
         signature = (tuple(context.full_client_size), tuple(context.client_screen_bounds), context.dpi)
