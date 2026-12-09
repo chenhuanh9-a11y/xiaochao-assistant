@@ -590,6 +590,8 @@ class ClientCoordinator(QObject):
     def _resource_readiness_changed(self):
         if self._closing or self._closed:
             return
+        if self.resources.busy or self.resources.pendingKind:
+            self._player_tracker.clear()
         # A ready interval rearms an identical later reason. Repeated reads or
         # key presses within the same unavailable interval cannot spam toasts.
         if self._map_resource_problem() is None:
@@ -899,6 +901,10 @@ class ClientCoordinator(QObject):
         return result
 
     def _action_requested(self, action, payload):
+        if action in {"bind_capture", "reselect_map", "map_reselection", "unlock_s1_candidate"}:
+            self._player_tracker.clear()
+        elif action in {"map", "capture_now", "fit_manual_frame"}:
+            self._player_tracker.pause()
         if (action in {"end_round", "stop_round", "reset_round", "bind_capture"}
                 or (action == "set_context" and (payload.get("mode"), payload.get("season", "s0")) != (self._applied_context[0], self._applied_context[2]))):
             self._reset_map_input("action-" + action)

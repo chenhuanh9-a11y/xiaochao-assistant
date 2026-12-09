@@ -96,6 +96,7 @@ class TrackingSession:
         self.context, self.sampler = context, sampler
         self.engine = PlayerDeadReckoning()
         self.token = None
+        self.location_known = False
         self.reset_inputs()
 
     def reset_inputs(self, lost=False):
@@ -115,17 +116,22 @@ class TrackingSession:
             bound = replace(self.context, resource_identity=repr((self.context.resource_identity, identity)))
             self.token = self.engine.bind_context(bound, reference)
         self.engine.reanchor_from_big_map(self.token, now, point)
+        self.location_known = True
         self.reset_inputs()
 
     def tick(self, hwnd, now, cancelled):
-        if cancelled() or self.token is None or not self.sampler.foreground(hwnd):
+        if cancelled():
+            return None
+        if self.token is None or not self.sampler.foreground(hwnd):
             self.reset_inputs(True)
             return None
         keys = self.sampler.keys()
         capture = now >= self.next_capture
         if capture:
             heading, aroma, raw, image = self.sampler.capture(hwnd)
-        if cancelled() or not self.sampler.foreground(hwnd):
+        if cancelled():
+            return None
+        if not self.sampler.foreground(hwnd):
             self.reset_inputs(True)
             return None
         for key in self.keys ^ keys:
@@ -148,6 +154,11 @@ class TrackingSession:
             exhausted = None if stamina == sensors.StaminaState.UNKNOWN else stamina == sensors.StaminaState.NEAR_EMPTY
             self.engine.observe(self.token, now, MotionObservation(heading, exhausted, aroma[0], aroma[1], blocked))
         self.engine.advance(self.token, now)
+        moving = (("W" in keys) != ("S" in keys) or ("A" in keys) != ("D" in keys))
+        if moving and (self.engine.structure_units_per_hall_width is None or self.engine.wall_collision_unknown):
+            self.location_known = False
+        if not self.location_known:
+            return None
         return self.engine.position, self.engine.heading_deg
 
 
