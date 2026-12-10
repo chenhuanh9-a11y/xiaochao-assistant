@@ -47,6 +47,19 @@ def sample(group, frame, bounds):
     return crop_roi(image, bounds).copy()
 
 
+def test_fan_without_pointer_requires_disc_and_unambiguous_flanks():
+    for direction in (0, 45, 90, 180, 270, 357):
+        roi = np.full((139, 141, 3), 35, np.uint8)
+        cv2.ellipse(roi, (70, 69), (58, 58), direction-90, -44, 44, (100, 100, 100), -1)
+        assert read_heading(roi)[0] is None
+        cv2.circle(roi, (70, 69), 19, (0, 190, 230), -1)
+        heading, _ = read_heading(roi)
+        assert heading is not None and abs((heading-direction+180) % 360-180) < 3
+        cv2.ellipse(roi, (70, 69), (58, 58), direction+90, -44, 44, (100, 100, 100), -1)
+        cv2.circle(roi, (70, 69), 19, (0, 190, 230), -1)
+        assert read_heading(roi)[0] is None
+
+
 def latency(reader, images, repeats):
     # Predecoded, pre-cropped samples. Report jitter separately from central tendency.
     times = []
@@ -70,8 +83,25 @@ def test_real_heading_pairs_and_latency():
         errors.append(abs((heading - target + 180) % 360 - 180))
     assert np.mean(errors) <= 3.5
     print(f"heading MAE={np.mean(errors):.3f} degrees")
-    assert read_heading(cv2.GaussianBlur(images[0], (17, 17), 4))[0] is None
+    # Blur removes pointer detail but this frame retains both broad fan edges.
+    blurred, _ = read_heading(cv2.GaussianBlur(images[0], (17, 17), 4))
+    assert blurred is not None and abs(blurred-truth[0]) < 5
     latency(read_heading, images, 15)
+
+
+def test_real_fans_with_pointer_colour_removed():
+    truth = (115, 130, 145, 165, 180, 180, 195, 215, 230, 250, 265, 280, 295, 315)
+    for i, target in enumerate(truth):
+        roi = cv2.resize(sample("heading", f"hud{i:02}", HEADING_ROI), (141, 139))
+        y, x = np.ogrid[:139, :141]
+        radius2 = (x-70)**2 + (y-69)**2
+        ring = (radius2 >= 20**2) & (radius2 < 36**2)
+        roi[ring] = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)[ring, None]
+        angle, _ = read_heading(roi)
+        # In these two frames a bright neighbouring character/icon crosses the fan.
+        if i in (9, 11) and angle is None:
+            continue
+        assert angle is not None and abs((angle-target+180) % 360-180) <= 6
 
 
 def test_shifted_real_icon_keeps_its_direction():
