@@ -408,7 +408,9 @@ class PlayerDeadReckoning:
     def _sprinting(self):
         sample = self._hud
         selected = "SHIFT" in self._keys if sample.sprint_active is None else sample.sprint_active
-        return self._input_vector()[1] > 0 and selected and sample.exhausted is not True
+        right, forward = self._input_vector()
+        can_sprint = forward > 0 or (forward == 0 and right != 0)
+        return can_sprint and selected and sample.exhausted is not True
 
     def ground_speed(self) -> float:
         """Selected ground speed in client units/s, excluding settled endpoint bias."""

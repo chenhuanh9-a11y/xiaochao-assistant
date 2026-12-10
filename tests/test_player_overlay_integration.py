@@ -85,6 +85,23 @@ def test_committed_frame_to_structure_anchor(mode):
     assert LiveRuntime.player_anchor_source(runtime,"sheet",None) is None
 
 
+@pytest.mark.parametrize("icon,shift,expected", [
+    (True, False, .52423), (None, True, .52423), (False, True, .29894),
+    (None, False, .29894),
+])
+@pytest.mark.parametrize("key,direction", [("W", (0,-1)), ("A", (-1,0)), ("D", (1,0))])
+def test_lateral_gait_matches_forward_distance(key, direction, icon, shift, expected):
+    from player_dead_reckoning import ReckoningConfig
+    sampler = Sampler()
+    sampler.sprint = icon
+    sampler.held = {key, "SHIFT"} if shift else {key}
+    session = TrackingSession(PlayerContext("difficult","map","1","res",3), sampler, ReckoningConfig(50))
+    session.anchor((50,50), reference(), 0)
+    for tick in range(61):
+        position, _ = session.tick(12, tick/60, lambda:False)
+    assert position == pytest.approx(tuple(50 + d*50*expected for d in direction), abs=.001)
+
+
 def test_worker_integrates_calibrates_and_releases_keys_on_focus_loss():
     sampler = Sampler()
     session = TrackingSession(PlayerContext("difficult","map","1","res",3), sampler)
