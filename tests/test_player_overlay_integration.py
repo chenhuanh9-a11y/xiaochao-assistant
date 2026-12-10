@@ -89,17 +89,23 @@ def test_committed_frame_to_structure_anchor(mode):
     (True, False, .52423), (None, True, .52423), (False, True, .29894),
     (None, False, .29894),
 ])
-@pytest.mark.parametrize("key,direction", [("W", (0,-1)), ("A", (-1,0)), ("D", (1,0))])
-def test_lateral_gait_matches_forward_distance(key, direction, icon, shift, expected):
+@pytest.mark.parametrize("keys,direction", [
+    ("W", (0,-1)), ("A", (-1,0)), ("D", (1,0)), ("S", (0,1)),
+    ("WA", (-1,-1)), ("WD", (1,-1)), ("SA", (-1,1)), ("SD", (1,1)),
+])
+def test_gait_distance_in_eight_directions(keys, direction, icon, shift, expected):
     from player_dead_reckoning import ReckoningConfig
     sampler = Sampler()
     sampler.sprint = icon
-    sampler.held = {key, "SHIFT"} if shift else {key}
+    sampler.held = set(keys)
+    if shift:
+        sampler.held.add("SHIFT")
     session = TrackingSession(PlayerContext("difficult","map","1","res",3), sampler, ReckoningConfig(50))
     session.anchor((50,50), reference(), 0)
     for tick in range(61):
         position, _ = session.tick(12, tick/60, lambda:False)
-    assert position == pytest.approx(tuple(50 + d*50*expected for d in direction), abs=.001)
+    unit = direction / np.linalg.norm(direction)
+    assert position == pytest.approx(50 + unit*50*expected, abs=.001)
 
 
 def test_worker_integrates_calibrates_and_releases_keys_on_focus_loss():
