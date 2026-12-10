@@ -95,7 +95,7 @@ def test_signed_s1_grid_projects_to_the_bound_structure_canvas(tmp_path, monkeyp
     maps, report = convert_manifest(library, manifest)
     assert report["maps"] == 1
     point, = maps["106001"]["points"]
-    assert (point["floor"], point["x"], point["y"]) == ("-2", 9.33, 9.32)
+    assert (point["floor"], point["x"], point["y"]) == ("-2", 13.11, 13.00)
     monkeypatch.setattr(library, "landmark_binding", lambda mid, floor: dict(bound, maskSha256="0" * 64))
     maps, report = convert_manifest(library, manifest)
     assert maps == {} and report["versionMismatchMaps"] == 1

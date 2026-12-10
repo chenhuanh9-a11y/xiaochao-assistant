@@ -22,7 +22,10 @@ from PIL import Image, ImageDraw
 
 from custom_maps import DEFAULT_COLOR, RouteError, draw_route, marker_groups
 from map_display_names import format_map_display_name
-from route_plaza_registration import CLASSIC_S0, LEGACY_S0, S1_ROUTE_SIGNATURES, grid_artwork_point, normalized_artwork_point
+from route_plaza_registration import (
+    CLASSIC_S0, LEGACY_S0, S1_DISPLAY_REGISTRATION, S1_ROUTE_SIGNATURES,
+    grid_artwork_point, normalized_artwork_point,
+)
 from route_scopes import RouteScope, structure_package_import_hint
 
 
@@ -1095,10 +1098,12 @@ class ImportedStructureRouteLibrary:
             floors = {}
             for fid in route_floors:
                 grid = lookup_android_grid(template, mid, fid)
-                if grid is None or bound_entry(mid, fid, self.landmark_binding(mid, fid)) is None:
+                image_size, android_mask, matrix = S1_DISPLAY_REGISTRATION[mid][fid]
+                bound = bound_entry(mid, fid, self.landmark_binding(mid, fid))
+                if (grid is None or grid[2:] != image_size or bound is None
+                        or bound["androidLayerMaskSha256"] != android_mask):
                     raise RouteError("磷光症路线结构绑定与当前底图不匹配")
-                width, height = self._maps[mid]["floors"][fid]["size"]
-                floors[fid] = grid, (width / grid[2], 0, 0, 0, height / grid[3], 0)
+                floors[fid] = grid, matrix
             return "cell", floors
 
         raise RouteError("当前结构包缺少这套路线对应的安卓底图坐标绑定")
