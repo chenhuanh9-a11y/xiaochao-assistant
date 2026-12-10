@@ -19,6 +19,7 @@ import numpy as np
 from PIL import Image
 
 from custom_maps import DEFAULT_COLOR, RouteError
+from route_plaza_registration import normalized_artwork_point
 from route_scopes import SCOPES
 
 MODEL_FILE = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "android_route_model.js"
@@ -231,6 +232,24 @@ class ScopedRouteLibrary:
             if (plan.get("scenario"), plan.get("difficulty"), plan.get("sourceMapId")) != (
                     self.scope.scenario, self.scope.mode, mid):
                 raise RouteError("路线方案的场景或地图身份不一致")
+            if (self.scope.id == "classic-hard" and plan.get("kind") == "drawn-route"
+                    and plan.get("version") == 1
+                    and plan.get("artworkSignature") == graph.template.get("artworkSignature")):
+                rows = plan.get("points")
+                if not isinstance(rows, list) or not 1 <= len(rows) <= self.max_points:
+                    raise RouteError("路线点格式或数量无效")
+                points = []
+                for row in rows:
+                    if not isinstance(row, dict):
+                        raise RouteError("路线点格式无效")
+                    floor = UI_FLOORS.get(row.get("floor"))
+                    asset = self.floor(mid, floor)
+                    x, y = normalized_artwork_point(row, *asset.image_size)
+                    points.append(dict(floor=floor, x=x, y=y, kind="via", room=None,
+                                       color=row.get("color") or plan.get("lineColor") or DEFAULT_COLOR,
+                                       start=row.get("start") is True))
+                maps[mid] = dict(points=points)
+                continue
             if self.scope.id == "classic-hard" and (plan.get("kind") != "planned-route"
                     or plan.get("version") != 2 or plan.get("artworkSignature") != graph.template.get("artworkSignature")):
                 raise RouteError("困难路线绘制版本不一致")

@@ -255,10 +255,19 @@ Item {
                                 AppButton { objectName: "plazaDetails_" + card.key; text: "讨论"; Accessible.description: card.title; enabled: !root.state.busy; onClicked: routePlazaService.openDetails(card.key) }
                                 Item { Layout.fillWidth: true }
                                 AppButton {
+                                    visible: card.installed
+                                    text: "重新下载"
+                                    Accessible.description: card.title
+                                    enabled: !root.state.busy && !root.state.galleryBusy
+                                    onClicked: routePlazaService.downloadRoute(card.key)
+                                }
+                                AppButton {
                                     objectName: "plazaDownload_" + card.key
                                     text: root.state.downloading === card.key ? "下载中…" : card.installed ? "去使用 ›" : card.updateAvailable ? "更新路线" : "下载路线"
                                     Accessible.description: card.title
-                                    primary: !card.installed; enabled: card.installed ? !root.state.galleryBusy : !root.state.busy
+                                    primary: !card.installed
+                                    enabled: root.state.downloading !== card.key
+                                             && (card.installed ? !root.state.galleryBusy : !root.state.busy)
                                     onClicked: card.installed ? routePlazaService.openInstalledRoute(card.key) : routePlazaService.downloadRoute(card.key)
                                 }
                             }

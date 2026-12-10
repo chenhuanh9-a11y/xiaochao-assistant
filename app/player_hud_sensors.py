@@ -145,12 +145,41 @@ _INSIDE = _WINDOW + [-29, -27, 27, 29]
 _OUTSIDE = _WINDOW + [-43, -41, 41, 43]
 
 
+def _center_heading_icon(image):
+    # The pointer is only a few pixels outside the disc. Even a small HUD
+    # offset can make the annulus measure the disc edge instead of the pointer.
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    gold = cv2.inRange(hsv, (15, 101, 125), (41, 255, 255))
+    contours, _ = cv2.findContours(gold, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    candidates = []
+    for contour in contours:
+        if not 500 <= cv2.contourArea(contour) <= 2200:
+            continue
+        disc = np.zeros(gold.shape, np.uint8)
+        cv2.drawContours(disc, [contour], 0, 255, cv2.FILLED)
+        distance = cv2.distanceTransform(disc, cv2.DIST_L2, 5)
+        radius = float(distance.max())
+        if not 13 <= radius <= 29:
+            continue
+        ys, xs = np.nonzero(distance >= radius - .8)
+        dx, dy = 70 - xs.mean(), 69 - ys.mean()
+        if abs(dx) <= 16 and abs(dy) <= 16:
+            candidates.append((radius, dx, dy))
+    if not candidates:
+        return image
+    _, dx, dy = max(candidates)
+    if max(abs(dx), abs(dy)) <= 1.5:
+        return image
+    shift = np.float32([[1, 0, dx], [0, 1, dy]])
+    return cv2.warpAffine(image, shift, (image.shape[1], image.shape[0]))
+
+
 def read_heading(roi):
     """Return clockwise degrees from map-up and a 0..1 evidence score."""
     im = _canonical(roi, (141, 139))
     if im is None:
         return None, 0.0
-    patch = im[3:136, 4:137]
+    patch = _center_heading_icon(im)[3:136, 4:137]
     hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
     h, s, v = hsv[_ANNULUS].T
     gold = (h >= 15) & (h <= 41) & (s > 100) & (v > 124)

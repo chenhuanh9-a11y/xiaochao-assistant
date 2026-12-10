@@ -444,7 +444,9 @@ def prepare_install(account: AccountService, library: CustomMapLibrary, route: P
     check_cancelled()
     if not maps:
         if report.get("versionMismatchMaps"):
-            raise AccountError(NAVIGATION_UPDATE_MESSAGE + "；没有可导入的地图")
+            raise AccountError(report.get("bindingError") or NAVIGATION_UPDATE_MESSAGE + "；没有可导入的地图")
+        if report.get("pointError"):
+            raise AccountError(report["pointError"] + "；没有可导入的地图")
         raise AccountError("这套路线里没有本软件能显示的地图")
     source = dict(workId=route.work_id, versionId=route.version_id, revision=_count(manifest.get("revision")),
                   author=route.author, title=route.title)

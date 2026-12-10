@@ -91,18 +91,23 @@ def test_worker_integrates_calibrates_and_releases_keys_on_focus_loss():
     ref = reference()
     session.anchor((50,50),ref,0)
     session.tick(12,0,lambda:False)
-    session.tick(12,1,lambda:False)
+    for tick in range(1, 21):
+        session.tick(12, tick / 20, lambda:False)
     session.anchor((50,40),ref,1)
     assert session.engine.structure_units_per_hall_width == pytest.approx(33.45, abs=.1)
     session.tick(12,1,lambda:False)
-    assert session.tick(12,2,lambda:False)[0] == pytest.approx((50,30))
+    for tick in range(21, 41):
+        pose = session.tick(12, tick / 20, lambda:False)
+    assert pose[0] == pytest.approx((50,30))
     sampler.focused = False
     assert session.tick(12,3,lambda:False) is None
     sampler.focused, sampler.held = True, set()
     assert session.tick(12,10,lambda:False)[0] == pytest.approx((50,30))
     sampler.held, sampler.sprint = {"W"}, True
     session.tick(12,11,lambda:False)
-    assert session.tick(12,12,lambda:False)[0][1] == pytest.approx(30-33.45*.52423, abs=.01)
+    for tick in range(221, 241):
+        pose = session.tick(12, tick / 20, lambda:False)
+    assert pose[0][1] == pytest.approx(30-33.45*.52423, abs=.01)
 
 
 @pytest.fixture
@@ -287,8 +292,28 @@ def test_initial_heading_from_timestamped_map_hud():
     frame = cv2.imread(str(path))
     point, ref, sample = resolve_anchor(((50,50), np.eye(3), frame, None, None, None, 5), lambda:False)
     s = TrackingSession(PlayerContext("difficult","map","1","res",3), Sampler())
-    assert s.anchor(point, ref, 5.5, sample)[1] == pytest.approx(115, abs=3)
-    assert s.anchor(point, ref, 8, sample)[1] is None
+    assert s.anchor(point, ref, 5.1, sample)[1] == pytest.approx(115, abs=3)
+    assert s.anchor(point, ref, 5.5, sample)[1] is None
+
+
+def test_view_loss_expires_direction_and_reacquires_after_turn():
+    class TurningSampler(Sampler):
+        heading = 0
+
+        def capture(self, hwnd, cancelled):
+            return (self.heading, *super().capture(hwnd, cancelled)[1:])
+
+    sampler = TurningSampler()
+    session = TrackingSession(PlayerContext("difficult", "map", "1", "res", 3), sampler)
+    session.anchor((50, 50), reference(), 0)
+    assert session.tick(12, 0, lambda: False)[1] == 0
+    sampler.heading = None
+    assert session.tick(12, .11, lambda: False)[1] == 0
+    stopped, heading = session.tick(12, .23, lambda: False)
+    assert heading is None
+    assert session.tick(12, .34, lambda: False) == (stopped, None)
+    sampler.heading = 90
+    assert session.tick(12, .45, lambda: False)[1] == 90
 
 
 def test_space_native_poll_and_simultaneous_takeoff(monkeypatch):
@@ -445,12 +470,14 @@ def test_black_client_falls_back_to_screen_then_bridges_short_hud_gap(monkeypatc
     assert len(screen_calls[0]) == 4 and sampler.prefer_screen_dc
     dark = True
     monkeypatch.setattr(WallContactDetector, "update", lambda *a,**k:pytest.fail("black frame passed to flow"))
-    for i in range(1,14):
-        xy, held_angle = session.tick(12,i*.11,lambda:False)
-        assert held_angle == angle and session.previous is None
-    assert xy[1] < 270 and len(client_calls) == 1
-    xy, expired = session.tick(12,1.6,lambda:False)
-    assert expired is None and session.tick(12,1.8,lambda:False)[0] == xy
+    _, held_angle = session.tick(12, .11, lambda:False)
+    assert held_angle == angle and session.previous is None
+    xy, expired = session.tick(12, .22, lambda:False)
+    assert expired is None and xy[1] < 300
+    for i in range(3,14):
+        assert session.tick(12, i*.11, lambda:False) == (xy, None)
+        assert session.previous is None
+    assert len(client_calls) == 1
     dark = False
     session.tick(12,2,lambda:False)
     assert session.tick(12,2.05,lambda:False)[0][1] < xy[1]

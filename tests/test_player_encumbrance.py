@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "app"))
 import client_region_capture as capture
 from player_dead_reckoning import PlayerContext, ReckoningConfig
-from player_hud_sensors import ENCUMBRANCE_ICON_ROI, crop_roi, read_encumbrance_icon
+from player_hud_sensors import ENCUMBRANCE_ICON_ROI, HEADING_ROI, crop_roi, read_encumbrance_icon
 from player_live_tracker import NativeSampler, TrackingSession
 
 
@@ -88,6 +88,11 @@ def test_recorded_light_hud_frames():
 
 def test_four_captures_drive_confirmed_load_speed_and_reset(monkeypatch):
     frame = np.full((576, 1024, 3), 60, np.uint8)
+    heading = np.zeros((139, 141, 3), np.uint8)
+    cv2.ellipse(heading, (70, 69), (60, 60), 0, 236, 304, (90, 90, 90), -1)
+    cv2.circle(heading, (70, 42), 4, (0, 210, 245), -1)
+    heading_roi = crop_roi(frame, HEADING_ROI)
+    heading_roi[:] = cv2.resize(heading, heading_roi.shape[1::-1])
     ctx = capture.ClientCaptureContext((1024,576), (0,0,1024,576), 96)
     boxes = []
     def grab(hwnd, box, *, expected_context):
@@ -114,7 +119,8 @@ def test_four_captures_drive_confirmed_load_speed_and_reset(monkeypatch):
         assert session.engine.ground_speed() == pytest.approx(25 * previous)
         y = tick(now + .11)
         assert session.engine.ground_speed() == pytest.approx(25 * multiplier)
-        assert y - tick(now + .16) == pytest.approx(.05 * 25 * multiplier)
+        angle = np.deg2rad(session.engine.heading_deg)
+        assert y - tick(now + .16) == pytest.approx(.05 * 25 * multiplier * np.cos(angle))
         previous = multiplier
     assert len(boxes) == 8 * 4 and len(set(boxes)) == 4
     crop_roi(frame, ENCUMBRANCE_ICON_ROI)[:] = 0

@@ -74,6 +74,18 @@ def test_real_heading_pairs_and_latency():
     latency(read_heading, images, 15)
 
 
+def test_shifted_real_icon_keeps_its_direction():
+    truth = (115, 130, 145, 165, 180, 180, 195, 215, 230, 250, 265, 280, 295, 315)
+    for index, target in enumerate(truth):
+        im = sample("heading", f"hud{index:02}", HEADING_ROI)
+        height, width = im.shape[:2]
+        shift = np.float32([[1, 0, 6], [0, 1, -5]])
+        moved = cv2.warpAffine(im, shift, (width, height))
+        heading, _ = read_heading(moved)
+        assert heading is not None
+        assert abs((heading - target + 180) % 360 - 180) <= 6
+
+
 def test_real_aroma_holdout_and_latency():
     path = ROOT / "calibration_params.json"
     if not path.is_file():
