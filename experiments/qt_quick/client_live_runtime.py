@@ -4091,7 +4091,8 @@ class LiveRuntime:
             # frame in this one. Keep the full saved map for later context changes.
             route_fields = {'contextRouteProfiles', 'modeRouteProfiles', 'routeProfileId'}
             tracker_fields = {'playerRole', 'playerWeaponEnabled', 'playerChargeButton',
-                              'playerLoadLevel', 'playerDashSeconds', 'playerTreasureRoute'}
+                              'playerLoadLevel', 'playerDashSeconds', 'playerTreasureRoute',
+                              'playerTrackingEnabled', 'playerTrackingFaction'}
             settings_changed = (selected_profile(settings, self._mode, self._season)
                                 != selected_profile(self._settings, self._mode, self._season)
                                 or any(settings.get(k) != self._settings.get(k)

@@ -14,12 +14,12 @@ from PySide6.QtCore import QObject, Property, QTimer, Qt, Signal, Slot
 
 if __package__:
     from . import player_hud_sensors as hud, player_motion_sensors as sensors
-    from .player_dead_reckoning import HUD_HOLD_SECONDS, EncumbranceState, MotionObservation, PlayerContext, PlayerDeadReckoning, SkillState
+    from .player_dead_reckoning import HUD_HOLD_SECONDS, EncumbranceState, MotionObservation, PlayerContext, PlayerDeadReckoning, ReckoningConfig, SkillState
     from .player_skill_inputs import SkillInputs, TrackingOptions
 else:
     import player_hud_sensors as hud
     import player_motion_sensors as sensors
-    from player_dead_reckoning import HUD_HOLD_SECONDS, EncumbranceState, MotionObservation, PlayerContext, PlayerDeadReckoning, SkillState
+    from player_dead_reckoning import HUD_HOLD_SECONDS, EncumbranceState, MotionObservation, PlayerContext, PlayerDeadReckoning, ReckoningConfig, SkillState
     from player_skill_inputs import SkillInputs, TrackingOptions
 
 
@@ -304,8 +304,8 @@ class PlayerLiveTracker(QObject):
         super().__init__(parent)
         self.pool = ThreadPoolExecutor(1, thread_name_prefix="player-roi")
         self.sampler = sampler or NativeSampler()
-        self.config = config
-        self.options = TrackingOptions()
+        self.config = config if config is not None else ReckoningConfig()
+        self.options = TrackingOptions(faction=self.config.faction)
         self.session = self.frame = self.pose = self.pending = None
         self.marker = {}
         self._status = "waiting-for-anchor"
@@ -326,12 +326,23 @@ class PlayerLiveTracker(QObject):
             self._status = reason
             self.statusChanged.emit()
 
+    @property
+    def enabled(self):
+        return self.options.enabled
+
     def configure(self, values):
+        """Return whether the coordinator should look for a fresh anchor."""
         options = TrackingOptions.from_settings(values)
-        if options != self.options and not self.closed:
-            self.options = options
-            if self.session is not None:
-                self.pool.submit(self.session.configure, options)
+        if self.closed or options == self.options:
+            return False
+        restart = (options.enabled, options.faction) != (self.options.enabled, self.options.faction)
+        self.options = options
+        if restart:
+            self.clear("waiting-for-anchor")
+            return self.enabled
+        if self.session is not None:
+            self.pool.submit(self.session.configure, options)
+        return False
 
     def _publish(self, marker):
         if marker != self.marker:
@@ -355,10 +366,10 @@ class PlayerLiveTracker(QObject):
         self.ready = False
         self.pose = None
         self._publish({})
-        self._set_status(reason)
+        self._set_status(reason if self.enabled else "disabled")
 
     def sync(self, sheet, hwnd, running, source=None):
-        if self.closed:
+        if self.closed or not self.enabled:
             return
         if not (sheet and hwnd and sheet.get("identityLocked") and sheet.get("referenceAuthorized")
                 and sheet.get("playerDisplayBridge") is not None and sheet.get("mapId") == sheet.get("durableMapId")):
@@ -369,7 +380,8 @@ class PlayerLiveTracker(QObject):
             variant=sheet.get("variantId") or "")
         if not self.session or self.session.context != ctx:
             self.clear("waiting-for-anchor")
-            self.session = TrackingSession(ctx, self.sampler, self.config, self.options)
+            config = replace(self.config, faction=self.options.faction)
+            self.session = TrackingSession(ctx, self.sampler, config, self.options)
         self.hwnd, self.bridge = hwnd, sheet["playerDisplayBridge"]
         self.height, self.width = sheet["pixels"].shape[:2]
         if source and self.frame != source[0]:

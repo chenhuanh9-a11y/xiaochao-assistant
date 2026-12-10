@@ -191,6 +191,52 @@ def test_close_anchor_revoked_on_floor_change(aligned_runtime):
     assert rt.player_anchor_source("sheet", None) is None
 
 
+def test_live_tracking_faction_and_disable_retire_player_work_only(gui, aligned_runtime):
+    from client_settings import DEFAULTS
+
+    runtime = aligned_runtime
+    runtime.configure_settings(DEFAULTS)
+    generation = runtime._settings_generation
+    tracker = PlayerLiveTracker(sampler=Sampler())
+    data = sheet()
+    source = ("frame", ((30, 20), np.eye(3), None, None, None, reference(), None))
+    try:
+        tracker.sync(data, 12, False, source)
+        wait(gui, lambda: tracker.ready)
+        assert tracker.session.engine.ground_speed() == pytest.approx(25)
+        old_anchor = tracker.anchor_cancel
+
+        hunter = {**DEFAULTS, "playerTrackingFaction": "hunter"}
+        runtime.configure_settings(hunter)
+        assert tracker.configure(hunter)
+        assert old_anchor.is_set() and not tracker.marker
+        tracker.sync(data, 12, False, source)
+        wait(gui, lambda: tracker.ready)
+        assert tracker.session.engine.ground_speed() == pytest.approx(27.5)
+
+        tracker.sync(data, 12, True)
+        tracker._tick()
+        old_tick = tracker.pending
+        assert old_tick is not None
+        disabled = {**hunter, "playerTrackingEnabled": False}
+        runtime.configure_settings(disabled)
+        assert not tracker.configure(disabled)
+        assert old_tick.is_set()
+        tracker.sync(data, 12, True, source)
+        wait(gui, lambda: tracker.pending is None)
+        assert not tracker.timer.isActive() and tracker.session is None and not tracker.marker
+        assert tracker.statusReason == "disabled"
+        assert runtime._settings_generation == generation
+
+        assert tracker.configure(hunter)
+        tracker.sync(data, 12, True)
+        assert not tracker.ready and not tracker.timer.isActive()
+        tracker.sync(data, 12, True, ("next-frame", source[1]))
+        wait(gui, lambda: tracker.ready and tracker.timer.isActive())
+    finally:
+        tracker.shutdown()
+
+
 def test_open_map_anchor_reuses_fit_reference_without_worker_resource_reads(aligned_runtime, gui):
     from contextlib import contextmanager
     rt = aligned_runtime

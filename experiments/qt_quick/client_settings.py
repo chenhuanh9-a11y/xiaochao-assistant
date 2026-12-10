@@ -57,13 +57,13 @@ BOOL_DEFAULTS = {"automaticFailureEvidence": True, "referenceSheetVisible": True
                  "orbVisible": True, "qtControlsVisible": True, "reduceMotion": False, "uiSoundEnabled": False,
                  "difficultGridEnabled": False, "onboardingCompleted": False, "routePointNumbers": False,
                  "manualMapLock": False, "mapLandmarkRooms": True, "mapLandmarkMinecarts": True,
-                 "playerWeaponEnabled": False, "playerTreasureRoute": False}
+                 "playerWeaponEnabled": False, "playerTreasureRoute": False, "playerTrackingEnabled": True}
 RANGES = {"sheetOpacity": (0., 1.), "referenceOpacity": (0., 1.),
           "interfaceOpacity": (.65, .95), "sheetScale": (.5, 1.5)}
 DEFAULTS = {**BOOL_DEFAULTS, "sheetOpacity": .55, "referenceOpacity": .55,
             "interfaceOpacity": .82, "sheetScale": 1., "gameMode": "nightmare", "gameSeason": "s0",
             "mapSelectionMode": "auto", "playerRole": "generic", "playerChargeButton": "RMB",
-            "playerLoadLevel": 3, "playerDashSeconds": 0.,
+            "playerLoadLevel": 3, "playerDashSeconds": 0., "playerTrackingFaction": "survivor",
             "routeProfileId": "wang-qingxin", "modeRouteProfiles": {}, "contextRouteProfiles": {},
             "zhan10CoffinVariantId": "variant-01", "hotkey": "G",
             "actionHotkeys": FRESH_ACTIONS, "gameControlLayout": preset_layout(),
@@ -85,6 +85,8 @@ def _validate(key, value):
         value = float(value)
     elif key == "playerRole" and value not in ("generic", "protagonist", "hero", "sage"):
         raise ValueError("未知角色")
+    elif key == "playerTrackingFaction" and value not in ("survivor", "hunter"):
+        raise ValueError("请选择求生者或监管者")
     elif key == "playerLoadLevel":
         if type(value) not in (int, float) or value not in (1, 2, 3):
             raise ValueError("负重养成等级必须为 1、2 或 3")

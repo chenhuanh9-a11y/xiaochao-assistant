@@ -15,12 +15,21 @@ class TrackingOptions:
     upgrade_level: int = 3
     dash_seconds: float = 0.
     treasure_route: bool = False
+    faction: str = "survivor"
+    enabled: bool = True
 
     @classmethod
     def from_settings(cls, values):
-        return cls(values.get("playerRole", "generic"), values.get("playerWeaponEnabled", False),
-                   values.get("playerChargeButton", "RMB"), values.get("playerLoadLevel", 3),
-                   values.get("playerDashSeconds", 0.), values.get("playerTreasureRoute", False))
+        return cls(
+            role=values.get("playerRole", "generic"),
+            weapon_enabled=values.get("playerWeaponEnabled", False),
+            charge_button=values.get("playerChargeButton", "RMB"),
+            upgrade_level=values.get("playerLoadLevel", 3),
+            dash_seconds=values.get("playerDashSeconds", 0.),
+            treasure_route=values.get("playerTreasureRoute", False),
+            faction=values.get("playerTrackingFaction", "survivor"),
+            enabled=values.get("playerTrackingEnabled", True),
+        )
 
 
 class SkillInputs:

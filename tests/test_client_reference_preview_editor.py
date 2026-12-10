@@ -82,3 +82,51 @@ def test_reference_settings_labels():
     labels = (QML / "ClientSettings.qml").read_text(encoding="utf8")
     assert all(label in labels for label in ("定点地图大小", "定点地图透明度", "定点地图位置"))
     assert "小抄大小" not in labels
+
+
+def test_tracking_controls_save_independently_and_restore(tmp_path, monkeypatch):
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    app = QGuiApplication.instance() or QGuiApplication([])
+    monkeypatch.setattr(client_paths, "WORK_ROOT", tmp_path.parent)
+    (tmp_path / ".qt-lab-owner").write_text("qt-quick-isolated-v1")
+    settings = SettingsService(tmp_path)
+    view = QQuickView()
+    view.rootContext().setContextProperty("settingsService", settings)
+    view.setResizeMode(QQuickView.SizeRootObjectToView)
+    view.resize(1000, 1700)
+    view.setSource(QUrl.fromLocalFile(str(QML / "ClientSettings.qml")))
+
+    def press(control, key):
+        control.forceActiveFocus()
+        QTest.keyClick(view, key)
+        deadline = time.monotonic() + 3
+        while settings.busy and time.monotonic() < deadline:
+            app.processEvents()
+        assert not settings.busy
+
+    try:
+        page = view.rootObject()
+        assert page, [error.toString() for error in view.errors()]
+        toggle = page.findChild(QObject, "setting_playerTrackingEnabled")
+        faction = page.findChild(QObject, "setting_playerTrackingFaction")
+        view.show()
+        QTest.qWait(40)
+        assert toggle.property("checked") and faction.property("currentIndex") == 0
+        assert settings.setValue("referenceOpacity", .4)
+        press(faction, Qt.Key_Down)
+        assert settings.persistedValues["playerTrackingFaction"] == "hunter"
+        press(toggle, Qt.Key_Space)
+        assert settings.persistedValues["playerTrackingEnabled"] is False
+        assert not toggle.property("checked") and not faction.property("enabled")
+        assert settings.dirty and settings.persistedValues["referenceOpacity"] == .55
+        reopened = SettingsService(tmp_path)
+        try:
+            assert reopened.persistedValues["playerTrackingFaction"] == "hunter"
+            assert reopened.persistedValues["playerTrackingEnabled"] is False
+        finally:
+            reopened.shutdown()
+        press(toggle, Qt.Key_Space)
+        assert toggle.property("checked") and faction.property("currentIndex") == 1
+    finally:
+        view.close()
+        settings.shutdown()

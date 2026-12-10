@@ -7,6 +7,7 @@ Item {
     objectName: "clientSettings"
     // SettingsService is supplied by the client as the settingsService context property.
     readonly property var preferences: settingsService.values
+    readonly property var savedPreferences: settingsService.persistedValues
     property var profileOptions: []
     property string profilesMode: ""
     property string profilesSeason: ""
@@ -45,6 +46,9 @@ Item {
         if (automaticMapSelection) return
         settingsService.setValue("mapSelectionMode", mode)
         settingsService.saveFields(["mapSelectionMode"])
+    }
+    function saveTrackingSetting(key, value) {
+        if (settingsService.setValue(key, value)) settingsService.saveFields([key])
     }
     function shortcutLabel(target) {
         var titles = settingsService.shortcutTitles
@@ -450,9 +454,35 @@ Item {
                     Rectangle { Layout.fillWidth: true; height: 1; color: "#edf2fa" }
                     ClientChestAutoTap { Layout.fillWidth: true }
                     Heading { text: "实时定位" }
+                    AppSwitch {
+                        objectName: "setting_playerTrackingEnabled"
+                        text: "开启实时定位"
+                        checked: root.savedPreferences.playerTrackingEnabled
+                        enabled: !settingsService.busy
+                        onClicked: {
+                            root.saveTrackingSetting("playerTrackingEnabled", checked)
+                            checked = Qt.binding(function() { return root.savedPreferences.playerTrackingEnabled })
+                        }
+                    }
                     GridLayout {
                         columns: root.width < 600 ? 1 : 2
                         columnSpacing: 16
+                        enabled: root.savedPreferences.playerTrackingEnabled && !settingsService.busy
+                        Label { text: "定位模式" }
+                        ComboBox {
+                            id: playerTrackingFaction
+                            objectName: "setting_playerTrackingFaction"
+                            model: ["求生者", "监管者"]
+                            readonly property var factions: ["survivor", "hunter"]
+                            currentIndex: factions.indexOf(root.savedPreferences.playerTrackingFaction)
+                            Accessible.name: "定位模式"
+                            onActivated: function(index) {
+                                root.saveTrackingSetting("playerTrackingFaction", factions[index])
+                                currentIndex = Qt.binding(function() {
+                                    return playerTrackingFaction.factions.indexOf(root.savedPreferences.playerTrackingFaction)
+                                })
+                            }
+                        }
                         Label { text: "当前角色" }
                         ComboBox {
                             objectName: "setting_playerRole"

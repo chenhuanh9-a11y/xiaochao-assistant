@@ -232,7 +232,6 @@ class ClientCoordinator(QObject):
         from player_live_tracker import PlayerLiveTracker
         self._player_tracker = PlayerLiveTracker(self)
         self._player_tracker.configure(settings.persistedValues)
-        settings.saved.connect(lambda: self._player_tracker.configure(settings.persistedValues))
         self._focus_notice = ""
         self._aligned = {}
         self._pending_aligned = {}
@@ -296,6 +295,7 @@ class ClientCoordinator(QObject):
         settings.setModeChangeGuard(lambda: not self._game_context_locked())
         settings.changed.connect(self._draft_changed)
         settings.saved.connect(self._settings_saved)
+        settings.saved.connect(self._player_settings_saved)
         settings.controlsVisibilitySaveFailed.connect(self._controls_save_failed)
         settings.shortcutRecordingChanged.connect(self._set_shortcut_recording)
         session.changed.connect(self._session_changed)
@@ -1827,6 +1827,12 @@ class ClientCoordinator(QObject):
             self._message = "定点位置已保存，已恢复鼠标穿透"
         self.changed.emit()
 
+    def _player_settings_saved(self):
+        if self._closed or self._closing:
+            return
+        if self._player_tracker.configure(self.settings.persistedValues) and self._automatic_live:
+            self._sync_player(*self.runtime.player_reference_state())
+
     def _context_finished(self, target):
         if self._pending_context != tuple(target):
             return
@@ -2118,6 +2124,8 @@ class ClientCoordinator(QObject):
 
     def _sync_player(self, sheet, state):
         tracker = self._player_tracker
+        if not tracker.enabled:
+            return
         if (not self._automatic_live or not self._bound or not state.get("roundActive")
                 or self._binding_suspended or self._closing or self._closed):
             tracker.clear()
