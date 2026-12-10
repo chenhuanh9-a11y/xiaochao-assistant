@@ -45,6 +45,10 @@ def anchored(scale=50, **kwargs):
 ])
 def test_measured_hall_endpoints(keys, seconds, hall_widths):
     engine, token = anchored()
+    if keys == ("S", "Shift"):
+        # hall_off leg 07 settled into walking despite Shift: the moving
+        # captures at +0.35s and +0.68s both show the inactive sprint icon.
+        engine.observe(token, 0, replace(NORTH, sprint_active=False))
     for key in keys:
         engine.key_event(token, 0, key, True)
     engine.advance(token, seconds)

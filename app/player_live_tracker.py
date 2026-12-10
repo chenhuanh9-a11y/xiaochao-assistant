@@ -14,13 +14,17 @@ from PySide6.QtCore import QObject, Property, QTimer, Qt, Signal, Slot
 
 if __package__:
     from . import player_hud_sensors as hud, player_motion_sensors as sensors
-    from .player_dead_reckoning import HUD_HOLD_SECONDS, EncumbranceState, MotionObservation, PlayerContext, PlayerDeadReckoning, ReckoningConfig, SkillState
+    from .player_dead_reckoning import EncumbranceState, MotionObservation, PlayerContext, PlayerDeadReckoning, ReckoningConfig, SkillState
     from .player_skill_inputs import SkillInputs, TrackingOptions
 else:
     import player_hud_sensors as hud
     import player_motion_sensors as sensors
-    from player_dead_reckoning import HUD_HOLD_SECONDS, EncumbranceState, MotionObservation, PlayerContext, PlayerDeadReckoning, ReckoningConfig, SkillState
+    from player_dead_reckoning import EncumbranceState, MotionObservation, PlayerContext, PlayerDeadReckoning, ReckoningConfig, SkillState
     from player_skill_inputs import SkillInputs, TrackingOptions
+
+
+HEADING_SAMPLE_INTERVAL = .1
+HEADING_HOLD_SECONDS = .18
 
 
 def _point(matrix, xy):
@@ -219,7 +223,7 @@ class TrackingSession:
             return None
         self.reset_inputs()
         heading, observed_at = heading_sample
-        if heading is not None and 0 <= now - observed_at < HUD_HOLD_SECONDS:
+        if heading is not None and 0 <= now - observed_at < HEADING_HOLD_SECONDS:
             self.last_heading, self.heading_time = heading, observed_at
             self.engine.observe(self.token, now, MotionObservation(heading_deg=heading))
         return self.pose()
@@ -248,8 +252,8 @@ class TrackingSession:
         if not self.sampler.foreground(hwnd):
             self.reset_inputs(True)
             return None
-        if self.last_heading is not None and now >= self.heading_time + HUD_HOLD_SECONDS:
-            self.engine.expire_heading(self.token, self.heading_time + HUD_HOLD_SECONDS)
+        if self.last_heading is not None and now >= self.heading_time + HEADING_HOLD_SECONDS:
+            self.engine.expire_heading(self.token, self.heading_time + HEADING_HOLD_SECONDS)
             self.last_heading = None
         changes = self.keys ^ keys
         for key in changes & {"W", "A", "S", "D", "SHIFT"}:
@@ -278,9 +282,9 @@ class TrackingSession:
             # Only measured headings establish view stability for optical flow.
             if heading is not None:
                 self.last_heading, self.heading_time = heading, now
-            elif now - self.heading_time <= HUD_HOLD_SECONDS:
+            elif now - self.heading_time < HEADING_HOLD_SECONDS:
                 heading = self.last_heading
-            self.next_capture = now+0.1
+            self.next_capture = now + HEADING_SAMPLE_INTERVAL
             exhausted = None if stamina == sensors.StaminaState.UNKNOWN else stamina == sensors.StaminaState.NEAR_EMPTY
             self.engine.observe(self.token, now, MotionObservation(
                 heading, exhausted, aroma[0], aroma[1], blocked, sprint_active=sprint,
@@ -440,7 +444,7 @@ class PlayerLiveTracker(QObject):
                           "tracking-wall-unknown" if session.engine.wall_collision_unknown else "tracking")
             except Exception as exc:
                 session.reset_inputs(True)
-                pose = None
+                pose = session.pose()
                 reason = f"sample-error/{type(exc).__name__}"
             self.delivered.emit(("tick", token, pose, reason))
         self.pool.submit(work)

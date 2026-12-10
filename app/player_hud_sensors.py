@@ -145,26 +145,82 @@ _INSIDE = _WINDOW + [-29, -27, 27, 29]
 _OUTSIDE = _WINDOW + [-43, -41, 41, 43]
 
 
+def _center_heading_icon(image):
+    # The pointer is only a few pixels outside the disc. Even a small HUD
+    # offset can make the annulus measure the disc edge instead of the pointer.
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    gold = cv2.inRange(hsv, (15, 101, 125), (41, 255, 255))
+    contours, _ = cv2.findContours(gold, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    candidates = []
+    for contour in contours:
+        if not 500 <= cv2.contourArea(contour) <= 2200:
+            continue
+        disc = np.zeros(gold.shape, np.uint8)
+        cv2.drawContours(disc, [contour], 0, 255, cv2.FILLED)
+        distance = cv2.distanceTransform(disc, cv2.DIST_L2, 5)
+        radius = float(distance.max())
+        if not 13 <= radius <= 29:
+            continue
+        ys, xs = np.nonzero(distance >= radius - .8)
+        dx, dy = 70 - xs.mean(), 69 - ys.mean()
+        if abs(dx) <= 16 and abs(dy) <= 16:
+            candidates.append((radius, dx, dy))
+    if not candidates:
+        return image, False
+    _, dx, dy = max(candidates)
+    if max(abs(dx), abs(dy)) <= 1.5:
+        return image, True
+    shift = np.float32([[1, 0, dx], [0, 1, dy]])
+    return cv2.warpAffine(image, shift, (image.shape[1], image.shape[0])), True
+
+
+def _fan_heading(patch, centered):
+    """Look for both bright-to-dark flanks across the fan's radial extent."""
+    if not centered:
+        return None, 0.0
+    # The fan lifts all three channels. A coloured neighbouring HUD glyph
+    # can have a very strong luminance edge without this white overlay.
+    polar = patch[_RY[:, :20], _RX[:, :20]].astype(np.int16)
+    best = np.zeros(360, np.float32)
+    for half_width in (39, 42, 45, 48):
+        flanks = []
+        for side in (-1, 1):
+            inner = np.roll(polar, side * (half_width - 5), axis=0)
+            outer = np.roll(polar, side * (half_width + 5), axis=0)
+            contrast = (inner - outer).min(axis=2)
+            # The edge must persist along most of the sampled radii.
+            flanks.append(np.partition(contrast, 7, axis=1)[:, 7])
+        best = np.maximum(best, np.minimum(*flanks))
+    peak = int(best.argmax())
+    offsets = (np.arange(360) - peak + 180) % 360 - 180
+    strength = best[peak]
+    if strength < 26 or best[np.abs(offsets) > 18].max() > .75 * strength:
+        return None, 0.0
+    weights = np.maximum(best - .5 * strength, 0) * (np.abs(offsets) <= 10)
+    return float((peak + np.average(offsets, weights=weights)) % 360), float(min(.85, strength / 40))
+
+
 def read_heading(roi):
     """Return clockwise degrees from map-up and a 0..1 evidence score."""
     im = _canonical(roi, (141, 139))
     if im is None:
         return None, 0.0
+    im, centered = _center_heading_icon(im)
     patch = im[3:136, 4:137]
     hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
     h, s, v = hsv[_ANNULUS].T
     gold = (h >= 15) & (h <= 41) & (s > 100) & (v > 124)
     if gold.sum() < 15:
-        return None, 0.0
+        return _fan_heading(patch, centered)
     ys, xs = _ANNULUS
     x, y = xs[gold] - 66, ys[gold] - 66
     concentration = np.hypot(x.sum(), y.sum()) / np.hypot(x, y).sum()
     if concentration < 0.75:
-        return None, 0.0
+        return _fan_heading(patch, centered)
     bearing = np.degrees(np.arctan2(x.sum(), -y.sum())) % 360
     grey = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
     if cv2.Laplacian(grey, cv2.CV_16S)[_ANNULUS].std() < 3:
-        return None, 0.0
+        return _fan_heading(patch, centered)
     # Only the flanks near the pointer can contribute to this search.
     angles = np.r_[np.arange(-51, -18), np.arange(19, 52)] + round(bearing)
     samples = grey[_RY[angles % 360], _RX[angles % 360]]
@@ -175,7 +231,7 @@ def read_heading(roi):
     best = int(scores.argmax())
     strength = scores[best]
     if strength < 5:
-        return None, 0.0
+        return _fan_heading(patch, centered)
     refined = round(bearing) + best - 8 if strength > 10 else bearing
     return float((bearing + 0.3*(refined-bearing)) % 360), float(concentration * min(1, strength/25))
 

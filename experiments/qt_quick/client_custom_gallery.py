@@ -196,7 +196,7 @@ class CustomGalleryService(QObject):
         imported = ImportedStructureRouteLibrary(
             self._resource_resolver, SCOPES[scope_id], self.paths.work_root / "editor-structure-cache"
         )
-        return imported if imported.available else primary
+        return imported if imported.available or imported.version else primary
 
     def _restore_scoped_snapshots(self):
         """Restore saved game selections without requiring an editor-page visit."""

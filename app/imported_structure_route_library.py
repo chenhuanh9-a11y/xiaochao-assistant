@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import hashlib
 import heapq
+import io
 import math
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -20,6 +22,10 @@ from PIL import Image, ImageDraw
 
 from custom_maps import DEFAULT_COLOR, RouteError, draw_route, marker_groups
 from map_display_names import format_map_display_name
+from route_plaza_registration import (
+    CLASSIC_S0, LEGACY_S0, S1_DISPLAY_REGISTRATION, S1_ROUTE_SIGNATURES,
+    grid_artwork_point, normalized_artwork_point,
+)
 from route_scopes import RouteScope, structure_package_import_hint
 
 
@@ -29,6 +35,28 @@ _NEIGHBORS_8 = (
     (-1, 0, 1.0), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0),
     (-1, -1, 1.41421356), (1, -1, 1.41421356), (-1, 1, 1.41421356), (1, 1, 1.41421356),
 )
+
+
+def _read_cached_mask(path):
+    try:
+        pixels = np.frombuffer(path.read_bytes(), np.uint8)
+        return cv2.imdecode(pixels, cv2.IMREAD_GRAYSCALE) if pixels.size else None
+    except OSError:
+        return None
+
+
+def _write_cached_png(path, image, *, png_bytes=None):
+    temporary = tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False)
+    tmp_path = Path(temporary.name)
+    try:
+        with temporary:
+            if png_bytes is None:
+                image.save(temporary, format="PNG", compress_level=1)
+            else:
+                temporary.write(png_bytes)
+        tmp_path.replace(path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 def _floor_label(floor_id: str) -> str:
@@ -95,7 +123,7 @@ class _WalkableFloor:
         gh = max(1, (h + self._step - 1) // self._step)
         mask = None
         if self._mask_path is not None and self._mask_path.is_file():
-            raw = cv2.imread(str(self._mask_path), cv2.IMREAD_GRAYSCALE)
+            raw = _read_cached_mask(self._mask_path)
             if raw is not None:
                 mask = (raw > 16).astype(np.uint8)
         if mask is None:
@@ -790,7 +818,7 @@ class ImportedStructureRouteLibrary:
                 except (OSError, ValueError, KeyError):
                     binary = None
             if binary is not None:
-                cv2.imwrite(str(mask_cache), binary * 255, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+                _write_cached_png(mask_cache, Image.fromarray(binary * 255))
 
         if out_path.is_file():
             try:
@@ -806,25 +834,16 @@ class ImportedStructureRouteLibrary:
         if display_rel:
             try:
                 raw = reader(base_view.path(display_rel))
-                tmp_path = out_path.with_suffix(".png.tmp")
-                if raw.startswith(b"\x89PNG\r\n\x1a\n"):
-                    tmp_path.write_bytes(raw)
-                    with Image.open(tmp_path) as img:
-                        img.load()
-                        size = img.size
-                    os.replace(tmp_path, out_path)
-                    return out_path, size, (mask_cache if mask_cache.is_file() else None)
-                arr = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_UNCHANGED)
-                if arr is not None and arr.ndim == 3 and arr.shape[2] in (3, 4):
-                    rgba = cv2.cvtColor(arr, cv2.COLOR_BGR2RGBA if arr.shape[2] == 3 else cv2.COLOR_BGRA2RGBA)
-                    Image.fromarray(rgba, mode="RGBA").save(tmp_path)
-                    os.replace(tmp_path, out_path)
-                    return out_path, (int(arr.shape[1]), int(arr.shape[0])), (mask_cache if mask_cache.is_file() else None)
+                with Image.open(io.BytesIO(raw)) as image:
+                    image.load()
+                    size = image.size
+                    _write_cached_png(out_path, image, png_bytes=raw if image.format == "PNG" else None)
+                return out_path, size, (mask_cache if mask_cache.is_file() else None)
             except (OSError, ValueError, KeyError):
                 pass
 
         if binary is None and mask_cache.is_file():
-            cached = cv2.imread(str(mask_cache), cv2.IMREAD_GRAYSCALE)
+            cached = _read_cached_mask(mask_cache)
             if cached is not None:
                 binary = (cached > 16).astype(np.uint8)
         if binary is None:
@@ -835,7 +854,7 @@ class ImportedStructureRouteLibrary:
         canvas = np.zeros((h, w, 4), dtype=np.uint8)
         canvas[binary > 0] = (58, 66, 82, 235)
         canvas[edge] = (176, 194, 218, 255)
-        Image.fromarray(canvas, mode="RGBA").save(out_path)
+        _write_cached_png(out_path, Image.fromarray(canvas, mode="RGBA"))
         return out_path, (int(w), int(h)), (mask_cache if mask_cache.is_file() else None)
 
     @staticmethod
@@ -911,7 +930,7 @@ class ImportedStructureRouteLibrary:
         key = (str(mid), str(floor), str(row["mask_cache"]))
         cache = self.__dict__.setdefault("_landmark_bindings", {})
         if key not in cache:
-            mask = cv2.imread(str(row["mask_cache"]), cv2.IMREAD_GRAYSCALE)
+            mask = _read_cached_mask(row["mask_cache"])
             if mask is None or (mask.shape[1], mask.shape[0]) != tuple(row["size"]):
                 cache[key] = None
             else:
@@ -960,7 +979,7 @@ class ImportedStructureRouteLibrary:
         row = (self._maps.get(str(mid)) or {}).get("floors", {}).get(str(floor))
         mask_cache = row.get("mask_cache") if isinstance(row, dict) else None
         if mask_cache is not None and Path(mask_cache).is_file():
-            raw = cv2.imread(str(mask_cache), cv2.IMREAD_GRAYSCALE)
+            raw = _read_cached_mask(mask_cache)
             if raw is not None:
                 return (raw > 16).astype(np.uint8) * 255
         return None
@@ -1026,71 +1045,133 @@ class ImportedStructureRouteLibrary:
             return f"-{low[1:]}"
         return val
 
+    def _route_coordinates(self, mid, template, plan, points):
+        from android_route_grid_index import lookup_android_grid
+        from route_plaza_navigation import NAVIGATION_VERSION, TEMPLATES
+
+        signature = plan.get("navigationSignature")
+        if template == mid and signature == self.graph(mid).navigation_digest:
+            return "native", {}
+
+        version = plan.get("navigationVersion", NAVIGATION_VERSION)
+        if type(version) is not int or version != NAVIGATION_VERSION:
+            raise RouteError("路线导航版本无法识别")
+
+        route_floors = {self._point_floor(mid, point) for point in points}
+        if self.scope.id == "classic-hard":
+            source_id, artwork, navigation = CLASSIC_S0[template]
+            drawn = plan.get("kind") == "drawn-route" and plan.get("version") == 1
+            if (plan.get("artworkSignature") != artwork
+                    or not drawn and (plan.get("kind") != "planned-route"
+                                      or plan.get("version") != 2 or signature != navigation)):
+                raise RouteError("困难路线底图版本不匹配")
+            floors = {}
+            for fid in route_floors:
+                grid = lookup_android_grid(template, source_id, fid)
+                if grid is None or tuple(grid[2:]) != tuple(self._maps[mid]["floors"][fid]["size"]):
+                    raise RouteError("困难路线底图尺寸不匹配")
+                floors[fid] = grid, None
+            return ("drawn" if drawn else "cell"), floors
+
+        if self.scope.id == "legacy-nightmare":
+            metadata = TEMPLATES[template]
+            if signature not in (metadata["navigationSignature"], *metadata["compatibleNavigationSignatures"]):
+                raise RouteError("噩梦路线导航版本不匹配")
+            _, _, registrations = LEGACY_S0[template]
+            floors = {}
+            for fid in route_floors:
+                (height, width), mask, matrix = registrations[fid]
+                binding = self.landmark_binding(mid, fid)
+                if (not binding or binding["maskSha256"] != mask
+                        or (binding["width"], binding["height"]) != (width, height)):
+                    raise RouteError("噩梦路线结构绑定与当前底图不匹配")
+                grid = metadata["floors"][fid]
+                floors[fid] = (grid["cols"], grid["step"], grid["width"], grid["height"]), matrix
+            return "cell", floors
+
+        if self.scope.season == "s1":
+            from map_landmarks import bound_entry
+
+            pair = signature, plan.get("floorAssociationSignature")
+            if template != f"season-s1-{mid}" or pair not in S1_ROUTE_SIGNATURES.get(mid, ()):
+                raise RouteError("磷光症路线导航或楼层资料版本不匹配")
+            floors = {}
+            for fid in route_floors:
+                grid = lookup_android_grid(template, mid, fid)
+                image_size, android_mask, matrix = S1_DISPLAY_REGISTRATION[mid][fid]
+                bound = bound_entry(mid, fid, self.landmark_binding(mid, fid))
+                if (grid is None or grid[2:] != image_size or bound is None
+                        or bound["androidLayerMaskSha256"] != android_mask):
+                    raise RouteError("磷光症路线结构绑定与当前底图不匹配")
+                floors[fid] = grid, matrix
+            return "cell", floors
+
+        raise RouteError("当前结构包缺少这套路线对应的安卓底图坐标绑定")
+
+    def _point_floor(self, mid, point):
+        raw = str(point.get("floor") or "").strip()
+        floors = self._maps[mid]["floors"]
+        if raw in floors:
+            return raw
+        normalized = self._normalize_imported_floor(raw)
+        if normalized in floors:
+            return normalized
+        if "B1" in floors and normalized == "-1":
+            return "B1"
+        raise RouteError(f"路线点楼层 {raw or '未知'} 不属于当前结构包")
+
+    def _route_map(self, entry, plan):
+        template = str(plan.get("templateId") or "")
+        declared = str(plan.get("sourceMapId") or "")
+        if template in LEGACY_S0 and self.scope.id == "legacy-nightmare":
+            mid, android_id, _ = LEGACY_S0[template]
+        elif template in CLASSIC_S0 and self.scope.id == "classic-hard":
+            android_id = CLASSIC_S0[template][0]
+            mid = f"difficult-{android_id}"
+        else:
+            mid = declared or str(entry.get("mapEntryId") or template)
+            android_id = mid
+        if declared and declared not in (mid, android_id):
+            raise RouteError("路线模板与地图编号不一致")
+        return mid, template
+
     def _decode_imported_point(
         self,
         mid: str,
         pt: dict,
         *,
-        template_id: str = "",
         default_color: str,
-        grid_step: float,
+        coordinate_kind: str,
+        floor_coordinates: dict,
     ) -> dict:
         if not isinstance(pt, dict):
             raise RouteError("路线点格式无效")
-        fid = self._normalize_imported_floor(pt.get("floor", ""))
-        entry = self._maps.get(mid, {})
-        floor_info = (entry.get("floors") or {}).get(fid)
-        if floor_info is None:
-            raise RouteError(f"路线点楼层 {fid or '未知'} 不属于当前结构包")
-        w, h = floor_info["size"]
-        if "x" in pt and "y" in pt:
-            x, y = float(pt["x"]), float(pt["y"])
-        elif "cell" in pt:
-            from android_route_grid_index import lookup_android_grid
-            cell = pt["cell"]
-            grid = lookup_android_grid(template_id, mid, fid)
-            if grid is not None:
-                cols, step, nw, nh = grid
-                scale_x = float(w) / float(max(1, nw))
-                scale_y = float(h) / float(max(1, nh))
-            else:
-                step = max(1.0, float(grid_step or (2.0 if self.scope.id == "legacy-nightmare" else 4.0)))
-                # Universal Android editor area-normalized grid (~1254x1254 px) for S1+ / S2+ maps
-                if step >= 3.5 and (w * h) > 1700000:
-                    nw = max(1, int(round(math.sqrt(1572864.0 * (float(w) / float(max(1, h)))))))
-                    nh = max(1, int(round(math.sqrt(1572864.0 * (float(h) / float(max(1, w)))))))
-                    cols = max(1, int(math.ceil(nw / step)))
-                    scale_x = float(w) / float(nw)
-                    scale_y = float(h) / float(nh)
-                else:
-                    nw, nh = w, h
-                    cols = max(1, int(math.ceil(nw / step)))
-                    scale_x, scale_y = 1.0, 1.0
-            if isinstance(cell, (list, tuple)) and len(cell) == 2:
-                ax = min(float(nw - 1), float(cell[0]) * step + step * 0.5)
-                ay = min(float(nh - 1), float(cell[1]) * step + step * 0.5)
-            elif isinstance(cell, int) and cell >= 0:
-                ax = min(float(nw - 1), (cell % cols) * step + step * 0.5)
-                ay = min(float(nh - 1), (cell // cols) * step + step * 0.5)
-            else:
-                raise RouteError("路线点网格坐标格式不支持")
-            x = min(float(w - 1), max(0.0, ax * scale_x))
-            y = min(float(h - 1), max(0.0, ay * scale_y))
+        fid = self._point_floor(mid, pt)
+        w, h = self._maps[mid]["floors"][fid]["size"]
+        if coordinate_kind == "native":
+            x, y = pt.get("x"), pt.get("y")
+        elif coordinate_kind == "drawn":
+            x, y = normalized_artwork_point(pt, w, h)
         else:
-            raise RouteError("路线点缺少坐标信息")
-        # Snap imported point onto the walkable floor so slight canvas rounding never
-        # forces A* to draw a straight diagonal line through walls.
+            grid, matrix = floor_coordinates[fid]
+            x, y = grid_artwork_point(pt.get("cell"), grid)
+            if matrix is not None:
+                a, b, c, d, e, f = matrix
+                x, y = a * x + b * y + c, d * x + e * y + f
+        if (type(x) not in (int, float) or type(y) not in (int, float)
+                or not (0 <= x < w and 0 <= y < h)):
+            raise RouteError("路线点超出结构图范围")
+
         wf = self.graph(mid).floors.get(fid)
         kind = str(pt.get("kind") or "via")
         room = pt.get("room")
-        if wf is not None:
+        if coordinate_kind == "cell" and wf is not None:
             snapped = wf.snap(x, y)
-            if snapped is not None:
-                x, y = snapped
-                if kind == "room" and not room:
-                    picked = wf.pick_target(x, y)
-                    if picked is not None and picked[0] == "room":
-                        kind, room, (x, y) = picked
+            if snapped is None:
+                raise RouteError("路线点附近没有可通行道路")
+            x, y = snapped
+            if kind == "room" and not room:
+                room = wf._room_at(x, y)
         result = dict(
             floor=fid,
             x=round(x, 2),
@@ -1117,38 +1198,42 @@ class ImportedStructureRouteLibrary:
                 self.scope.id, self.scope.scenario, self.scope.mode):
             raise RouteError("路线包不属于当前场景或难度")
         maps = {}
-        missing_maps = 0
-        dropped_points = 0
+        seen = set()
+        report = dict(maps=0, missingMaps=0, droppedPoints=0,
+                      versionMismatchMaps=0, legacyNavigationMaps=0)
         for entry in manifest.get("maps") or ():
-            plan = entry.get("routePlan")
+            plan = entry.get("routePlan") if isinstance(entry, dict) else None
             if not isinstance(plan, dict):
                 raise RouteError("路线包缺少路线规划数据")
-            template_id = str(plan.get("templateId") or "")
-            mid = str(plan.get("sourceMapId") or entry.get("mapEntryId") or template_id or "")
+            mid, template = self._route_map(entry, plan)
             if not self.has(mid):
-                missing_maps += 1
+                report["missingMaps"] += 1
                 continue
-            if mid in maps:
+            if mid in seen:
                 raise RouteError("路线包地图重复")
+            seen.add(mid)
+            if (plan.get("scenario", self.scope.scenario) != self.scope.scenario
+                    or plan.get("difficulty", self.scope.mode) != self.scope.mode):
+                raise RouteError("路线方案不属于当前场景或难度")
             default_color = str(plan.get("lineColor") or DEFAULT_COLOR)
-            default_step = 2.0 if self.scope.id == "legacy-nightmare" else 4.0
-            grid_step = float(plan.get("gridStep") or plan.get("step") or default_step)
-            pts = []
-            for pt in plan.get("points") or ():
-                try:
-                    pts.append(
-                        self._decode_imported_point(
-                            mid,
-                            pt,
-                            template_id=template_id,
-                            default_color=default_color,
-                            grid_step=grid_step,
-                        )
-                    )
-                except (RouteError, TypeError, ValueError, KeyError):
-                    dropped_points += 1
-            if pts:
-                maps[mid] = dict(points=pts)
-        if not maps:
-            raise RouteError("路线包中没有有效路线")
-        return maps, dict(maps=len(maps), missingMaps=missing_maps, droppedPoints=dropped_points)
+            points = plan.get("points")
+            if (not isinstance(points, list) or not 1 <= len(points) <= self.max_points
+                    or any(not isinstance(point, dict) for point in points)):
+                raise RouteError("路线点格式或数量无效")
+            try:
+                kind, floors = self._route_coordinates(mid, template, plan, points)
+            except (RouteError, KeyError) as error:
+                report["versionMismatchMaps"] += 1
+                report.setdefault("bindingError", str(error) if isinstance(error, RouteError) else
+                                  "当前结构包缺少这张路线底图的坐标绑定")
+                continue
+            try:
+                decoded = [self._decode_imported_point(mid, point, default_color=default_color,
+                            coordinate_kind=kind, floor_coordinates=floors) for point in points]
+            except RouteError as error:
+                report["droppedPoints"] += len(points)
+                report.setdefault("pointError", str(error))
+                continue
+            maps[mid] = dict(points=decoded)
+        report["maps"] = len(maps)
+        return maps, report
