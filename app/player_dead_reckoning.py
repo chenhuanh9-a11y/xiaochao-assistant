@@ -333,6 +333,12 @@ class PlayerDeadReckoning:
                 self._shift_edge = None
             self._hud = replace(self._hud, heading_deg=heading)
 
+    def enter_map(self, binding, timestamp):
+        """A dimmed, static map cannot confirm gait, wall contact or buffs."""
+        if self.advance(binding, timestamp):
+            self._blocked = False
+            self._hud = replace(self._hud, obstructed=None, aroma_active=None, stacks=None)
+
     def trigger_skill(self, binding, timestamp, skill_id, *, charge=0., duration=None):
         """Timestamped confirmed action. Fixed lunges use the release bearing."""
         if not self.advance(binding, timestamp) or self.position is None:
@@ -595,9 +601,10 @@ class PlayerDeadReckoning:
             self.structure_units_per_hall_width = old + self.config.scale_learning_rate * (estimate - old)
 
     def reanchor_from_big_map(
-        self, binding: ContextBinding, timestamp: float, position: tuple[float, float]
+        self, binding: ContextBinding, timestamp: float, position: tuple[float, float],
+        *, continuous=False,
     ) -> bool:
-        """Commit a trusted alignment at capture time and reset pending input/observations."""
+        """Commit a trusted fix. Same-session corrections preserve the live input stream."""
         if len(position) != 2 or not all(isfinite(v) for v in position):
             return False
         if not self.advance(binding, timestamp):
@@ -605,16 +612,12 @@ class PlayerDeadReckoning:
         xy = tuple(map(float, position))
         self._learn_scale(xy)
         self._anchor = self.position = xy
-        self._forced = None
-        self._pending_lunge = None
-        self._land()
+        self._shift_edge = None
         self._hall_vector = (0.0, 0.0)
         self._clipped_hall_distance = 0.0
         self._calibratable = True
-        self._keys.clear()
-        self._hold_s = 0.0
         self._blocked = False
-        self._hud = MotionObservation()
-        self._aroma_expires = float("-inf")
+        if not continuous:
+            self.suspend(binding)
         self.wall_collision_unknown = clip_motion(self._reference, xy, (0.0, 0.0)).wall_collision_unknown
         return True

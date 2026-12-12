@@ -328,14 +328,7 @@ def map_anchor_focus_point(
     component: dict,
     *, return_detection: bool = False,
 ) -> np.ndarray | tuple[np.ndarray, bool]:
-    """Prefer the live player marker, otherwise the visible-map centre.
-
-    The yellow player marker is normally close to the auto-centred viewport
-    focus. Yellow room borders and door ticks are rejected by compact-component
-    geometry; if the marker is unavailable or ambiguous, the current visible
-    map centre remains a safe ranking hint only. This point never authorizes a
-    translation by itself.
-    """
+    """Keep alignment ranking hints separate from verified local player positions."""
     fallback = np.asarray(component.get("center", [
         frame.shape[1] / 2.0, frame.shape[0] / 2.0,
     ]), dtype=np.float32).reshape(2)
@@ -346,6 +339,10 @@ def map_anchor_focus_point(
     patch = frame[y0:y1, x0:x1]
     if patch.size == 0 or patch.ndim != 3:
         return (fallback, False) if return_detection else fallback
+    if return_detection:
+        from player_hud_sensors import map_player_point
+        player = map_player_point(frame, bounds)
+        return (player, True) if player is not None else (fallback, False)
     hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
     yellow = cv2.inRange(
         hsv,
@@ -376,19 +373,7 @@ def map_anchor_focus_point(
             float(centers[index][1] + y0),
         ], dtype=np.float32)
         candidates.append((float(np.linalg.norm(point - fallback)), point, area, width, height))
-    if not candidates:
-        return (fallback, False) if return_detection else fallback
-    _, point, area, _, _ = min(candidates, key=lambda row: row[0])
-    if return_detection:
-        # The small directional tip can disconnect from the circular body.
-        # Use the body centre when that tip wins the viewport-focus ranking.
-        bodies = [(float(np.linalg.norm(center - point)), center)
-                  for _, center, size, w, h in candidates
-                  if size >= 4 * area and min(w, h) >= 0.75 * max(w, h)
-                  and size >= .45 * w * h and np.linalg.norm(center - point) <= .9 * max(w, h)]
-        if bodies:
-            point = min(bodies, key=lambda row: row[0])[1]
-    return (point, True) if return_detection else point
+    return min(candidates, key=lambda row: row[0])[1] if candidates else fallback
 
 
 def rebase_group_display_tracking(self, group, map_id, effective):

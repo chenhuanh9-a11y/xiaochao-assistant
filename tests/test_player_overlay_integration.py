@@ -190,7 +190,8 @@ def test_material_ack_first_move_reopen_and_clear(gui, aligned_runtime, close_be
                 validPayload=True, materialReady=True, sourceMatchesPayload=True, geometry=[0,0,100,60]))
             wait(gui, lambda: tracker.ready)
             assert tracker.marker == pytest.approx(dict(u=.3, v=2/3))
-            assert not tracker.timer.isActive()
+            assert tracker.timer.isActive()
+            wait(gui, lambda: tracker.marker.get("v", 1) < 2/3)
             rt.invalidate("map-closed")
             coord._sync_player(*rt.player_reference_state())
         wait(gui, lambda: tracker.marker.get("v", 1) < 2/3)
@@ -207,6 +208,31 @@ def test_material_ack_first_move_reopen_and_clear(gui, aligned_runtime, close_be
         tracker.clear()
         tracker._receive(("anchor", old, ((40,30),None), "anchored"))
         assert not tracker.marker
+    finally:
+        tracker.shutdown()
+
+
+@pytest.mark.parametrize("action", ["map", "fit_manual_frame"])
+def test_reopen_without_new_fit_keeps_tracking_until_focus_loss(gui, aligned_runtime, action):
+    rt = aligned_runtime
+    tracker = PlayerLiveTracker(sampler=Sampler())
+    coord = SimpleNamespace(runtime=rt, _player_tracker=tracker,
+        session=SimpleNamespace(snapshot={}), changed=SimpleNamespace(emit=lambda: None),
+        _invalidate_display=lambda reason: None)
+    try:
+        assert rt.acknowledge_render_material("render")["success"]
+        rt.invalidate("map-closed")
+        tracker.sync(rt.reference_payload(), 12, True, rt.player_anchor_source("sheet", None))
+        wait(gui, lambda: tracker.marker.get("v", 1) < 2/3)
+        initial = tracker.marker["v"]
+        ClientCoordinator._revoke_runtime(coord, "map-key-open")
+        ClientCoordinator._action_requested(coord, action, {"openIntent": True})
+        assert tracker.map_open and tracker.timer.isActive()
+        wait(gui, lambda: tracker.marker["v"] < initial)
+        ClientCoordinator._revoke_runtime(coord, "map-closed")
+        assert not tracker.map_open and tracker.timer.isActive()
+        ClientCoordinator._revoke_runtime(coord, "foreground-lost")
+        assert not tracker.marker and not tracker.timer.isActive()
     finally:
         tracker.shutdown()
 
@@ -294,6 +320,67 @@ def test_open_map_anchor_reuses_fit_reference_without_worker_resource_reads(alig
         assert tracker.session.engine._reference is ref
     finally:
         tracker.shutdown()
+
+
+@pytest.mark.parametrize("color", [(0, 195, 240), (240, 150, 40)])
+def test_viewport_player_beats_door_and_teammate(color):
+    import cv2
+    frame = np.zeros((1417, 2560, 3), np.uint8)
+    component = dict(bounds=(1100, 250, 2200, 1040), center=(1728, 664))
+    args = (None, np.eye(3), frame, component, np.eye(3), None, None)
+    cv2.rectangle(frame, (1634, 596), (1638, 601), (0, 195, 240), -1)
+    cv2.circle(frame, (1700, 650), 8, (0, 195, 240), -1)
+    assert resolve_anchor(args, lambda: False) is None
+    cv2.circle(frame, (170, 225), 20, color, -1)
+    cv2.circle(frame, (1465, 712), 7, color, -1)
+    assert resolve_anchor(args, lambda: False)[0] == pytest.approx((1465, 712), abs=1)
+    if color[0]:
+        # While the map stays open the local blue player can leave its focus.
+        cv2.circle(frame, (1465, 712), 7, (0, 195, 240), -1)
+        assert resolve_anchor(args, lambda: False) is None
+        cv2.circle(frame, (1400, 705), 15, color, -1)
+        assert resolve_anchor(args, lambda: False)[0] == pytest.approx((1400, 705), abs=1)
+        cv2.circle(frame, (1510, 705), 15, color, -1)
+        assert resolve_anchor(args, lambda: False) is None
+
+
+def test_open_map_keeps_gait_and_motion_since_delayed_capture():
+    from player_dead_reckoning import ReckoningConfig
+    sampler = Sampler()
+    sampler.sprint = True
+    session = TrackingSession(PlayerContext("nightmare", "map", "1", "res", 3), sampler,
+                              ReckoningConfig(cell_px=60))
+    session.anchor((200, 200), None, 0)
+    session.tick(12, 0, lambda: False)
+    sampler.sprint = False  # dimmed map HUD
+    for n in range(1, 11):
+        pose = session.tick(12, n / 20, lambda: False, map_open=True)
+    assert pose[0] == pytest.approx((200, 177))
+    # An old heading in the fit must not override more recent live readings.
+    corrected = session.anchor((195, 190), None, .5, (90, .2))
+    assert corrected[0] == pytest.approx((195, 176.2))
+    assert corrected[1] == 0
+    assert session.tick(12, .6, lambda: False, map_open=True)[0] == pytest.approx((195, 171.6))
+    assert session.tick(12, .7, lambda: False)[0] == pytest.approx((195, 167))
+    assert session.tick(12, .8, lambda: False)[0] == pytest.approx((195, 164.5))
+
+
+def test_opening_during_one_unreadable_sprint_sample_keeps_run():
+    from player_dead_reckoning import ReckoningConfig
+    sampler = Sampler()
+    sampler.sprint = True
+    session = TrackingSession(PlayerContext("difficult", "map", "1", "res", 3), sampler,
+                              ReckoningConfig(cell_px=60))
+    session.anchor((200, 200), None, 0)
+    session.tick(12, 0, lambda: False)
+    sampler.sprint = None
+    session.tick(12, .11, lambda: False)
+    for n in range(3, 11):
+        session.tick(12, n / 20, lambda: False, map_open=True)
+    assert session.pose()[0] == pytest.approx((200, 177))
+    # An alignment with a fresh heading must not wipe the known sprint state.
+    session.anchor((180, 180), None, .5, (90, .5))
+    assert session.tick(12, .6, lambda: False, map_open=True)[0] == pytest.approx((184.6, 180))
 
 
 def test_recorded_map_anchor_without_precomputed_component():

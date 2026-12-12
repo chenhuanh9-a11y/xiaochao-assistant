@@ -38,6 +38,15 @@ def test_synthetic_north_and_ambiguous_gold():
     assert read_heading(roi)[0] is None
 
 
+def test_blue_disc_uses_its_own_pointer_with_gold_on_the_other_side():
+    roi = np.full((139, 141, 3), 35, np.uint8)
+    cv2.ellipse(roi, (70, 69), (58, 58), 0, -44, 44, (100, 100, 100), -1)
+    cv2.circle(roi, (70, 69), 19, (245, 155, 45), -1)
+    cv2.circle(roi, (97, 69), 5, (245, 155, 45), -1)
+    cv2.circle(roi, (43, 69), 5, (0, 190, 230), -1)
+    assert read_heading(roi)[0] == pytest.approx(90, abs=3)
+
+
 def sample(group, frame, bounds):
     path = ROOT / "formal" / group / (frame + ".jpg")
     if not path.is_file():
@@ -47,12 +56,13 @@ def sample(group, frame, bounds):
     return crop_roi(image, bounds).copy()
 
 
-def test_fan_without_pointer_requires_disc_and_unambiguous_flanks():
+@pytest.mark.parametrize("color", [(0, 190, 230), (245, 155, 45)])
+def test_fan_without_pointer_requires_disc_and_unambiguous_flanks(color):
     for direction in (0, 45, 90, 180, 270, 357):
         roi = np.full((139, 141, 3), 35, np.uint8)
         cv2.ellipse(roi, (70, 69), (58, 58), direction-90, -44, 44, (100, 100, 100), -1)
         assert read_heading(roi)[0] is None
-        cv2.circle(roi, (70, 69), 19, (0, 190, 230), -1)
+        cv2.circle(roi, (70, 69), 19, color, -1)
         heading, _ = read_heading(roi)
         assert heading is not None and abs((heading-direction+180) % 360-180) < 3
         cv2.ellipse(roi, (70, 69), (58, 58), direction+90, -44, 44, (100, 100, 100), -1)
