@@ -44,6 +44,12 @@ def sheet():
                 playerDisplayBridge=np.eye(3).tolist(), pixels=np.zeros((60,100,4), np.uint8))
 
 
+def opening_source(x, y, ref=None):
+    frame = np.zeros((750, 1334, 3), np.uint8)
+    render = np.array([[1, 0, 754.5-x], [0, 1, 374.5-y], [0, 0, 1]])
+    return np.eye(3), frame, render, ref, None
+
+
 def reference():
     occupied = np.ones((100,100), np.uint8)
     return SharedStructureReference(occupied, occupied, {}, Path("fixture"), unknown_mask=occupied*0)
@@ -64,23 +70,25 @@ class Sampler:
 
 @pytest.mark.parametrize("mode", ["nightmare", "difficult"])
 def test_committed_frame_to_structure_anchor(mode):
+    _, capture, render, _, _ = opening_source(10, 15)
     row = dict(sheet(), frameId="frame", generation=9, cycleId=8, liveAuthorization=True,
-               poseFinalVerified=True, matrix=np.eye(3), mode=mode)
+               poseFinalVerified=True, matrix=render, mode=mode)
     current = dict(row, playerDisplayBridge=[[2,0,4],[0,2,6],[0,0,1]])
-    group = SimpleNamespace(tracking_by_floor={"1":dict(verifiedPlayerAuthorPoint=(10,15),
-        verifiedPlayerSourceFrameGeneration=9, verifiedPlayerSourceCycleId=8)})
     ref = reference()
     runtime = SimpleNamespace(_render=row, _reference_sheet=current, _lock=RLock(),
         _render_capture_context=None, _display_current=lambda r: True,
         _capture_is_current=lambda *a: True, _identity_fields=lambda: dict(identityLocked=True, durableMapId="map"),
         _verify_resource_read_scope=lambda e: None,
         _engine=SimpleNamespace(qt_shared_provider=lambda *a:ref),
-        _remember_proposals={"sheet":dict(frame=np.zeros((100,100,3),np.uint8),fit={},group=group,
-                                        playerStructure=ref)})
+        _player_opening_frame=(3,8,9),
+        _remember_proposals={"sheet":dict(frame=capture,fit={},playerStructure=ref)})
     frame, args = LiveRuntime.player_anchor_source(runtime,"sheet",None)
     xy, structure, _ = resolve_anchor(args,lambda:False)
     assert xy == (24,36) and structure is ref
     assert LiveRuntime.player_anchor_source(runtime,"sheet",frame) is None
+    row.update(frameId="dragged", generation=10)
+    assert LiveRuntime.player_anchor_source(runtime,"sheet",None) is None
+    row.update(frameId="frame", generation=9)
     row["transient"] = True
     assert LiveRuntime.player_anchor_source(runtime,"sheet",None) is None
 
@@ -140,7 +148,8 @@ def aligned_runtime():
     rt = LiveRuntime(engine_factories={}, evidence_kind="live-client-capture",
         capture_provider=SimpleNamespace(generation=2, is_current=lambda ctx, generation: generation == 2))
     rt._engine = SimpleNamespace(qt_shared_provider=lambda *args: None)
-    rt._active = rt._map_open = True
+    rt._active = True
+    rt._observe_map_open("map", {"openIntent": True})
     rt._map_id = rt._durable_map_id = "map"
     rt._gate = SimpleNamespace(confirmed_id="map")
     rt._floor = rt._observed_floor = "1"
@@ -154,12 +163,12 @@ def aligned_runtime():
         global_residual_verified=True)
     grant = rt._core.authorize(rt._core.adjudicate(fit))
     assert rt._core.commit(grant)
+    _, capture, render, _, _ = opening_source(30, 40)
     rt._render = dict(data, token="render", authorizationId=grant.authorization_id,
-        epoch=rt._epoch, cycleId=rt._cycle, generation=1, frameId="frame", matrix=np.eye(3),
+        epoch=rt._epoch, cycleId=rt._cycle, generation=1, frameId="frame", matrix=render,
         poseFinalVerified=True, liveAuthorization=True, requiresMaterialAck=True)
-    rt._group = SimpleNamespace(tracking_by_floor={"1":dict(verifiedPlayerAuthorPoint=(30,40),
-        verifiedPlayerSourceFrameGeneration=1, verifiedPlayerSourceCycleId=rt._cycle)})
-    rt._register_material_proposal(rt._render, None, {}, None, rt._group)
+    rt._group = SimpleNamespace(tracking_by_floor={"1":{}})
+    rt._register_material_proposal(rt._render, capture, {}, None, rt._group)
     return rt
 
 
@@ -199,8 +208,7 @@ def test_material_ack_first_move_reopen_and_clear(gui, aligned_runtime, close_be
         tracker.sync(rt.reference_payload(), 12, False)
         last = tracker.marker.copy()
         assert last and not tracker.timer.isActive()
-        tracker.sync(rt.reference_payload(), 12, False, ("next-frame",
-            ((40,30), np.eye(3), None,None,None,None,None)))
+        tracker.sync(rt.reference_payload(), 12, False, ("next-frame", opening_source(40,30)))
         assert tracker.marker == last
         wait(gui, lambda: tracker.marker.get("u") == .4)
         assert tracker.marker["v"] == .5
@@ -253,7 +261,7 @@ def test_live_tracking_faction_and_disable_retire_player_work_only(gui, aligned_
     generation = runtime._settings_generation
     tracker = PlayerLiveTracker(sampler=Sampler())
     data = sheet()
-    source = ("frame", ((30, 20), np.eye(3), None, None, None, reference(), None))
+    source = ("frame", opening_source(30, 20, reference()))
     try:
         tracker.sync(data, 12, False, source)
         wait(gui, lambda: tracker.ready)
@@ -308,7 +316,8 @@ def test_open_map_anchor_reuses_fit_reference_without_worker_resource_reads(alig
     rt._engine.qt_resource_read_scope = read_scope
     rt._engine.qt_shared_provider = provider
     layer = rt._display_layer(rt._engine, "map", "1", "shared-structure")
-    rt._register_material_proposal(rt._render, None, {}, None, rt._group, player_structure=layer["playerStructure"])
+    rt._register_material_proposal(rt._render, rt._remember_proposals["render"]["frame"],
+        {}, None, rt._group, player_structure=layer["playerStructure"])
     assert rt.acknowledge_render_material("render")["success"]
     tracker = PlayerLiveTracker(sampler=Sampler())
     try:
@@ -322,26 +331,27 @@ def test_open_map_anchor_reuses_fit_reference_without_worker_resource_reads(alig
         tracker.shutdown()
 
 
-@pytest.mark.parametrize("color", [(0, 195, 240), (240, 150, 40)])
-def test_viewport_player_beats_door_and_teammate(color):
+@pytest.mark.parametrize("color", [None, (0, 195, 240), (240, 150, 40), (15, 230, 15), (220, 20, 210)])
+def test_only_opening_focus_matters_even_without_a_disc(color):
     import cv2
     frame = np.zeros((1417, 2560, 3), np.uint8)
-    component = dict(bounds=(1100, 250, 2200, 1040), center=(1728, 664))
-    args = (None, np.eye(3), frame, component, np.eye(3), None, None)
+    args = (np.eye(3), frame, np.eye(3), None, None)
     cv2.rectangle(frame, (1634, 596), (1638, 601), (0, 195, 240), -1)
     cv2.circle(frame, (1700, 650), 8, (0, 195, 240), -1)
-    assert resolve_anchor(args, lambda: False) is None
-    cv2.circle(frame, (170, 225), 20, color, -1)
-    cv2.circle(frame, (1465, 712), 7, color, -1)
-    assert resolve_anchor(args, lambda: False)[0] == pytest.approx((1465, 712), abs=1)
-    if color[0]:
-        # While the map stays open the local blue player can leave its focus.
-        cv2.circle(frame, (1465, 712), 7, (0, 195, 240), -1)
-        assert resolve_anchor(args, lambda: False) is None
+    if color:
+        cv2.circle(frame, (170, 225), 20, color, -1)
         cv2.circle(frame, (1400, 705), 15, color, -1)
-        assert resolve_anchor(args, lambda: False)[0] == pytest.approx((1400, 705), abs=1)
-        cv2.circle(frame, (1510, 705), 15, color, -1)
-        assert resolve_anchor(args, lambda: False) is None
+    assert resolve_anchor(args, lambda: False)[0] == pytest.approx((1465, 708), abs=1)
+
+
+def test_map_refresh_cannot_reset_motion_to_opening_center(aligned_runtime):
+    rt = aligned_runtime
+    assert rt.acknowledge_render_material("render")["success"]
+    assert rt.player_anchor_source("sheet", None)
+    rt._render.update(frameId="panned", generation=2)
+    assert rt.player_anchor_source("sheet", "frame") is None
+    rt.invalidate("map-closed")
+    assert rt.player_anchor_source("sheet", "frame") is None
 
 
 def test_open_map_keeps_gait_and_motion_since_delayed_capture():
@@ -383,13 +393,31 @@ def test_opening_during_one_unreadable_sprint_sample_keeps_run():
     assert session.tick(12, .6, lambda: False, map_open=True)[0] == pytest.approx((184.6, 180))
 
 
+def test_delayed_center_replays_input_not_previous_corridor_correction():
+    mask = np.zeros((400, 400), np.uint8)
+    mask[40:300, 100:160] = 1
+    mask[240:300, 160:350] = 1
+    ref = SharedStructureReference(mask, mask, {"sourceKind": "game-rendered-shared-structure",
+        "roles": {"clean": "shared_mask", "validation": "shared_mask"},
+        "canvas": {"cellPixels": 60}}, Path("rendered"))
+    sampler = Sampler()
+    sampler.held = {"D"}
+    session = TrackingSession(PlayerContext("nightmare", "map", "1", "res", 3), sampler)
+    session.anchor((158, 196), ref, 0)
+    for n in range(11):
+        session.tick(12, n/20, lambda: False, map_open=True)
+    assert session.pose()[0][1] >= 240
+    xy, _ = session.anchor((158, 260), ref, .5, (0, 0))
+    assert xy == pytest.approx((170.5, 260))
+
+
 def test_recorded_map_anchor_without_precomputed_component():
     import cv2
     path = ROOT / "experiments/dead_reckoning_calibration/formal/hall_off/00_map0.jpg"
     if not path.is_file():
         pytest.skip("phase-one map capture unavailable")
     frame = cv2.imread(str(path))
-    point, _, _ = resolve_anchor((None, np.eye(3), frame, None, np.eye(3), None, None), lambda:False)
+    point, _, _ = resolve_anchor((np.eye(3), frame, np.eye(3), None, None), lambda:False)
     # Independent phase-one hall_analysis.player measurement of the yellow disc.
     assert point == pytest.approx((754.23,374.65), abs=1)
 
@@ -400,7 +428,7 @@ def test_initial_heading_from_timestamped_map_hud():
     if not path.is_file():
         pytest.skip("phase-one map capture unavailable")
     frame = cv2.imread(str(path))
-    point, ref, sample = resolve_anchor(((50,50), np.eye(3), frame, None, None, None, 5), lambda:False)
+    point, ref, sample = resolve_anchor((np.eye(3), frame, np.eye(3), None, 5), lambda:False)
     s = TrackingSession(PlayerContext("difficult","map","1","res",3), Sampler())
     assert s.anchor(point, ref, 5.1, sample)[1] == pytest.approx(115, abs=3)
     assert s.anchor(point, ref, 5.5, sample)[1] is None
@@ -514,7 +542,7 @@ def test_owner_reprojection_lifetime_and_qml_image_geometry(gui, tmp_path):
     tracker = PlayerLiveTracker(sampler=Sampler())
     tracker.sampler.held = set()
     data = sheet()
-    source = ("frame", ((30,20), np.eye(3), None,None,None,reference(),None))
+    source = ("frame", opening_source(30, 20, reference()))
     try:
         tracker.sync(data,12,False,source)
         wait(gui,lambda:tracker.ready)

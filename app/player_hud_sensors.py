@@ -160,47 +160,6 @@ def _disc_color(hsv):
     return None
 
 
-def map_player_point(frame, bounds):
-    """Find the local disc near the map viewport focus, independent of layout extents."""
-    h, w = frame.shape[:2]
-    # The left HUD offsets the focus. Measured centres: 754/1334 and 1465/2560.
-    focus = np.array([.569*w, .5*h])
-    icon = _canonical(crop_roi(frame, HEADING_ROI), (141, 139))
-    color = _disc_color(cv2.cvtColor(icon, cv2.COLOR_BGR2HSV)) if icon is not None else None
-    # A running player can leave the opening focus. Only expand the search
-    # when the local HUD identifies which teammate to follow.
-    reach = (.075 if color else .018) * h
-    margin = round(reach + .022*h)
-    x0, y0, x1, y1 = map(int, bounds)
-    x0, y0 = max(0, x0, round(focus[0])-margin), max(0, y0, round(focus[1])-margin)
-    x1, y1 = min(w, x1, round(focus[0])+margin), min(h, y1, round(focus[1])+margin)
-    if x0 >= x1 or y0 >= y1:
-        return None
-    hsv = cv2.cvtColor(frame[y0:y1, x0:x1], cv2.COLOR_BGR2HSV)
-    candidates = []
-    for name, limits in _PLAYER_COLORS.items():
-        if color and name != color:
-            continue
-        mask = cv2.inRange(hsv, *limits)
-        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        for contour in contours:
-            x, y, a, b = cv2.boundingRect(contour)
-            if not (.007*h <= min(a, b) and max(a, b) <= min(.04*h, 1.6*min(a, b))):
-                continue
-            # Fill the slot digit, then exclude the attached pointer from the centre.
-            disc = np.zeros((b+2, a+2), np.uint8)
-            cv2.drawContours(disc, [contour], 0, 255, cv2.FILLED, offset=(1-x, 1-y))
-            distance = cv2.distanceTransform(disc, cv2.DIST_L2, 5)
-            radius = distance.max()
-            if radius < .39*min(a, b) or cv2.countNonZero(mask[y:y+b, x:x+a]) < .4*a*b:
-                continue
-            yy, xx = np.nonzero(distance >= radius - .65)
-            point = np.array([x0+x-1+xx.mean(), y0+y-1+yy.mean()], dtype=np.float32)
-            if np.linalg.norm(point-focus) <= reach:
-                candidates.append(point)
-    return candidates[0] if len(candidates) == 1 else None
-
-
 def _center_heading_icon(image):
     # The pointer is only a few pixels outside the disc. Even a small HUD
     # offset can make the annulus measure the disc edge instead of the pointer.

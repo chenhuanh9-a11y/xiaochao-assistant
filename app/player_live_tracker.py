@@ -17,13 +17,11 @@ if __package__:
     from . import player_hud_sensors as hud, player_motion_sensors as sensors
     from .player_dead_reckoning import EncumbranceState, MotionObservation, PlayerContext, PlayerDeadReckoning, ReckoningConfig, SkillState
     from .player_skill_inputs import SkillInputs, TrackingOptions
-    from .player_structure_collision import clip_motion
 else:
     import player_hud_sensors as hud
     import player_motion_sensors as sensors
     from player_dead_reckoning import EncumbranceState, MotionObservation, PlayerContext, PlayerDeadReckoning, ReckoningConfig, SkillState
     from player_skill_inputs import SkillInputs, TrackingOptions
-    from player_structure_collision import clip_motion
 
 
 HUD_SAMPLE_INTERVAL = .1
@@ -55,25 +53,27 @@ def project_marker(pose, display_to_structure, width, height):
     return out
 
 
+def opening_map_focus(width, height):
+    """Client-space centre of the map viewport, offset by the left HUD.
+
+    The right edge to focus spans 579.5 px at 750 high. Bound the normalized
+    offset to the measured 1334x750 and 2560x1417 layouts on other aspects.
+    """
+    x = width - height * (579.5 / 750)
+    return min(max(x, width * 754.5/1334), width * 1465.5/2560), (height-1)/2
+
+
 def resolve_anchor(source, cancelled):
     """Worker only. Use the frame and structure retained by the verified fit."""
     if cancelled():
         return None
-    display_point, bridge, frame, component, render, reference, frame_time = source
-    if display_point is None:
-        from round_layer_group_commit import map_anchor_focus_point
-        if not component or not component.get("bounds"):
-            from nightmare_candidate import visible_map_component
-            found = visible_map_component(frame)
-            if found is None:
-                return None
-            component = dict(found[2], bounds=found[1])
-        marker, detected = map_anchor_focus_point(frame, component, return_detection=True)
-        if not detected:
-            return None
-        display_point = _point(np.linalg.inv(render), marker)
+    bridge, frame, render, reference, frame_time = source
+    if frame is None or min(frame.shape[:2]) <= 0:
+        return None
+    focus = opening_map_focus(frame.shape[1], frame.shape[0])
+    display_point = _point(np.linalg.inv(render), focus)
     heading = None
-    if frame is not None and frame_time is not None:
+    if frame_time is not None:
         heading, _ = hud.read_heading(hud.crop_roi(frame, hud.HEADING_ROI))
     return _point(bridge, display_point), reference, (heading, frame_time)
 
@@ -230,17 +230,17 @@ class TrackingSession:
             heading = degrees(atan2(tip[0]-p[0], p[1]-tip[1]))
         return p, heading
 
-    def _forward_fix(self, point, reference, observed_at, now):
+    def _forward_fix(self, point, observed_at, now):
         # Replay only motion *after* this capture. Preserve corners, including
         # a partial tick when capture falls between two samples.
         self.engine.advance(self.token, now)
-        self.history.append((now, self.engine.position))
+        self.history.append((now, self.engine.input_displacement))
         prev_t, prev = self.history[0]
         for t, xy in list(self.history)[1:]:
             if t > observed_at and t > prev_t:
                 fraction = min(1., (t-observed_at)/(t-prev_t))
                 delta = tuple((b-a)*fraction for a, b in zip(prev, xy))
-                point = clip_motion(reference, point, delta).position
+                point = self.engine.project_motion(point, delta).position
             prev_t, prev = t, xy
         return point
 
@@ -261,13 +261,13 @@ class TrackingSession:
         if continuous:
             if not self.history[0][0] <= observed_at <= now:
                 return None
-            native_point = self._forward_fix(native_point, reference, observed_at, now)
+            native_point = self._forward_fix(native_point, observed_at, now)
         if not self.engine.reanchor_from_big_map(self.token, now, native_point, continuous=continuous):
             return None
         if not continuous:
             self.reset_inputs()
         self.history.clear()
-        self.history.append((now, self.engine.position))
+        self.history.append((now, self.engine.input_displacement))
         if (heading is not None and observed_at is not None and observed_at >= self.heading_time
                 and 0 <= now - observed_at < HEADING_HOLD_SECONDS):
             self.last_heading, self.heading_time = heading, observed_at
@@ -365,7 +365,7 @@ class TrackingSession:
         if "SPACE" in changes:
             self.engine.key_event(self.token, now, "SPACE", "SPACE" in keys)
         self.engine.advance(self.token, now)
-        self.history.append((now, self.engine.position))
+        self.history.append((now, self.engine.input_displacement))
         return self.pose()
 
 
@@ -472,7 +472,7 @@ class PlayerLiveTracker(QObject):
             self._set_status("resolving-anchor")
             cancel, session = self.anchor_cancel, self.session
             def work():
-                pose, reason = None, "map-marker-undetected"
+                pose, reason = None, "opening-frame-unavailable"
                 try:
                     anchor = None if cancel.is_set() else resolve_anchor(args, cancel.is_set)
                     if anchor is not None and not cancel.is_set():

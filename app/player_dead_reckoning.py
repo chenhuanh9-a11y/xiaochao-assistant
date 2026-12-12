@@ -553,6 +553,15 @@ class PlayerDeadReckoning:
         distance = speed * (HALL_WIDTHS_PER_CLIENT_UNIT*dt + offset/_GROUND_SPEED["survivor"][sprint])
         self._move(direction[0]*distance, direction[1]*distance)
 
+    @property
+    def input_displacement(self):
+        """Native displacement since the fix, excluding corrections tied to the old position."""
+        scale = self.structure_units_per_hall_width or 0.
+        return self._hall_vector[0] * scale, self._hall_vector[1] * scale
+
+    def project_motion(self, start, delta):
+        return clip_motion(self._reference, start, delta)
+
     def _move(self, dx, dy):
         hx, hy = self._hall_vector
         self._hall_vector = (hx + dx, hy + dy)
@@ -560,7 +569,7 @@ class PlayerDeadReckoning:
         if scale is not None:
             delta = (dx * scale, dy * scale)
             target = tuple(p+d for p, d in zip(self.position, delta))
-            result = clip_motion(self._reference, self.position, delta)
+            result = self.project_motion(self.position, delta)
             if result.collided:
                 self._shift_edge = None
             self.position = result.position

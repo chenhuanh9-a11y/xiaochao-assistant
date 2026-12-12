@@ -519,6 +519,65 @@ def test_resource_grid_locks_physical_scale_across_bad_alignment(metadata, ratio
     assert e.scale_locked and e.structure_units_per_hall_width == initial
 
 
+def rendered_hall():
+    footprint = np.zeros((400, 400), np.uint8)
+    footprint[60:300, 170:230] = 1
+    footprint[60:300, 240:300] = 1  # parallel, disconnected lane
+    footprint[240:300, 80:170] = 1
+    return SharedStructureReference(footprint, footprint, {
+        "sourceKind": "game-rendered-shared-structure",
+        "roles": {"clean": "shared_mask", "validation": "shared_mask"},
+        "canvas": {"cellPixels": 60}}, Path("rendered"))
+
+
+def test_rendered_floor_guides_drift_without_claiming_known_walls():
+    ref = rendered_hall()
+    engine = PlayerDeadReckoning()
+    token = engine.bind_context(CONTEXT, ref)
+    engine.reanchor_from_big_map(token, 0, (225, 190))
+    engine.observe(token, 0, replace(NORTH, heading_deg=45))
+    engine.key_event(token, 0, "W", True)
+    for n in range(1, 61):
+        engine.advance(token, n/30)
+    x, y = engine.position
+    assert 220 <= x < 229.5 and y == pytest.approx(190 - 50/2**.5)
+    assert engine.wall_collision_unknown
+    engine.update_heading(token, 2, 270)
+    engine.advance(token, 2.5)
+    assert engine.position[0] == pytest.approx(x - 12.5)
+
+
+def test_structure_turn_at_connected_opening():
+    engine = PlayerDeadReckoning()
+    token = engine.bind_context(CONTEXT, rendered_hall())
+    engine.reanchor_from_big_map(token, 0, (172, 234))
+    engine.observe(token, 0, replace(NORTH, heading_deg=270))
+    engine.key_event(token, 0, "W", True)
+    for n in range(1, 61):
+        engine.advance(token, n/30)
+    x, y = engine.position
+    assert 120 <= x < 135 and 240 <= y < 255
+    assert engine.wall_collision_unknown
+
+
+def test_early_turn_keeps_forward_progress_at_the_only_connected_exit():
+    # B1 replay: turn east 44 pixels before a 60-pixel corridor.
+    ref = rendered_hall()
+    ref.clean_mask.fill(0)
+    ref.clean_mask[40:300, 100:160] = 1
+    ref.clean_mask[240:300, 160:350] = 1
+    x, y = clip_motion(ref, (158, 196), (100, -2)).position
+    assert x == pytest.approx(258)
+    assert 240 <= y < 300
+    ref.clean_mask[100:160, 160:350] = 1
+    x, y = clip_motion(ref, (158, 196), (100, 0)).position
+    assert x < 160 and y == 196  # two plausible exits
+    ref.clean_mask[100:160, 160:350] = 0
+    ref.clean_mask[220, :] = 0
+    x, y = clip_motion(ref, (158, 196), (100, 0)).position
+    assert x < 160 and y == 196  # no continuous connection
+
+
 def test_exact_air_distance_and_diagonal_input():
     engine, token = anchored(cell_px=60)
     for key in ("W","SHIFT","SPACE"):

@@ -6,7 +6,7 @@ reference-to-canvas bridge before invoking this module.
 """
 
 from dataclasses import dataclass
-from math import floor, inf, isfinite
+from math import ceil, floor, inf, isfinite
 
 
 @dataclass(frozen=True)
@@ -74,6 +74,70 @@ def _first_contact(reference, start, delta, has_mask):
     return limit, normals, False
 
 
+def _inside(mask, x, y):
+    ix, iy = floor(x + .5), floor(y + .5)
+    return 0 <= iy < mask.shape[0] and 0 <= ix < mask.shape[1] and bool(mask[iy, ix])
+
+
+def _nearby_turn(mask, x, y, dx, dy, cell):
+    """An early/late turn may just miss a connected side passage."""
+    if abs(dy) > abs(dx):
+        point = _nearby_turn(mask.T, y, x, dy, dx, cell)
+        return point[::-1] if point else None
+    if not dx or abs(dy) > .5 * abs(dx) or _inside(mask, x+dx, y):
+        return None
+    # Only follow contiguous pixels along the current edge. A nearby parallel
+    # hall across a gap is never a candidate. Opposite choices are ambiguous.
+    reach, depth, width = round(.8*cell), round(cell/2), max(2, round(cell/4))
+    ix, iy = floor(x+.5), floor(y+.5)
+    if dx < 0:
+        mask, ix = mask[:, ::-1], mask.shape[1]-1-ix
+    if ix+depth >= mask.shape[1]:
+        return None
+    result = None
+    for side in (-1, 1):
+        rows = mask[iy::side][:reach+width, ix:ix+depth+1]
+        clear = rows.all(axis=1)
+        streak = 0
+        for offset, open_row in enumerate(clear):
+            if not rows[offset, 0]:
+                break
+            streak = streak+1 if open_row else 0
+            if streak == width:
+                if result is not None:
+                    return None
+                result = (x+dx, iy + side*(offset-width//2))
+                break
+    return result
+
+
+def _guide_footprint(mask, start, delta, cell):
+    """Keep a prediction on its connected floor outline. This is no wall proof."""
+    x, y = start
+    if not _inside(mask, x, y):
+        # Do not snap an uncertain opening fix to an arbitrary nearby room.
+        return x + delta[0], y + delta[1]
+    steps = max(1, ceil(max(map(abs, delta))))
+    dx, dy = delta[0] / steps, delta[1] / steps
+    for _ in range(steps):
+        next_x, next_y = x+dx, y+dy
+        along_x = _inside(mask, next_x, y)
+        along_y = _inside(mask, x, next_y)
+        if (along_x or along_y) and _inside(mask, next_x, next_y):
+            x, y = next_x, next_y
+            continue
+        turn = _nearby_turn(mask, x, y, dx, dy, cell)
+        if turn is not None:
+            x, y = turn
+        elif along_x and (not along_y or abs(dx) >= abs(dy)):
+            x = next_x
+        elif along_y:
+            y = next_y
+        else:
+            break
+    return x, y
+
+
 def clip_motion(reference, start_xy, delta_xy) -> MotionClip:
     """Clip mapped boundaries. Without coverage, return the unverified prediction."""
     start = tuple(map(float, start_xy))
@@ -86,6 +150,13 @@ def clip_motion(reference, start_xy, delta_xy) -> MotionClip:
         initial = _cell(reference, *(floor(p + 0.5) for p in start))
         if not initial:
             return MotionClip(start, initial is None, initial is False)
+    elif (reference is not None and not reference.native_wall_segments
+          and reference.metadata.get("sourceKind") == "game-rendered-shared-structure"
+          and (reference.metadata.get("roles") or {}).get("clean") == "shared_mask"
+          and reference.clean_mask is not None and reference.clean_mask.ndim == 2):
+        cell = reference.cell_pixels
+        if cell and cell >= 3:
+            return MotionClip(_guide_footprint(reference.clean_mask, start, delta, cell), True, False)
     collided = False
     for _ in range(2):  # at most two distinct normal axes in this representation
         t, normals, unknown = _first_contact(reference, start, delta, has_mask)
