@@ -339,6 +339,63 @@ def test_view_loss_expires_direction_and_reacquires_after_turn():
     assert session.tick(12, .45, lambda: False)[1] == 90
 
 
+@pytest.mark.parametrize("mode", ["difficult", "nightmare"])
+def test_running_quarter_turn_uses_intermediate_headings_across_north(mode):
+    from player_dead_reckoning import ReckoningConfig
+
+    class TurningSampler(Sampler):
+        sprint = True
+        full = narrow = 0
+
+        def capture_heading(self, hwnd, cancelled):
+            self.narrow += 1
+            return self.angle
+
+        def capture(self, hwnd, cancelled):
+            self.full += 1
+            return self.angle, *super().capture(hwnd, cancelled)[1:]
+
+    sampler = TurningSampler()
+    session = TrackingSession(PlayerContext(mode, "map", "1", "res", 3), sampler,
+                              ReckoningConfig(cell_px=60))
+    session.anchor((200, 200), None, 0)
+    for i in range(61):
+        sampler.angle = (-45 + 90 * i / 60) % 360
+        xy, heading = session.tick(12, i / 60, lambda: False)
+    # Exact integral of a unit-speed circular arc, scaled by sprint speed.
+    target = (200, 200 - 46 * 2 * np.sqrt(2) / np.pi)
+    assert np.linalg.norm(np.subtract(xy, target)) < 1.25
+    assert abs(heading - 45) <= 1.5
+    assert sampler.full <= 11 and sampler.narrow > 10
+    sampler.held = set()
+    count = sampler.narrow
+    for i in range(61, 75):
+        session.tick(12, i / 60, lambda: False)
+    assert sampler.narrow == count
+
+
+def test_poll_turn_with_shift_uses_new_gait_once_confirmed():
+    from player_dead_reckoning import ReckoningConfig
+
+    sampler = Sampler()
+    sampler.sprint = False
+    session = TrackingSession(PlayerContext("difficult", "map", "1", "res", 3), sampler,
+                              ReckoningConfig(cell_px=60))
+    session.anchor((200, 200), None, 0)
+    session.tick(12, 0, lambda: False)
+    sampler.held = {"D", "SHIFT"}
+    session.tick(12, .08, lambda: False)
+    sampler.sprint = True
+    xy, _ = session.tick(12, .12, lambda: False)
+    assert xy == pytest.approx((200 + 46*.04, 200 - 25*.08))
+    sampler.held = set()
+    session.tick(12, .18, lambda: False)
+    sampler.focused = False
+    assert session.tick(12, .2, lambda: False) is None
+    sampler.focused = True
+    assert session.tick(12, .4, lambda: False)[0] == pytest.approx((200 + 46*.1, 200 - 25*.08))
+
+
 def test_space_native_poll_and_simultaneous_takeoff(monkeypatch):
     import ctypes
     native = SimpleNamespace(GetAsyncKeyState=lambda vk: 0x8000 if vk in (32,87) else 0)

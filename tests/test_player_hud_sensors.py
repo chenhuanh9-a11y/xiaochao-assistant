@@ -116,6 +116,32 @@ def test_shifted_real_icon_keeps_its_direction():
         assert abs((heading - target + 180) % 360 - 180) <= 6
 
 
+@pytest.mark.parametrize("leg,frames", [("00", 3), ("02", 6), ("04", 9)])
+def test_straight_hall_heading_matches_measured_displacement(leg, frames):
+    # Fixed wall landmarks put these three straight walks within 0.11° of north.
+    angles = []
+    for index in range(frames):
+        roi = sample("hall_off", f"{leg}_moving0_{index:03}", HEADING_ROI)
+        angle, _ = read_heading(roi)
+        assert angle is not None
+        angles.append((angle + 180) % 360 - 180)
+    assert abs(np.mean(angles)) < 1
+
+
+def test_clear_pointer_against_bright_scenery():
+    for index in range(5):
+        roi = sample("hall_aroma", f"04_moving0_{index:03}", HEADING_ROI)
+        angle, _ = read_heading(roi)
+        assert angle is not None and abs((angle + 180) % 360 - 180) < 3
+
+
+def test_disc_and_unrelated_gold_blob_are_not_a_pointer():
+    roi = np.full((139, 141, 3), 100, np.uint8)
+    cv2.circle(roi, (70, 69), 19, (0, 190, 230), -1)
+    cv2.circle(roi, (70, 42), 6, (0, 190, 230), -1)
+    assert read_heading(roi)[0] is None
+
+
 def test_real_aroma_holdout_and_latency():
     path = ROOT / "calibration_params.json"
     if not path.is_file():

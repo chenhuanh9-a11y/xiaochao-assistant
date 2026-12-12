@@ -23,7 +23,8 @@ else:
     from player_skill_inputs import SkillInputs, TrackingOptions
 
 
-HEADING_SAMPLE_INTERVAL = .1
+HUD_SAMPLE_INTERVAL = .1
+MOVING_HEADING_INTERVAL = .03
 HEADING_HOLD_SECONDS = .18
 
 
@@ -88,9 +89,14 @@ class NativeSampler:
                                     ("E",69), ("F",70), ("LMB",1), ("RMB",2))
                 if ctypes.windll.user32.GetAsyncKeyState(vk) & 0x8000}
 
+    def capture_heading(self, hwnd, cancelled):
+        from client_region_capture import client_capture_context
+        ctx = client_capture_context(hwnd)
+        box = tuple(round(n*s) for n, s in zip(hud.HEADING_ROI, ctx.full_client_size * 2))
+        return hud.read_heading(self._regions(hwnd, ctx, (box,), cancelled)[0])[0]
+
     def capture(self, hwnd, cancelled=lambda: False, *, extra_rois=()):
-        from client_region_capture import (CaptureContextChanged, client_capture_context,
-                                           capture_client_region, capture_screen_regions)
+        from client_region_capture import client_capture_context
         ctx = client_capture_context(hwnd)
         w, h = ctx.full_client_size
         def rect(bounds):
@@ -102,6 +108,27 @@ class NativeSampler:
                     max(arc_box[2], bag_box[2]), max(arc_box[3], bag_box[3]))
         boxes = (flow_box, rect(hud.AROMA_BAR_ROI), body_box,
                  rect(hud.SPRINT_ICON_ROI)) + tuple(rect(roi) for roi in extra_rois)
+        frames = self._regions(hwnd, ctx, boxes, cancelled)
+        flow, bar, body, icon = frames[:4]
+        def body_crop(box):
+            left, top = body_box[:2]
+            x0, y0, x1, y1 = box
+            return body[y0-top:y1-top, x0-left:x1-left]
+        arc = body_crop(arc_box)
+        load, _ = hud.read_encumbrance_icon(body_crop(bag_box))
+        l,t,r,b = rect(hud.HEADING_ROI)
+        x,y = flow_box[:2]
+        heading = hud.read_heading(flow[t-y:b-y,l-x:r-x])[0]
+        stamina = (sensors.analyze_stamina_roi(arc) if arc.max() > 4
+                   else sensors.StaminaObservation(sensors.StaminaState.UNKNOWN))
+        image = cv2.resize(flow, (230,221)) if flow.max() > 4 else None
+        result = heading, hud.read_aroma(bar), (stamina, load), image, hud.read_sprint_icon(icon)[0]
+        return (*result, frames[4:]) if extra_rois else result
+
+    def _regions(self, hwnd, ctx, boxes, cancelled):
+        from client_region_capture import (CaptureContextChanged, client_capture_context,
+                                           capture_client_region, capture_screen_regions)
+
         def check_context():
             if cancelled() or not self.foreground(hwnd) or client_capture_context(hwnd) != ctx:
                 raise CaptureContextChanged("HUD capture context changed")
@@ -126,21 +153,7 @@ class NativeSampler:
             frames = capture_screen_regions(ctx, boxes, cancelled=cancelled)
         check_context()
         self.prefer_screen_dc = used_screen
-        flow, bar, body, icon = frames[:4]
-        def body_crop(box):
-            left, top = body_box[:2]
-            x0, y0, x1, y1 = box
-            return body[y0-top:y1-top, x0-left:x1-left]
-        arc = body_crop(arc_box)
-        load, _ = hud.read_encumbrance_icon(body_crop(bag_box))
-        l,t,r,b = rect(hud.HEADING_ROI)
-        x,y = flow_box[:2]
-        heading = hud.read_heading(flow[t-y:b-y,l-x:r-x])[0]
-        stamina = (sensors.analyze_stamina_roi(arc) if arc.max() > 4
-                   else sensors.StaminaObservation(sensors.StaminaState.UNKNOWN))
-        image = cv2.resize(flow, (230,221)) if flow.max() > 4 else None
-        result = heading, hud.read_aroma(bar), (stamina, load), image, hud.read_sprint_icon(icon)[0]
-        return (*result, frames[4:]) if extra_rois else result
+        return frames
 
 
 class LoadDebouncer:
@@ -183,6 +196,7 @@ class TrackingSession:
             self.engine.suspend(self.token, lost_observation=lost)
         self.keys = set()
         self.next_capture = 0
+        self.next_heading = 0
         self.last_heading = None
         self.heading_time = float("-inf")
         self.previous = None
@@ -239,6 +253,8 @@ class TrackingSession:
             self.wait_space_release = "SPACE" in keys
             keys = keys - {"SPACE"}
         capture = now >= self.next_capture or self.actions.confirmation_due(now)
+        moving = ("W" in keys) != ("S" in keys) or ("A" in keys) != ("D" in keys)
+        narrow = not capture and moving and now >= self.next_heading and hasattr(self.sampler, "capture_heading")
         extras, active = (), None
         if capture:
             rois = self.actions.rois
@@ -247,18 +263,28 @@ class TrackingSession:
             else:
                 heading, aroma, raw, image, sprint = self.sampler.capture(hwnd, cancelled)
             active = aroma[0]
+        elif narrow:
+            heading = self.sampler.capture_heading(hwnd, cancelled)
         if cancelled():
             return None
         if not self.sampler.foreground(hwnd):
             self.reset_inputs(True)
             return None
         if self.last_heading is not None and now >= self.heading_time + HEADING_HOLD_SECONDS:
-            self.engine.expire_heading(self.token, self.heading_time + HEADING_HOLD_SECONDS)
+            self.engine.update_heading(self.token, self.heading_time + HEADING_HOLD_SECONDS, None)
             self.last_heading = None
         changes = self.keys ^ keys
-        for key in changes & {"W", "A", "S", "D", "SHIFT"}:
+        # Finish the previous chord before starting a new one. In particular
+        # a released direction must not cancel a simultaneous new Shift edge.
+        for key in sorted(changes & {"W", "A", "S", "D", "SHIFT"}, key=keys.__contains__):
             self.engine.key_event(self.token, now, key, key in keys)
         self.keys = keys
+        if capture or narrow:
+            self.next_heading = now + MOVING_HEADING_INTERVAL
+            if heading is not None:
+                self.last_heading, self.heading_time = heading, now
+                if narrow:
+                    self.engine.update_heading(self.token, now, heading)
         if capture:
             raw_stamina, raw_load = raw
             stamina = self.stamina.update(raw_stamina)
@@ -272,22 +298,16 @@ class TrackingSession:
                 old, angle, then, old_keys = self.previous
                 stable = (heading is not None and angle is not None
                           and abs((heading-angle+180)%360-180) < 3 and now-then < 0.35)
-                movement = bool(("W" in keys) != ("S" in keys) or ("A" in keys) != ("D" in keys))
-                result = self.contact.update(old, image, now-then, movement_input=movement and keys==old_keys,
+                result = self.contact.update(old, image, now-then, movement_input=moving and keys==old_keys,
                                              view_stable=stable)
                 if result.state != sensors.ContactState.UNKNOWN:
                     blocked = result.state == sensors.ContactState.WALL
             if image is not None:
                 self.previous = image, heading, now, keys
-            # Only measured headings establish view stability for optical flow.
-            if heading is not None:
-                self.last_heading, self.heading_time = heading, now
-            elif now - self.heading_time < HEADING_HOLD_SECONDS:
-                heading = self.last_heading
-            self.next_capture = now + HEADING_SAMPLE_INTERVAL
+            self.next_capture = now + HUD_SAMPLE_INTERVAL
             exhausted = None if stamina == sensors.StaminaState.UNKNOWN else stamina == sensors.StaminaState.NEAR_EMPTY
             self.engine.observe(self.token, now, MotionObservation(
-                heading, exhausted, aroma[0], aroma[1], blocked, sprint_active=sprint,
+                self.last_heading, exhausted, aroma[0], aroma[1], blocked, sprint_active=sprint,
                 encumbrance=EncumbranceState(category=load, upgrade_level=self.options.upgrade_level),
                 skill_state=SkillState(treasure_route=self.options.role == "sage" and self.options.treasure_route)))
         self.actions.update(self.engine, self.token, now, keys, sampled=capture, extras=extras, aroma=active)

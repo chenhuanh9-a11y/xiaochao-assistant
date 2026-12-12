@@ -68,10 +68,11 @@ def encumbrance_multiplier(state: EncumbranceState) -> float:
 
 
 _GROUND_SPEED = {"survivor": (25.0, 46.0), "hunter": (27.5, 50.6)}
-# PC client 2.105.3147964. Horizontal and vertical physics use client units.
+# PC client 2.106.3165315. Horizontal and vertical physics use client units.
 _AIR_INPUT = 25.0
 _AIR_ADDITION = min(_AIR_INPUT, 15.0)
 _AIR_DRAG = 60.0
+_REVERSE_COSINE = -sqrt(.5)  # 135 degrees from the takeoff direction.
 _JUMP_SPEED, _RISE_DECEL, _FALL_ACCEL, _TERMINAL = 75.0, 170.0, 260.0, 100.0
 _APEX_TIME = _JUMP_SPEED / _RISE_DECEL
 _APEX_HEIGHT = _JUMP_SPEED * _APEX_TIME / 2
@@ -149,6 +150,9 @@ _WALK_OFFSET = 0.0258703559
 _RUN_OFFSET = 0.02177865
 _TAP_DURATION = 1.0119 / 10
 _TAP_OFFSET = 0.45784456 / 10 - 25 * HALL_WIDTHS_PER_CLIENT_UNIT * _TAP_DURATION
+# Allow one observation at the slowest recorded HUD cadence (3 Hz + jitter).
+# Live loss of heading, input or focus ends the window sooner.
+_GAIT_CONFIRM_SECONDS = .4
 
 
 def aroma_multiplier(active: bool | None, stacks: int | None, faction="survivor", aroma_potency=1.0) -> float | None:
@@ -215,9 +219,11 @@ class PlayerDeadReckoning:
         self._pickup_until = self._hit_until = self._next_hit = self._dash_until = float("-inf")
 
     def _land(self):
+        self._shift_edge = None
+        self._stop_delta = None
         self.air_time = None
         self.z = self.vertical_speed = 0.0
-        self._air_velocity = (0.0, 0.0)
+        self._air_speed = 0.
         self._takeoff_direction = (0.0, 0.0)
 
     def bind_context(
@@ -259,27 +265,39 @@ class PlayerDeadReckoning:
         if key not in ("W", "A", "S", "D", "SHIFT", "SPACE") or not self.advance(binding, timestamp):
             return False
         if down:
+            if (key == "SHIFT" and key not in self._keys and self.scale_locked
+                    and self.air_time is None and self._forced is None
+                    and self._hud.sprint_active is not None and not self._blocked):
+                self._shift_edge = timestamp, self._hud.sprint_active, self._hall_vector
             if (key == "SPACE" and key not in self._keys and self.position is not None
                     and self.air_time is None and self._forced is None):
                 direction = self._direction(*self._input_vector())
                 speed = self.ground_speed()
+                self._shift_edge = None
+                self._stop_delta = None
+                self._hold_s = 0.
                 self.air_time = 0.0
                 self.vertical_speed = _JUMP_SPEED
                 if direction is None:
                     self._calibratable = False
                 elif not self._blocked:
                     self._takeoff_direction = direction
-                    self._air_velocity = tuple(v * speed for v in direction)
+                    self._air_speed = speed if any(direction) else 0.
             self._keys.add(key)
         else:
             self._keys.discard(key)
+            if key in ("W", "A", "S", "D", "SHIFT"):
+                self._shift_edge = None
         if self._input_vector() == (0, 0):
             self._hold_s = 0.0
+            if self._keys & {"W", "A", "S", "D"}:
+                self._stop_delta = None
         return True
 
     def observe(self, binding: ContextBinding, timestamp: float, sample: MotionObservation) -> bool:
         if not self.advance(binding, timestamp):
             return False
+        self._confirm_gait(timestamp, sample)
         self._hud = sample
         item = aroma_multiplier(sample.aroma_active, sample.stacks, self.config.faction, sample.aroma_potency)
         if item is not None:
@@ -289,10 +307,31 @@ class PlayerDeadReckoning:
             self._blocked = sample.obstructed
         return True
 
-    def expire_heading(self, binding, timestamp):
-        """Stop at the last usable bearing's deadline, even across a delayed tick."""
+    def _confirm_gait(self, timestamp, sample):
+        # The first frame after Shift can still show the old icon. Only a
+        # prompt, observed transition can date the new gait back to the edge.
+        if self._shift_edge is None:
+            return
+        start, old, (x, y) = self._shift_edge
+        if (timestamp - start > _GAIT_CONFIRM_SECONDS or sample.obstructed or sample.exhausted
+                or sample.sprint_active is None or sample.heading_deg is None):
+            self._shift_edge = None
+        elif sample.sprint_active != old:
+            self._shift_edge = None
+            speeds = _GROUND_SPEED[self.config.faction]
+            delta = speeds[not old] / speeds[old] - 1
+            if self._hall_vector != (x, y):
+                self._move((self._hall_vector[0]-x)*delta, (self._hall_vector[1]-y)*delta)
+        elif timestamp - start >= .1:
+            # A complete HUD interval has confirmed the old gait.
+            self._shift_edge = None
+
+    def update_heading(self, binding, timestamp, heading):
+        """Update only direction, without renewing the last status observations."""
         if self.advance(binding, timestamp):
-            self._hud = replace(self._hud, heading_deg=None)
+            if heading is None:
+                self._shift_edge = None
+            self._hud = replace(self._hud, heading_deg=heading)
 
     def trigger_skill(self, binding, timestamp, skill_id, *, charge=0., duration=None):
         """Timestamped confirmed action. Fixed lunges use the release bearing."""
@@ -381,6 +420,13 @@ class PlayerDeadReckoning:
         return True
 
     def _step(self, dt):
+        # A stop is confirmed only after a nonzero interval without input.
+        # Releasing W and pressing D in the same poll is a turn, not a tap.
+        if self._stop_delta is not None:
+            if not self._blocked and not self._keys.intersection(("W", "A", "S", "D")):
+                self._shift_edge = None
+                self._move(*self._stop_delta)
+            self._stop_delta = None
         if self._forced is not None:
             start, _, speed, direction = self._forced
             if self._clock >= start and not self._blocked:
@@ -439,25 +485,12 @@ class PlayerDeadReckoning:
             descent = _FALL_ACCEL * min(fall, _TERMINAL_TIME)**2/2 + _TERMINAL * max(0, fall-_TERMINAL_TIME)
             self.z = max(0.0, _APEX_HEIGHT - descent)
             self.vertical_speed = -min(_TERMINAL, _FALL_ACCEL*fall)
-        vx, vy = self._air_velocity
         direction = self._direction(right, forward)
-        if right or forward:
-            if direction is None:
-                self._calibratable = False
-                dx = dy = 0.0
-            else:
-                fx, fy = self._takeoff_direction
-                forward_input = _AIR_INPUT * (direction[0]*fx + direction[1]*fy)
-                excess = max(0., forward_input - _AIR_ADDITION)
-                dx = (vx + _AIR_INPUT*direction[0] - excess*fx)*elapsed
-                dy = (vy + _AIR_INPUT*direction[1] - excess*fy)*elapsed
+        if direction is None:
+            self._calibratable = False
+            dx = dy = 0.0
         else:
-            speed = hypot(vx, vy)
-            braking = min(elapsed, speed/_AIR_DRAG)
-            factor = braking*(1 - _AIR_DRAG*braking/(2*speed)) if speed else 0
-            dx, dy = vx*factor, vy*factor
-            remaining = max(0.0, 1 - _AIR_DRAG*braking/speed) if speed else 0
-            self._air_velocity = vx*remaining, vy*remaining
+            dx, dy = self._air_displacement(direction, elapsed)
         if self._blocked:
             self._calibratable = False
         else:
@@ -467,16 +500,49 @@ class PlayerDeadReckoning:
             self._hold_s = 0
         return dt - elapsed
 
+    def _air_displacement(self, direction, elapsed):
+        # Only takeoff momentum decays. Opposing input also contributes its
+        # own displacement, including after momentum reaches zero mid-step.
+        fx, fy = self._takeoff_direction
+        speed = self._air_speed
+        cosine = direction[0]*fx + direction[1]*fy
+        drag = 0.
+        if direction == (0., 0.):
+            drag = _AIR_DRAG
+        elif cosine <= _REVERSE_COSINE + 1e-9:
+            drag = -cosine * _AIR_DRAG
+        moving = min(elapsed, speed/drag) if drag else elapsed
+        momentum = moving * (speed - .5 * drag * moving)
+        self._air_speed = max(0., speed - drag*elapsed)
+        if speed > 0:
+            momentum -= max(0., _AIR_INPUT*cosine - _AIR_ADDITION) * moving
+        return (momentum*fx + _AIR_INPUT*direction[0]*elapsed,
+                momentum*fy + _AIR_INPUT*direction[1]*elapsed)
+
     def _integrate(self, dt: float, right: int, forward: int) -> None:
         speed = self.ground_speed()
         direction = self._direction(right, forward)
         if self._blocked or direction is None:
+            self._shift_edge = None
             self._calibratable = False
             self._hold_s = 0.0
             return
         sprint = self._sprinting()
         elapsed = self._hold_s + dt
-        offset = 0. if self.scale_locked else _settled_offset(elapsed, sprint) - _settled_offset(self._hold_s, sprint)
+        offset = _settled_offset(elapsed, sprint)
+        if self.scale_locked:
+            # Native steady speed is exact. Keep the measured endpoint
+            # residual separate so it cannot accelerate a held key or jump.
+            if (self._hud.skill_state and self._hud.skill_state.dash) or self._clock < self._dash_until:
+                self._shift_edge = None
+            else:
+                correction = speed * offset / _GROUND_SPEED["survivor"][sprint]
+                self._stop_delta = (direction[0]*correction, direction[1]*correction)
+            if self._hud.exhausted:
+                self._shift_edge = None
+            offset = 0.
+        else:
+            offset -= _settled_offset(self._hold_s, sprint)
         self._hold_s = elapsed
         distance = speed * (HALL_WIDTHS_PER_CLIENT_UNIT*dt + offset/_GROUND_SPEED["survivor"][sprint])
         self._move(direction[0]*distance, direction[1]*distance)
@@ -489,6 +555,8 @@ class PlayerDeadReckoning:
             delta = (dx * scale, dy * scale)
             target = tuple(p+d for p, d in zip(self.position, delta))
             result = clip_motion(self._reference, self.position, delta)
+            if result.collided:
+                self._shift_edge = None
             self.position = result.position
             self.wall_collision_unknown = result.wall_collision_unknown
             self._clipped_hall_distance += hypot(target[0]-result.position[0], target[1]-result.position[1]) / scale

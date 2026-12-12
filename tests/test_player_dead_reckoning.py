@@ -248,17 +248,149 @@ def test_sprint_icon_precedence(icon, shift, exhausted, expected):
     assert dist(ORIGIN, engine.position) / 50 == pytest.approx(expected, abs=0.001)
 
 
-def test_offline_real_tap_event_clock():
+@pytest.mark.parametrize("spacing", [None, 60, 120])
+def test_offline_real_tap_event_clock(spacing):
     path = CALIBRATION / "formal/hall_off/timing.json"
     if not path.is_file():
         pytest.skip("phase 1 hall input clock unavailable")
-    engine, token = anchored()
+    engine, token = anchored(cell_px=spacing)
     edges = [(name, t) for name, t in json.loads(path.read_text())["events"]
              if name.startswith(("12_down", "12_up"))]
     assert len(edges) == 20
     for name, t in edges:
         assert engine.key_event(token, t, "W", name.startswith("12_down"))
-    assert dist(engine.position, ORIGIN) / 50 == pytest.approx(0.45784, abs=0.001)
+    engine.advance(token, edges[-1][1] + .16)
+    assert dist(engine.position, ORIGIN) / engine.structure_units_per_hall_width == pytest.approx(.45784, abs=.001)
+
+
+def test_native_stop_is_settled_once_and_never_on_same_tick_turn():
+    engine, token = anchored(cell_px=60)
+    engine.key_event(token, 0, "W", True)
+    engine.key_event(token, .1, "W", False)
+    engine.key_event(token, .1, "D", True)
+    engine.key_event(token, .2, "D", False)
+    engine.advance(token, .35)
+    # Approximate endpoint per tap from the ten-tap hall trial.
+    assert engine.position == pytest.approx((204.19, 197.5), abs=.07)
+    stopped = engine.position
+    engine.advance(token, 1)
+    assert engine.position == stopped
+
+
+@pytest.mark.parametrize("group,leg", [
+    ("hall_aroma_recheck", "02"), ("hall_aroma_recheck", "03"),
+    ("hall_aroma_low_run", "00"), ("hall_aroma_low_run", "01"),
+    ("hall_off", "14"), ("hall_off", "15"),
+])
+def test_held_out_native_endpoints_against_map_landmarks(group, leg):
+    import cv2
+    from app import player_hud_sensors as hud
+
+    params = CALIBRATION / "calibration_params.json"
+    if not params.is_file():
+        pytest.skip("phase 1 measured endpoints unavailable")
+    data = json.loads(params.read_bytes())
+    trial = next(t for t in data["hall_trials"][group] if t["id"] == leg)
+    directory = CALIBRATION / "formal" / group
+    engine, token = anchored(cell_px=60)
+    for name, t in json.loads((directory / "timing.json").read_bytes())["events"]:
+        if not name.startswith(leg + "_"):
+            continue
+        if "_down" in name or "_up" in name:
+            for key in trial["keys"].split("+"):
+                engine.key_event(token, t, key, "_down" in name)
+        elif "_moving" in name or "_hud" in name:
+            frame = cv2.imread(str(directory / (name + ".jpg")))
+            angle, _ = hud.read_heading(hud.crop_roi(frame, hud.HEADING_ROI))
+            sprint, _ = hud.read_sprint_icon(hud.crop_roi(frame, hud.SPRINT_ICON_ROI))
+            active, stacks, _ = hud.read_aroma(hud.crop_roi(frame, hud.AROMA_BAR_ROI))
+            engine.observe(token, t, MotionObservation(angle, False, active, stacks, sprint_active=sprint))
+    width = data["movement_input"]["width_px_at_sample_zoom"]
+    predicted = (np.array(engine.position) - ORIGIN) * width / engine.structure_units_per_hall_width
+    assert dist(predicted, trial["delta_xy_px"]) < 1.
+
+
+@pytest.mark.parametrize("keys", ["WS", "WDSA"])
+def test_unobstructed_long_run_closes_with_no_drift_at_turns(keys):
+    engine = PlayerDeadReckoning(ReckoningConfig(cell_px=60))
+    token = engine.bind_context(CONTEXT)
+    engine.reanchor_from_big_map(token, 0, ORIGIN)
+    engine.observe(token, 0, replace(NORTH, sprint_active=True))
+    for i, key in enumerate(keys):
+        start = i * 31
+        assert engine.key_event(token, start, key, True)
+        for step in range(1, 301):
+            assert engine.advance(token, start + step/10)
+        assert engine.key_event(token, start + 30, key, False)
+        if i == 0:
+            assert engine.position == pytest.approx((200, 200 - 46*30))
+        assert engine.advance(token, start + 30.2)
+    assert engine.position == pytest.approx(ORIGIN)
+
+
+@pytest.mark.parametrize("key", ["W", "A", "S", "D"])
+@pytest.mark.parametrize("initial", [False, True])
+def test_shift_edge_is_timed_by_input_only_after_icon_confirms(key, initial):
+    engine, token = anchored(cell_px=60)
+    engine.observe(token, 0, replace(NORTH, sprint_active=initial))
+    engine.key_event(token, .1, key, True)
+    engine.key_event(token, .1, "SHIFT", True)
+    engine.observe(token, .11, replace(NORTH, sprint_active=initial))
+    engine.advance(token, .18)
+    assert dist(ORIGIN, engine.position) == pytest.approx(.08 * (46 if initial else 25))
+    engine.observe(token, .215, replace(NORTH, sprint_active=not initial))
+    engine.advance(token, .4)
+    assert dist(ORIGIN, engine.position) == pytest.approx(.3 * (25 if initial else 46))
+
+
+@pytest.mark.parametrize("interrupt", ["focus", "wall", "late", "release", "stamina"])
+def test_shift_edge_cannot_rewrite_interrupted_motion(interrupt):
+    engine, token = anchored(cell_px=60)
+    engine.observe(token, 0, replace(NORTH, sprint_active=False))
+    engine.key_event(token, 0, "W", True)
+    engine.key_event(token, 0, "SHIFT", True)
+    engine.advance(token, .06)
+    if interrupt == "focus":
+        engine.suspend(token)
+    elif interrupt == "wall":
+        engine.observe(token, .06, replace(NORTH, obstructed=True))
+    elif interrupt == "release":
+        engine.key_event(token, .06, "W", False)
+    now = .6 if interrupt == "late" else .12
+    engine.advance(token, now)
+    point = engine.position
+    engine.observe(token, now, replace(NORTH, sprint_active=True, exhausted=interrupt == "stamina"))
+    assert engine.position == point
+
+
+def test_reverse_in_air_brakes_takeoff_velocity_even_after_input_changes():
+    engine, token = anchored(cell_px=60)
+    for key in ("W", "SHIFT", "SPACE"):
+        engine.key_event(token, 0, key, True)
+    engine.key_event(token, .1, "W", False)
+    engine.key_event(token, .1, "S", True)
+    engine.advance(token, .4)
+    # 46 -> 28 over .3 s, plus a constant 25 units/s of opposing input.
+    assert engine.position == pytest.approx((200, 200 - 6.1 - (37-25)*.3))
+    engine.key_event(token, .4, "S", False)
+    engine.key_event(token, .4, "D", True)
+    engine.advance(token, .5)
+    assert engine.position == pytest.approx((202.5, 200 - 6.1 - 3.6 - 2.8))
+
+
+def test_air_input_has_full_speed_after_takeoff_momentum_runs_out():
+    engine, token = anchored(cell_px=60)
+    for key in ("W", "SPACE"):
+        engine.key_event(token, 0, key, True)
+    engine.key_event(token, 0, "W", False)
+    engine.key_event(token, 0, "S", True)
+    engine.advance(token, .5)
+    assert engine.position == pytest.approx((200, 200 + 25*.5 - 25**2/120))
+    engine.key_event(token, .5, "S", False)
+    engine.key_event(token, .5, "W", True)
+    before = engine.position
+    engine.advance(token, .6)
+    assert engine.position == pytest.approx((before[0], before[1] - 2.5))
 
 
 @pytest.mark.parametrize(("faction","walk","run","high","full"), [
