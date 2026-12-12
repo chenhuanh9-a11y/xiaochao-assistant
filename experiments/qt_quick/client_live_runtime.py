@@ -788,6 +788,7 @@ class LiveRuntime:
         self._mode, self._profile, self._map_id, self._floor = "nightmare", "shared-structure", "", ""
         self._frame_id = ""
         self._active, self._map_open = False, False
+        self._player_opening_frame = None
         self._round_preparing = False
         self._prepared_round_ready = False
         self._last_map_input_sequence = 0
@@ -4383,6 +4384,17 @@ class LiveRuntime:
                 return None
             return {key: value if key == "pixels" else copy.deepcopy(value) for key, value in row.items()}
 
+    def _observe_map_open(self, action, payload):
+        """Bind the centre assumption to the opening observation, never a later fit."""
+        if not self._map_open:
+            self._cycle += 1
+            opening = (action in ("map", "recover_map_open") or payload.get("s1OpenEdge")
+                       or (action == "observe_manual_floor" and "recoveryId" in payload))
+            self._player_opening_frame = (
+                (self._round, self._cycle, self._frame_generation + 1)
+                if opening and not payload.get("foregroundReturn") else None)
+        self._map_open = True
+
     def player_reference_state(self):
         with self._lock:
             return self.reference_payload(), dict(roundActive=self._active, mapOpen=self._map_open)
@@ -4403,7 +4415,8 @@ class LiveRuntime:
                         and self._capture_is_current(cached[2], sheet["captureGeneration"])):
                     return cached[3]
                 return None
-            if (row["frameId"] == previous_frame
+            if (self._player_opening_frame != (row["roundId"], row["cycleId"], row["generation"])
+                    or row["frameId"] == previous_frame
                     or not row.get("liveAuthorization") or not row.get("poseFinalVerified")
                     or row.get("transient") or row.get("requiresMaterialAck")
                     or not self._display_current(row) or self._identity_fields().get("durableMapId") != row["mapId"]
@@ -4414,17 +4427,10 @@ class LiveRuntime:
             proposal = self._remember_proposals.get(row["token"])
             if not proposal or sheet.get("playerDisplayBridge") is None:
                 return None
-            group = proposal.get("group")
-            tracking = group.tracking_by_floor.get(str(row["floor"]), {}) if group else {}
-            point = None
-            if (tracking.get("verifiedPlayerSourceFrameGeneration") == row["generation"]
-                    and tracking.get("verifiedPlayerSourceCycleId") == row["cycleId"]):
-                point = tracking.get("verifiedPlayerAuthorPoint")
             # Hand off the already validated display's structure. The tracker
             # never enters a package read scope or loads a mask during a fit.
-            return row["frameId"], (point, sheet["playerDisplayBridge"], proposal["frame"],
-                proposal["fit"].get("observationComponent"), row["matrix"], proposal.get("playerStructure"),
-                proposal.get("frameTime"))
+            return row["frameId"], (sheet["playerDisplayBridge"], proposal["frame"],
+                row["matrix"], proposal.get("playerStructure"), proposal.get("frameTime"))
 
     @staticmethod
     def _reference_owner_context(row):
@@ -6015,9 +6021,7 @@ class LiveRuntime:
                         # The current-frame proof consumes this ticket. Its
                         # deadline cannot later cancel a valid ongoing fit.
                         recovery_owner = recovery_scope = None
-                        if not self._map_open:
-                            self._cycle += 1
-                        self._map_open = True
+                        self._observe_map_open(action, payload)
                         self._map_recovery = None
                     payload["_mapInputVisual"] = dict(open=opened, epoch=self._epoch,
                         sequence=self._last_map_input_sequence, captured=captured, captureGeneration=capture_generation)
@@ -6127,9 +6131,7 @@ class LiveRuntime:
                             or floor != self._manual_floor or floor != self._floor
                             or not self._capture_is_current(captured.context, capture_generation)):
                         return self._receipt(action, payload, success=False, reason="stale-context", stale=True)
-                    if not self._map_open:
-                        self._cycle += 1
-                    self._map_open = True
+                    self._observe_map_open(action, payload)
                     self._observed_floor = ""
                     self._floor_required = False
                     self._frame_generation += 1
@@ -6354,9 +6356,7 @@ class LiveRuntime:
             with self._lock:
                 if obsolete():
                     return self._receipt(action, payload, success=False, reason="cancelled-or-stale", stale=True)
-                if not self._map_open:
-                    self._cycle += 1
-                self._map_open = True
+                self._observe_map_open(action, payload)
                 if not retained:
                     self._floor = effective_floor or ""
                 if action == "recover_map_open":
@@ -6447,9 +6447,7 @@ class LiveRuntime:
         with self._lock:
             if obsolete():
                 return self._receipt(action, payload, success=False, reason="cancelled-or-stale", stale=True)
-            if not self._map_open:
-                self._cycle += 1
-            self._map_open = True
+            self._observe_map_open(action, payload)
             self._probe_misses = 0
             if action == "recover_map_open":
                 payload["_recoveryResultScope"] = self._map_recovery_scope()
@@ -6627,8 +6625,7 @@ class LiveRuntime:
                                   component_override=None, skip_tracking_extract=False):
         """Reuse the original single-root relation and validation-pool writer."""
         from types import SimpleNamespace
-        from round_layer_group_commit import (commit_alignment_v2_round_pose,
-            prime_round_layer_group_relations, map_anchor_focus_point)
+        from round_layer_group_commit import commit_alignment_v2_round_pose, prime_round_layer_group_relations
         universal_mode = self._is_package_season() or self._uses_universal_structure_recognition(engine=engine)
         if universal_mode:
             bounds = (component_override or {}).get("bounds")
@@ -6659,7 +6656,7 @@ class LiveRuntime:
             component_override=component_override,
             skip_tracking_extract=skip_tracking_extract,
             normalize_route_profile_id=lambda profile: profile,
-            display_environment_signature=lambda _: signature, map_anchor_focus_point=map_anchor_focus_point)
+            display_environment_signature=lambda _: signature)
         return owner.round_layer_group if accepted else None
 
     def _solve_observation(self, action, payload, cancelled, engine, group, epoch, captured, frame,

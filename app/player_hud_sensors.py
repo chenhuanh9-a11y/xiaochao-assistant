@@ -145,17 +145,33 @@ _INSIDE = _WINDOW + [-29, -27, 27, 29]
 _OUTSIDE = _WINDOW + [-43, -41, 41, 43]
 
 
+_PLAYER_COLORS = {
+    "gold": ((15, 101, 125), (41, 255, 255)),
+    "blue": ((90, 100, 115), (129, 255, 255)),
+}
+
+
+def _disc_color(hsv):
+    # Only sample the fixed local disc, never a remote player or its arrow.
+    core = hsv[58:81, 59:82]
+    for name, bounds in _PLAYER_COLORS.items():
+        if cv2.countNonZero(cv2.inRange(core, *bounds)) > core.shape[0] * core.shape[1] * .35:
+            return name
+    return None
+
+
 def _center_heading_icon(image):
     # The pointer is only a few pixels outside the disc. Even a small HUD
     # offset can make the annulus measure the disc edge instead of the pointer.
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
-    gold = cv2.inRange(hsv, (15, 101, 125), (41, 255, 255))
-    contours, _ = cv2.findContours(gold, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    color = _disc_color(hsv) or "gold"
+    mask = cv2.inRange(hsv, *_PLAYER_COLORS[color])
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     candidates = []
     for contour in contours:
         if not 500 <= cv2.contourArea(contour) <= 2200:
             continue
-        disc = np.zeros(gold.shape, np.uint8)
+        disc = np.zeros(mask.shape, np.uint8)
         cv2.drawContours(disc, [contour], 0, 255, cv2.FILLED)
         distance = cv2.distanceTransform(disc, cv2.DIST_L2, 5)
         radius = float(distance.max())
@@ -166,12 +182,12 @@ def _center_heading_icon(image):
         if abs(dx) <= 16 and abs(dy) <= 16:
             candidates.append((radius, dx, dy))
     if not candidates:
-        return image, False
+        return image, False, color
     _, dx, dy = max(candidates)
-    if max(abs(dx), abs(dy)) <= 1.5:
-        return image, True
+    if max(abs(dx), abs(dy)) < .25:
+        return image, True, color
     shift = np.float32([[1, 0, dx], [0, 1, dy]])
-    return cv2.warpAffine(image, shift, (image.shape[1], image.shape[0])), True
+    return cv2.warpAffine(image, shift, (image.shape[1], image.shape[0])), True, color
 
 
 def _fan_heading(patch, centered):
@@ -181,16 +197,14 @@ def _fan_heading(patch, centered):
     # The fan lifts all three channels. A coloured neighbouring HUD glyph
     # can have a very strong luminance edge without this white overlay.
     polar = patch[_RY[:, :20], _RX[:, :20]].astype(np.int16)
+    # Measure each flank once. Changing the candidate width only shifts it.
+    delta = np.roll(polar, -5, axis=0) - np.roll(polar, 5, axis=0)
+    left = np.partition(delta.min(axis=2), 7, axis=1)[:, 7]
+    right = np.partition(-delta.max(axis=2), 7, axis=1)[:, 7]
     best = np.zeros(360, np.float32)
     for half_width in (39, 42, 45, 48):
-        flanks = []
-        for side in (-1, 1):
-            inner = np.roll(polar, side * (half_width - 5), axis=0)
-            outer = np.roll(polar, side * (half_width + 5), axis=0)
-            contrast = (inner - outer).min(axis=2)
-            # The edge must persist along most of the sampled radii.
-            flanks.append(np.partition(contrast, 7, axis=1)[:, 7])
-        best = np.maximum(best, np.minimum(*flanks))
+        flanks = np.minimum(np.roll(left, half_width), np.roll(right, -half_width))
+        best = np.maximum(best, flanks)
     peak = int(best.argmax())
     offsets = (np.arange(360) - peak + 180) % 360 - 180
     strength = best[peak]
@@ -205,35 +219,51 @@ def read_heading(roi):
     im = _canonical(roi, (141, 139))
     if im is None:
         return None, 0.0
-    im, centered = _center_heading_icon(im)
+    im, centered, color = _center_heading_icon(im)
     patch = im[3:136, 4:137]
     hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
     h, s, v = hsv[_ANNULUS].T
-    gold = (h >= 15) & (h <= 41) & (s > 100) & (v > 124)
-    if gold.sum() < 15:
+    lower, upper = _PLAYER_COLORS[color]
+    pointer = (h >= lower[0]) & (h <= upper[0]) & (s >= lower[1]) & (v >= lower[2])
+    if pointer.sum() < 15:
         return _fan_heading(patch, centered)
     ys, xs = _ANNULUS
-    x, y = xs[gold] - 66, ys[gold] - 66
+    x, y = xs[pointer] - 66, ys[pointer] - 66
     concentration = np.hypot(x.sum(), y.sum()) / np.hypot(x, y).sum()
     if concentration < 0.75:
         return _fan_heading(patch, centered)
     bearing = np.degrees(np.arctan2(x.sum(), -y.sum())) % 360
     grey = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
-    if cv2.Laplacian(grey, cv2.CV_16S)[_ANNULUS].std() < 3:
-        return _fan_heading(patch, centered)
-    # Only the flanks near the pointer can contribute to this search.
+    fan, confidence = _fan_heading(patch, centered)
+    sharp = cv2.Laplacian(grey, cv2.CV_16S)[_ANNULUS].std() >= 3
+    if fan is not None:
+        if not sharp:
+            return fan, confidence
+        delta = (fan - bearing + 180) % 360 - 180
+        if abs(delta) <= 10:
+            return float((bearing + .3 * delta) % 360), float(concentration * confidence)
+    # A single bright edge can validate local contrast but must not rotate
+    # the pointer towards the first maximum of a flat or asymmetric profile.
     angles = np.r_[np.arange(-51, -18), np.arange(19, 52)] + round(bearing)
     samples = grey[_RY[angles % 360], _RX[angles % 360]]
     profile = np.zeros(360, dtype=np.int16)
     profile[angles % 360] = np.partition(samples, 13, axis=1)[:, 13]
     scores = (profile[(_INSIDE + round(bearing)) % 360]
               - profile[(_OUTSIDE + round(bearing)) % 360]).mean(axis=1)
-    best = int(scores.argmax())
-    strength = scores[best]
-    if strength < 5:
-        return _fan_heading(patch, centered)
-    refined = round(bearing) + best - 8 if strength > 10 else bearing
-    return float((bearing + 0.3*(refined-bearing)) % 360), float(concentration * min(1, strength/25))
+    strength = scores.max()
+    if not sharp or strength < 5:
+        # Bright scenery can erase both sides of the translucent fan. Accept
+        # a pointer alone only if it tapers away from a verified disc.
+        if centered and 90 <= len(x) <= 185 and concentration >= .97:
+            theta = np.deg2rad(bearing)
+            along = x*np.sin(theta) - y*np.cos(theta)
+            across = x*np.cos(theta) + y*np.sin(theta)
+            base = across[(along >= 23) & (along < 26)]
+            tip = across[along >= 29]
+            if len(base) >= 32 and len(tip) >= 6 and tip.std() < .8 * base.std():
+                return float(bearing), float(.7 * concentration)
+        return fan, confidence
+    return float(bearing), float(concentration * min(1, strength/25))
 
 
 # Phase-1 TRAIN glyphs, 4-bit contrast-normalized features. First two are

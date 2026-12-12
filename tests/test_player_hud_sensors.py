@@ -38,6 +38,15 @@ def test_synthetic_north_and_ambiguous_gold():
     assert read_heading(roi)[0] is None
 
 
+def test_blue_disc_uses_its_own_pointer_with_gold_on_the_other_side():
+    roi = np.full((139, 141, 3), 35, np.uint8)
+    cv2.ellipse(roi, (70, 69), (58, 58), 0, -44, 44, (100, 100, 100), -1)
+    cv2.circle(roi, (70, 69), 19, (245, 155, 45), -1)
+    cv2.circle(roi, (97, 69), 5, (245, 155, 45), -1)
+    cv2.circle(roi, (43, 69), 5, (0, 190, 230), -1)
+    assert read_heading(roi)[0] == pytest.approx(90, abs=3)
+
+
 def sample(group, frame, bounds):
     path = ROOT / "formal" / group / (frame + ".jpg")
     if not path.is_file():
@@ -47,12 +56,13 @@ def sample(group, frame, bounds):
     return crop_roi(image, bounds).copy()
 
 
-def test_fan_without_pointer_requires_disc_and_unambiguous_flanks():
+@pytest.mark.parametrize("color", [(0, 190, 230), (245, 155, 45)])
+def test_fan_without_pointer_requires_disc_and_unambiguous_flanks(color):
     for direction in (0, 45, 90, 180, 270, 357):
         roi = np.full((139, 141, 3), 35, np.uint8)
         cv2.ellipse(roi, (70, 69), (58, 58), direction-90, -44, 44, (100, 100, 100), -1)
         assert read_heading(roi)[0] is None
-        cv2.circle(roi, (70, 69), 19, (0, 190, 230), -1)
+        cv2.circle(roi, (70, 69), 19, color, -1)
         heading, _ = read_heading(roi)
         assert heading is not None and abs((heading-direction+180) % 360-180) < 3
         cv2.ellipse(roi, (70, 69), (58, 58), direction+90, -44, 44, (100, 100, 100), -1)
@@ -114,6 +124,32 @@ def test_shifted_real_icon_keeps_its_direction():
         heading, _ = read_heading(moved)
         assert heading is not None
         assert abs((heading - target + 180) % 360 - 180) <= 6
+
+
+@pytest.mark.parametrize("leg,frames", [("00", 3), ("02", 6), ("04", 9)])
+def test_straight_hall_heading_matches_measured_displacement(leg, frames):
+    # Fixed wall landmarks put these three straight walks within 0.11° of north.
+    angles = []
+    for index in range(frames):
+        roi = sample("hall_off", f"{leg}_moving0_{index:03}", HEADING_ROI)
+        angle, _ = read_heading(roi)
+        assert angle is not None
+        angles.append((angle + 180) % 360 - 180)
+    assert abs(np.mean(angles)) < 1
+
+
+def test_clear_pointer_against_bright_scenery():
+    for index in range(5):
+        roi = sample("hall_aroma", f"04_moving0_{index:03}", HEADING_ROI)
+        angle, _ = read_heading(roi)
+        assert angle is not None and abs((angle + 180) % 360 - 180) < 3
+
+
+def test_disc_and_unrelated_gold_blob_are_not_a_pointer():
+    roi = np.full((139, 141, 3), 100, np.uint8)
+    cv2.circle(roi, (70, 69), 19, (0, 190, 230), -1)
+    cv2.circle(roi, (70, 42), 6, (0, 190, 230), -1)
+    assert read_heading(roi)[0] is None
 
 
 def test_real_aroma_holdout_and_latency():

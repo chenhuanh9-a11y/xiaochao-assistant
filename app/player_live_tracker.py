@@ -1,6 +1,7 @@
 """Qt reference-window adapter. All capture, native key polling and integration
 run on a single worker. UI delivery is bounded to one outstanding tick.
 """
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import ctypes
@@ -23,7 +24,8 @@ else:
     from player_skill_inputs import SkillInputs, TrackingOptions
 
 
-HEADING_SAMPLE_INTERVAL = .1
+HUD_SAMPLE_INTERVAL = .1
+MOVING_HEADING_INTERVAL = .03
 HEADING_HOLD_SECONDS = .18
 
 
@@ -51,25 +53,27 @@ def project_marker(pose, display_to_structure, width, height):
     return out
 
 
+def opening_map_focus(width, height):
+    """Client-space centre of the map viewport, offset by the left HUD.
+
+    The right edge to focus spans 579.5 px at 750 high. Bound the normalized
+    offset to the measured 1334x750 and 2560x1417 layouts on other aspects.
+    """
+    x = width - height * (579.5 / 750)
+    return min(max(x, width * 754.5/1334), width * 1465.5/2560), (height-1)/2
+
+
 def resolve_anchor(source, cancelled):
     """Worker only. Use the frame and structure retained by the verified fit."""
     if cancelled():
         return None
-    display_point, bridge, frame, component, render, reference, frame_time = source
-    if display_point is None:
-        from round_layer_group_commit import map_anchor_focus_point
-        if not component or not component.get("bounds"):
-            from nightmare_candidate import visible_map_component
-            found = visible_map_component(frame)
-            if found is None:
-                return None
-            component = dict(found[2], bounds=found[1])
-        marker, detected = map_anchor_focus_point(frame, component, return_detection=True)
-        if not detected:
-            return None
-        display_point = _point(np.linalg.inv(render), marker)
+    bridge, frame, render, reference, frame_time = source
+    if frame is None or min(frame.shape[:2]) <= 0:
+        return None
+    focus = opening_map_focus(frame.shape[1], frame.shape[0])
+    display_point = _point(np.linalg.inv(render), focus)
     heading = None
-    if frame is not None and frame_time is not None:
+    if frame_time is not None:
         heading, _ = hud.read_heading(hud.crop_roi(frame, hud.HEADING_ROI))
     return _point(bridge, display_point), reference, (heading, frame_time)
 
@@ -88,9 +92,14 @@ class NativeSampler:
                                     ("E",69), ("F",70), ("LMB",1), ("RMB",2))
                 if ctypes.windll.user32.GetAsyncKeyState(vk) & 0x8000}
 
+    def capture_heading(self, hwnd, cancelled):
+        from client_region_capture import client_capture_context
+        ctx = client_capture_context(hwnd)
+        box = tuple(round(n*s) for n, s in zip(hud.HEADING_ROI, ctx.full_client_size * 2))
+        return hud.read_heading(self._regions(hwnd, ctx, (box,), cancelled)[0])[0]
+
     def capture(self, hwnd, cancelled=lambda: False, *, extra_rois=()):
-        from client_region_capture import (CaptureContextChanged, client_capture_context,
-                                           capture_client_region, capture_screen_regions)
+        from client_region_capture import client_capture_context
         ctx = client_capture_context(hwnd)
         w, h = ctx.full_client_size
         def rect(bounds):
@@ -102,6 +111,27 @@ class NativeSampler:
                     max(arc_box[2], bag_box[2]), max(arc_box[3], bag_box[3]))
         boxes = (flow_box, rect(hud.AROMA_BAR_ROI), body_box,
                  rect(hud.SPRINT_ICON_ROI)) + tuple(rect(roi) for roi in extra_rois)
+        frames = self._regions(hwnd, ctx, boxes, cancelled)
+        flow, bar, body, icon = frames[:4]
+        def body_crop(box):
+            left, top = body_box[:2]
+            x0, y0, x1, y1 = box
+            return body[y0-top:y1-top, x0-left:x1-left]
+        arc = body_crop(arc_box)
+        load, _ = hud.read_encumbrance_icon(body_crop(bag_box))
+        l,t,r,b = rect(hud.HEADING_ROI)
+        x,y = flow_box[:2]
+        heading = hud.read_heading(flow[t-y:b-y,l-x:r-x])[0]
+        stamina = (sensors.analyze_stamina_roi(arc) if arc.max() > 4
+                   else sensors.StaminaObservation(sensors.StaminaState.UNKNOWN))
+        image = cv2.resize(flow, (230,221)) if flow.max() > 4 else None
+        result = heading, hud.read_aroma(bar), (stamina, load), image, hud.read_sprint_icon(icon)[0]
+        return (*result, frames[4:]) if extra_rois else result
+
+    def _regions(self, hwnd, ctx, boxes, cancelled):
+        from client_region_capture import (CaptureContextChanged, client_capture_context,
+                                           capture_client_region, capture_screen_regions)
+
         def check_context():
             if cancelled() or not self.foreground(hwnd) or client_capture_context(hwnd) != ctx:
                 raise CaptureContextChanged("HUD capture context changed")
@@ -126,21 +156,7 @@ class NativeSampler:
             frames = capture_screen_regions(ctx, boxes, cancelled=cancelled)
         check_context()
         self.prefer_screen_dc = used_screen
-        flow, bar, body, icon = frames[:4]
-        def body_crop(box):
-            left, top = body_box[:2]
-            x0, y0, x1, y1 = box
-            return body[y0-top:y1-top, x0-left:x1-left]
-        arc = body_crop(arc_box)
-        load, _ = hud.read_encumbrance_icon(body_crop(bag_box))
-        l,t,r,b = rect(hud.HEADING_ROI)
-        x,y = flow_box[:2]
-        heading = hud.read_heading(flow[t-y:b-y,l-x:r-x])[0]
-        stamina = (sensors.analyze_stamina_roi(arc) if arc.max() > 4
-                   else sensors.StaminaObservation(sensors.StaminaState.UNKNOWN))
-        image = cv2.resize(flow, (230,221)) if flow.max() > 4 else None
-        result = heading, hud.read_aroma(bar), (stamina, load), image, hud.read_sprint_icon(icon)[0]
-        return (*result, frames[4:]) if extra_rois else result
+        return frames
 
 
 class LoadDebouncer:
@@ -183,9 +199,14 @@ class TrackingSession:
             self.engine.suspend(self.token, lost_observation=lost)
         self.keys = set()
         self.next_capture = 0
+        self.next_heading = 0
         self.last_heading = None
         self.heading_time = float("-inf")
+        self.last_sprint = None
+        self.sprint_time = float("-inf")
         self.previous = None
+        self.map_open = False
+        self.history = deque(maxlen=128)
         self.stamina = sensors.StaminaDebouncer()
         self.load = LoadDebouncer()
         self.contact = sensors.WallContactDetector()
@@ -209,26 +230,51 @@ class TrackingSession:
             heading = degrees(atan2(tip[0]-p[0], p[1]-tip[1]))
         return p, heading
 
+    def _forward_fix(self, point, observed_at, now):
+        # Replay only motion *after* this capture. Preserve corners, including
+        # a partial tick when capture falls between two samples.
+        self.engine.advance(self.token, now)
+        self.history.append((now, self.engine.input_displacement))
+        prev_t, prev = self.history[0]
+        for t, xy in list(self.history)[1:]:
+            if t > observed_at and t > prev_t:
+                fraction = min(1., (t-observed_at)/(t-prev_t))
+                delta = tuple((b-a)*fraction for a, b in zip(prev, xy))
+                point = self.engine.project_motion(point, delta).position
+            prev_t, prev = t, xy
+        return point
+
     def anchor(self, point, reference, now, heading_sample=(None, None)):
         identity = None if reference is None else (
             str(reference.path), reference.metadata.get("binding"), reference.metadata.get("structureVersionKey"))
         if self.token is None or self.reference_identity != identity:
+            self.reset_inputs()
             self.reference_identity = identity
             bound = replace(self.context, resource_identity=repr((self.context.resource_identity, identity)))
             self.token = self.engine.bind_context(bound, reference)
             self.to_canvas = reference.reference_to_canvas_matrix if reference is not None and self.engine.scale_locked else None
             self.from_canvas = np.linalg.inv(self.to_canvas) if self.to_canvas is not None else None
         native_point = _point(self.to_canvas, point) if self.to_canvas is not None else point
-        if not self.engine.reanchor_from_big_map(self.token, now, native_point):
-            return None
-        self.reset_inputs()
         heading, observed_at = heading_sample
-        if heading is not None and 0 <= now - observed_at < HEADING_HOLD_SECONDS:
+        # A lone anchor has no sampled movement to carry forward.
+        continuous = len(self.history) > 1 and observed_at is not None
+        if continuous:
+            if not self.history[0][0] <= observed_at <= now:
+                return None
+            native_point = self._forward_fix(native_point, observed_at, now)
+        if not self.engine.reanchor_from_big_map(self.token, now, native_point, continuous=continuous):
+            return None
+        if not continuous:
+            self.reset_inputs()
+        self.history.clear()
+        self.history.append((now, self.engine.input_displacement))
+        if (heading is not None and observed_at is not None and observed_at >= self.heading_time
+                and 0 <= now - observed_at < HEADING_HOLD_SECONDS):
             self.last_heading, self.heading_time = heading, observed_at
-            self.engine.observe(self.token, now, MotionObservation(heading_deg=heading))
+            self.engine.update_heading(self.token, now, heading)
         return self.pose()
 
-    def tick(self, hwnd, now, cancelled):
+    def tick(self, hwnd, now, cancelled, *, map_open=False):
         if cancelled():
             return None
         if self.token is None or not self.sampler.foreground(hwnd):
@@ -238,7 +284,17 @@ class TrackingSession:
         if self.wait_space_release:
             self.wait_space_release = "SPACE" in keys
             keys = keys - {"SPACE"}
-        capture = now >= self.next_capture or self.actions.confirmation_due(now)
+        if self.map_open != map_open:
+            self.map_open = map_open
+            self.previous = None
+            self.contact.reset()
+            self.next_capture = self.next_heading = 0
+            if map_open:
+                self.engine.enter_map(self.token, now)
+        capture = not map_open and (now >= self.next_capture or self.actions.confirmation_due(now))
+        moving = ("W" in keys) != ("S" in keys) or ("A" in keys) != ("D" in keys)
+        narrow = not capture and now >= self.next_heading and (
+            map_open or (moving and hasattr(self.sampler, "capture_heading")))
         extras, active = (), None
         if capture:
             rois = self.actions.rois
@@ -247,19 +303,38 @@ class TrackingSession:
             else:
                 heading, aroma, raw, image, sprint = self.sampler.capture(hwnd, cancelled)
             active = aroma[0]
+        elif narrow:
+            heading = (self.sampler.capture_heading(hwnd, cancelled) if hasattr(self.sampler, "capture_heading")
+                       else self.sampler.capture(hwnd, cancelled)[0])
         if cancelled():
             return None
         if not self.sampler.foreground(hwnd):
             self.reset_inputs(True)
             return None
         if self.last_heading is not None and now >= self.heading_time + HEADING_HOLD_SECONDS:
-            self.engine.expire_heading(self.token, self.heading_time + HEADING_HOLD_SECONDS)
+            self.engine.update_heading(self.token, self.heading_time + HEADING_HOLD_SECONDS, None)
             self.last_heading = None
         changes = self.keys ^ keys
-        for key in changes & {"W", "A", "S", "D", "SHIFT"}:
+        if "SHIFT" in changes:
+            self.last_sprint = None
+        # Finish the previous chord before starting a new one. In particular
+        # a released direction must not cancel a simultaneous new Shift edge.
+        for key in sorted(changes & {"W", "A", "S", "D", "SHIFT"}, key=keys.__contains__):
             self.engine.key_event(self.token, now, key, key in keys)
         self.keys = keys
+        if capture or narrow:
+            self.next_heading = now + (HUD_SAMPLE_INTERVAL if map_open and not moving else MOVING_HEADING_INTERVAL)
+            if heading is not None:
+                self.last_heading, self.heading_time = heading, now
+                if narrow:
+                    self.engine.update_heading(self.token, now, heading)
         if capture:
+            # A single unreadable icon at the opening transition must not
+            # turn a latched run into a walk for the entire map interval.
+            if sprint is not None:
+                self.last_sprint, self.sprint_time = sprint, now
+            elif now - self.sprint_time < 2 * HUD_SAMPLE_INTERVAL:
+                sprint = self.last_sprint
             raw_stamina, raw_load = raw
             stamina = self.stamina.update(raw_stamina)
             load = self.load.update(raw_load, now)
@@ -272,22 +347,16 @@ class TrackingSession:
                 old, angle, then, old_keys = self.previous
                 stable = (heading is not None and angle is not None
                           and abs((heading-angle+180)%360-180) < 3 and now-then < 0.35)
-                movement = bool(("W" in keys) != ("S" in keys) or ("A" in keys) != ("D" in keys))
-                result = self.contact.update(old, image, now-then, movement_input=movement and keys==old_keys,
+                result = self.contact.update(old, image, now-then, movement_input=moving and keys==old_keys,
                                              view_stable=stable)
                 if result.state != sensors.ContactState.UNKNOWN:
                     blocked = result.state == sensors.ContactState.WALL
             if image is not None:
                 self.previous = image, heading, now, keys
-            # Only measured headings establish view stability for optical flow.
-            if heading is not None:
-                self.last_heading, self.heading_time = heading, now
-            elif now - self.heading_time < HEADING_HOLD_SECONDS:
-                heading = self.last_heading
-            self.next_capture = now + HEADING_SAMPLE_INTERVAL
+            self.next_capture = now + HUD_SAMPLE_INTERVAL
             exhausted = None if stamina == sensors.StaminaState.UNKNOWN else stamina == sensors.StaminaState.NEAR_EMPTY
             self.engine.observe(self.token, now, MotionObservation(
-                heading, exhausted, aroma[0], aroma[1], blocked, sprint_active=sprint,
+                self.last_heading, exhausted, aroma[0], aroma[1], blocked, sprint_active=sprint,
                 encumbrance=EncumbranceState(category=load, upgrade_level=self.options.upgrade_level),
                 skill_state=SkillState(treasure_route=self.options.role == "sage" and self.options.treasure_route)))
         self.actions.update(self.engine, self.token, now, keys, sampled=capture, extras=extras, aroma=active)
@@ -296,6 +365,7 @@ class TrackingSession:
         if "SPACE" in changes:
             self.engine.key_event(self.token, now, "SPACE", "SPACE" in keys)
         self.engine.advance(self.token, now)
+        self.history.append((now, self.engine.input_displacement))
         return self.pose()
 
 
@@ -317,6 +387,7 @@ class PlayerLiveTracker(QObject):
         self.anchor_cancel = Event()
         self.hwnd = 0
         self.running = self.ready = self.closed = False
+        self.map_open = False
         self.timer = QTimer(self)
         self.timer.setInterval(16)
         self.timer.timeout.connect(self._tick)
@@ -389,7 +460,11 @@ class PlayerLiveTracker(QObject):
         self.hwnd, self.bridge = hwnd, sheet["playerDisplayBridge"]
         self.height, self.width = sheet["pixels"].shape[:2]
         if source and self.frame != source[0]:
-            self.pause()
+            # Serialize the fix behind the previous tick without dropping
+            # held keys or the motion history needed to date the correction.
+            self.timer.stop()
+            self.cancel.set()
+            self.cancel = Event()
             self.anchor_cancel.set()
             self.anchor_cancel = Event()
             self.frame, args = source
@@ -397,7 +472,7 @@ class PlayerLiveTracker(QObject):
             self._set_status("resolving-anchor")
             cancel, session = self.anchor_cancel, self.session
             def work():
-                pose, reason = None, "map-marker-undetected"
+                pose, reason = None, "opening-frame-unavailable"
                 try:
                     anchor = None if cancel.is_set() else resolve_anchor(args, cancel.is_set)
                     if anchor is not None and not cancel.is_set():
@@ -436,10 +511,11 @@ class PlayerLiveTracker(QObject):
         if self.pending is not None or not self.ready or not self.running:
             return
         token, session, hwnd = self.cancel, self.session, self.hwnd
+        map_open = self.map_open
         self.pending = token
         def work():
             try:
-                pose = session.tick(hwnd, monotonic(), token.is_set)
+                pose = session.tick(hwnd, monotonic(), token.is_set, map_open=map_open)
                 reason = ("foreground-lost" if pose is None else
                           "tracking-wall-unknown" if session.engine.wall_collision_unknown else "tracking")
             except Exception as exc:

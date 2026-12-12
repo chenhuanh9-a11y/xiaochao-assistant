@@ -908,7 +908,9 @@ class ClientCoordinator(QObject):
     def _action_requested(self, action, payload):
         if action in {"bind_capture", "reselect_map", "map_reselection", "unlock_s1_candidate"}:
             self._player_tracker.clear()
-        elif action in {"map", "capture_now", "fit_manual_frame"}:
+        elif action == "map" or (action == "fit_manual_frame" and payload.get("openIntent")):
+            self._player_tracker.map_open = True
+        elif action in {"capture_now", "fit_manual_frame"}:
             self._player_tracker.pause()
         if (action in {"end_round", "stop_round", "reset_round", "bind_capture"}
                 or (action == "set_context" and (payload.get("mode"), payload.get("season", "s0")) != (self._applied_context[0], self._applied_context[2]))):
@@ -1894,8 +1896,10 @@ class ClientCoordinator(QObject):
         self.images.clear_aligned()
 
     def _revoke_runtime(self, reason):
-        if reason in ("foreground-lost", "map-key-open", "map-closed"):
-            self._player_tracker.pause(lost=reason == "foreground-lost")
+        if reason in ("map-key-open", "map-closed"):
+            self._player_tracker.map_open = reason == "map-key-open"
+        elif reason == "foreground-lost":
+            self._player_tracker.pause(lost=True)
         else:
             self._player_tracker.clear()
         self.runtime.invalidate(reason)
@@ -2139,7 +2143,8 @@ class ClientCoordinator(QObject):
             tracker.clear()
             return
         source = self.runtime.player_anchor_source(sheet["token"], tracker.frame)
-        tracker.sync(sheet, int(self._bound), not state.get("mapOpen"), source)
+        tracker.map_open = bool(state.get("mapOpen"))
+        tracker.sync(sheet, int(self._bound), True, source)
 
     def _notify_first_valid_output(self, public):
         if public.get("provisional") or public.get("identityPhase") in {"UNLOCKED", "GROUP_LOCKED"}:

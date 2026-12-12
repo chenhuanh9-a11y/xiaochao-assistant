@@ -1,5 +1,4 @@
 """Shared original V2 group ownership/validation commit; UI supplies pure adapters."""
-import time
 import numpy as np
 import cv2
 from round_layer_group import RoundLayerGroup, FLOORS as ROUND_LAYER_FLOORS
@@ -26,7 +25,7 @@ def commit_alignment_v2_round_pose(
         residual: dict | None,
         component_override: dict | None = None,
         skip_tracking_extract: bool = False,
-        normalize_route_profile_id, display_environment_signature, map_anchor_focus_point,
+        normalize_route_profile_id, display_environment_signature,
     ) -> bool:
         """Commit V2's authorized root without entering a legacy writer."""
         if not self._native_similarity_resources_ready():
@@ -92,7 +91,6 @@ def commit_alignment_v2_round_pose(
         evidence.setdefault("singlePoseOwner", True)
         if skip_tracking_extract:
             extracted = {}
-            player_author = None
             stair_candidates = []
         else:
             visible = None
@@ -105,17 +103,6 @@ def commit_alignment_v2_round_pose(
             if visible is None:
                 visible = visible_map_component(frame)
             extracted = map_reuse_evidence(frame, visible_override=visible)
-            player_author = None
-            if visible is not None:
-                marker_component = dict(visible[2], bounds=visible[1])
-                marker_point, marker_detected = map_anchor_focus_point(
-                    frame, marker_component, return_detection=True)
-                if marker_detected:
-                    try:
-                        player_author = (np.linalg.inv(render) @ np.asarray(
-                            [marker_point[0], marker_point[1], 1.0], dtype=np.float64))[:2]
-                    except np.linalg.LinAlgError:
-                        pass
             stair_candidates = live_stair_screen_candidates(frame, visible_override=visible)
         tracking = {
             "component": extracted.get("component"),
@@ -135,20 +122,6 @@ def commit_alignment_v2_round_pose(
             "renderedProfileResidual": evidence,
             "poseOrigin": str(group.pose_origin),
             "liveStairCandidates": stair_candidates,
-            "verifiedPlayerAuthorPoint": (
-                player_author.tolist() if player_author is not None else None
-            ),
-            "verifiedPlayerSourceFrameGeneration": (
-                int(getattr(self, 'current_frame_generation', 0))
-                if player_author is not None else None
-            ),
-            "verifiedPlayerSourceCycleId": (
-                getattr(self, 'active_map_cycle_id', None)
-                if player_author is not None else None
-            ),
-            "verifiedPlayerCommittedMonotonicAt": (
-                time.perf_counter() if player_author is not None else None
-            ),
         }
         if self._shared_structure_mode_enabled():
             # Each floor may display a different fallback basis. Derive the
@@ -323,74 +296,6 @@ def prime_round_layer_group_relations(
         return availability
 
 
-def map_anchor_focus_point(
-    frame: np.ndarray,
-    component: dict,
-    *, return_detection: bool = False,
-) -> np.ndarray | tuple[np.ndarray, bool]:
-    """Prefer the live player marker, otherwise the visible-map centre.
-
-    The yellow player marker is normally close to the auto-centred viewport
-    focus. Yellow room borders and door ticks are rejected by compact-component
-    geometry; if the marker is unavailable or ambiguous, the current visible
-    map centre remains a safe ranking hint only. This point never authorizes a
-    translation by itself.
-    """
-    fallback = np.asarray(component.get("center", [
-        frame.shape[1] / 2.0, frame.shape[0] / 2.0,
-    ]), dtype=np.float32).reshape(2)
-    bounds = component.get("bounds")
-    if not isinstance(bounds, (tuple, list)) or len(bounds) != 4:
-        return (fallback, False) if return_detection else fallback
-    x0, y0, x1, y1 = (int(value) for value in bounds)
-    patch = frame[y0:y1, x0:x1]
-    if patch.size == 0 or patch.ndim != 3:
-        return (fallback, False) if return_detection else fallback
-    hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
-    yellow = cv2.inRange(
-        hsv,
-        np.asarray([15, 105, 115], dtype=np.uint8),
-        np.asarray([42, 255, 255], dtype=np.uint8),
-    )
-    yellow = cv2.morphologyEx(
-        yellow, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8),
-    )
-    count, _labels, stats, centers = cv2.connectedComponentsWithStats(
-        yellow, 8,
-    )
-    candidates = []
-    scale = max(frame.shape[:2]) / 2560.0
-    for index in range(1, count):
-        _x, _y, width, height, area = (
-            int(value) for value in stats[index]
-        )
-        if not (
-            max(3, round(5 * scale)) <= area <= max(120, round(1000 * scale * scale))
-            and width <= max(18, round(52 * scale))
-            and height <= max(18, round(52 * scale))
-            and max(width, height) / max(min(width, height), 1) <= 2.8
-        ):
-            continue
-        point = np.asarray([
-            float(centers[index][0] + x0),
-            float(centers[index][1] + y0),
-        ], dtype=np.float32)
-        candidates.append((float(np.linalg.norm(point - fallback)), point, area, width, height))
-    if not candidates:
-        return (fallback, False) if return_detection else fallback
-    _, point, area, _, _ = min(candidates, key=lambda row: row[0])
-    if return_detection:
-        # The small directional tip can disconnect from the circular body.
-        # Use the body centre when that tip wins the viewport-focus ranking.
-        bodies = [(float(np.linalg.norm(center - point)), center)
-                  for _, center, size, w, h in candidates
-                  if size >= 4 * area and min(w, h) >= 0.75 * max(w, h)
-                  and size >= .45 * w * h and np.linalg.norm(center - point) <= .9 * max(w, h)]
-        if bodies:
-            point = min(bodies, key=lambda row: row[0])[1]
-    return (point, True) if return_detection else point
-
-
 def rebase_group_display_tracking(self, group, map_id, effective):
     if group is not None and group.map_id == map_id:
                 for tracked_floor, tracking in group.tracking_by_floor.items():
@@ -413,19 +318,10 @@ def rebase_group_display_tracking(self, group, map_id, effective):
                             if matrix.shape != (3, 3) or not np.isfinite(matrix).all():
                                 raise ValueError('invalid display tracking matrix')
                             rebased[key] = (matrix @ transport).tolist()
-                        point = rebased.get('verifiedPlayerAuthorPoint')
-                        if point is not None:
-                            point = np.asarray(point, dtype=np.float64)
-                            if point.shape != (2,) or not np.isfinite(point).all():
-                                raise ValueError('invalid display tracking point')
-                            projected = np.linalg.inv(transport) @ np.array([*point, 1.0])
-                            if abs(projected[2]) < 1e-12 or not np.isfinite(projected).all():
-                                raise ValueError('invalid transported display point')
-                            rebased['verifiedPlayerAuthorPoint'] = (projected[:2] / projected[2]).tolist()
                     except (OSError, ValueError, TypeError, KeyError, np.linalg.LinAlgError, cv2.error):
                         # A render cache cannot undo an already-saved selection.
                         # Drop only its author basis; retain canonical evidence.
-                        for key in ('translationMaskMatrix', 'layoutAnchorMatrix', 'verifiedPlayerAuthorPoint', 'routeDisplayBridge'):
+                        for key in ('translationMaskMatrix', 'layoutAnchorMatrix', 'routeDisplayBridge'):
                             rebased.pop(key, None)
                     tracking.clear()
                     tracking.update(rebased)

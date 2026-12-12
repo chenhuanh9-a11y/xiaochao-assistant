@@ -122,7 +122,11 @@ def test_four_captures_drive_confirmed_load_speed_and_reset(monkeypatch):
         angle = np.deg2rad(session.engine.heading_deg)
         assert y - tick(now + .16) == pytest.approx(.05 * 25 * multiplier * np.cos(angle))
         previous = multiplier
-    assert len(boxes) == 8 * 4 and len(set(boxes)) == 4
+    # The four intermediate polls must acquire only the heading crop.
+    heading_box = tuple(round(n*s) for n, s in zip(HEADING_ROI, (1024,576,1024,576)))
+    assert boxes[8::9] == [heading_box] * 4
+    full = [box for box in boxes if box != heading_box]
+    assert len(full) == 8 * 4 and len(set(full)) == 4
     crop_roi(frame, ENCUMBRANCE_ICON_ROI)[:] = 0
     tick(1.2)
     assert session.engine.ground_speed() == pytest.approx(25 * .745)
