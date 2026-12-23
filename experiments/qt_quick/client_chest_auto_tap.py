@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 import threading
 
-from PySide6.QtCore import QObject, Property, QTimer, Signal, Slot
+from PySide6.QtCore import QObject, Property, QTimer, Qt, Signal, Slot
 from client_paths import APP_ROOT, _no_links
 if str(APP_ROOT) not in sys.path:
     sys.path.insert(0, str(APP_ROOT))
@@ -35,6 +35,7 @@ class ChestAutoTapService(QObject):
         self._target = 0
         self._reserved = {}
         self._armed = self._running = self._closed = False
+        self._capturing = False
         self._bound = ""
         self._bound_identity = None
         self._key_is_down = key_is_down
@@ -183,7 +184,7 @@ class ChestAutoTapService(QObject):
         if (self._closed or owner.closing or not hwnd or not state.get("enabled")
                 or state.get("closed") or str(state.get("hwnd")) != hwnd):
             return 0, "请连接游戏并启用快捷键"
-        if owner.textEntryActive or state.get("textEntryActive") or state.get("editingBindings"):
+        if owner.textEntryActive or state.get("textEntryActive") or state.get("editingBindings") or self._capturing:
             return 0, "输入文字或录制快捷键时暂停"
         row = next((r for r in owner.gameWindows if str(r.get("hwnd")) == hwnd), None)
         if not row or not row.get("pid"):
@@ -223,20 +224,21 @@ class ChestAutoTapService(QObject):
         bound = str(self.coordinator.boundWindow or "")
         catalog_has_bound = any(str(row.get("hwnd")) == bound
                                 for row in self.coordinator.gameWindows)
-        # Discovery can temporarily omit a minimized/unreadable game while the
-        # coordinator retains its binding. Absence is not a replacement: the
-        # foreground gate below still blocks input until a verified row returns.
+        # When the game closes and reopens (new HWND/PID), pause current output
+        # and require a fresh trigger release, but keep the user's armed opt-in
+        # so auto-tap resumes automatically once the reopened game is verified.
         if self._bound and (bound != self._bound or
                 (catalog_has_bound and self._bound_identity is not None
                  and self._binding_identity() != self._bound_identity)):
-            self._armed = False
-            self._timer.stop()
             self._stop()
-            self._message = "游戏绑定已变化；核对游戏连接后点击“重新就绪”"
-            self._publish()
-            return
-        if not self._bound and self.coordinator.boundWindow:
-            self._bound = str(self.coordinator.boundWindow)
+            self._bound = bound
+            self._bound_identity = self._binding_identity() if catalog_has_bound else None
+            if not bound:
+                self._message = "已保持开启；游戏已关闭，重新打开游戏后自动恢复"
+                self._publish()
+                return
+        if not self._bound and bound:
+            self._bound = bound
         if self._bound and self._bound_identity is None and catalog_has_bound:
             self._bound_identity = self._binding_identity()
         # Releases continue on the native owner after end-round. A late native
@@ -306,6 +308,7 @@ class ChestAutoTapService(QObject):
     def update(self, enabled, hold_key, tap_key, interval):
         if self._closed:
             return dict(success=False, message="客户端正在关闭")
+        prev_armed = self._armed
         self._stop()
         self._armed = False
         self._timer.stop()
@@ -324,26 +327,94 @@ class ChestAutoTapService(QObject):
                                           tapKey=tap_key, intervalMs=interval))
         self._message = result.get("message", "")
         if result.get("success") and enabled:
-            state = self.input.snapshot
-            if (self.coordinator.boundWindow and state.get("enabled")
-                    and str(state.get("hwnd")) == str(self.coordinator.boundWindow)):
-                try:
-                    merge_save(self._intent_path, INTENT_SCHEMA, dict(enabled=True))
-                except OSError:
-                    self._message = "开启偏好保存失败，连点保持停止；请检查配置文件"
-                    self._publish()
-                    return dict(success=False, message=self._message)
-                self._saved_enabled = True
-                self._armed = True
-                self._bound = str(self.coordinator.boundWindow)
-                self._bound_identity = self._binding_identity()
-                self._timer.start()
-                self.pollOnce()
-            else:
-                result = dict(success=False, message="请先连接游戏并启用快捷键，再开启开箱连点")
-                self._message = result["message"]
+            try:
+                merge_save(self._intent_path, INTENT_SCHEMA, dict(enabled=True))
+            except OSError:
+                self._message = "开启偏好保存失败，连点保持停止；请检查配置文件"
+                self._publish()
+                return dict(success=False, message=self._message)
+            self._saved_enabled = True
+            self._armed = True
+            self._bound = str(self.coordinator.boundWindow or "")
+            self._bound_identity = self._binding_identity() if self._bound else None
+            if not self._bound:
+                self._message = "已开启；等待游戏连接后自动生效"
+            self._timer.start()
+            self.pollOnce()
+        elif enabled and prev_armed and not result.get("success"):
+            # Rejected key/interval edit keeps prior valid settings armed.
+            self._armed = True
+            self._timer.start()
         self._publish()
         return result
+
+    @Slot(bool)
+    def setCapturing(self, active):
+        if self._closed:
+            return
+        flag = bool(active)
+        if self._capturing == flag:
+            return
+        self._capturing = flag
+        if flag:
+            self._stop()
+        self.pollOnce()
+
+    @staticmethod
+    def _qt_key_to_name(qt_key: int, text: str = "") -> str:
+        if Qt.Key_F1 <= qt_key <= Qt.Key_F12:
+            return f"F{qt_key - Qt.Key_F1 + 1}"
+        if Qt.Key_A <= qt_key <= Qt.Key_Z:
+            return chr(ord("A") + (qt_key - Qt.Key_A))
+        if Qt.Key_0 <= qt_key <= Qt.Key_9:
+            return chr(ord("0") + (qt_key - Qt.Key_0))
+        if qt_key == Qt.Key_Space:
+            return "Space"
+        if qt_key == Qt.Key_Tab:
+            return "Tab"
+        if qt_key in (Qt.Key_Return, Qt.Key_Enter):
+            return "Enter"
+        cleaned = str(text or "").strip().upper()
+        if len(cleaned) == 1 and cleaned in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789":
+            return cleaned
+        return ""
+
+    @Slot(str, int, str, result="QVariantMap")
+    def captureKey(self, target, qt_key, text):
+        if self._closed:
+            return dict(success=False, message="客户端正在关闭")
+        name = self._qt_key_to_name(int(qt_key), str(text or ""))
+        return self._apply_captured_key(str(target), name)
+
+    @Slot(str, int, result="QVariantMap")
+    def captureMouse(self, target, qt_button):
+        if self._closed:
+            return dict(success=False, message="客户端正在关闭")
+        btn = int(qt_button)
+        if btn == Qt.BackButton.value:
+            name = "鼠标侧键 1"
+        elif btn == Qt.ForwardButton.value:
+            name = "鼠标侧键 2"
+        else:
+            name = ""
+        return self._apply_captured_key(str(target), name)
+
+    def _apply_captured_key(self, target: str, name: str) -> dict:
+        if target == "hold":
+            if name not in TRIGGER_VKS:
+                self._message = "按住触发支持字母、数字、F1–F12、Space、Tab、Enter 或鼠标侧键"
+                self._publish()
+                return dict(success=False, message=self._message)
+            cur = self._service.snapshot()
+            return self.update(self._saved_enabled, name, str(cur.get("tapKey") or "F"), str(cur.get("intervalMs") or 90))
+        if target == "tap":
+            if name not in TAP_KEYS:
+                self._message = "连发按键支持字母、数字、Space、Tab 或 Enter"
+                self._publish()
+                return dict(success=False, message=self._message)
+            cur = self._service.snapshot()
+            return self.update(self._saved_enabled, str(cur.get("holdKey") or "F8"), name, str(cur.get("intervalMs") or 90))
+        return dict(success=False, message="未知按键项")
 
     @Slot()
     def _settings_saved(self):
