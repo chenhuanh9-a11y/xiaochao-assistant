@@ -1415,7 +1415,7 @@ class LiveRuntime:
                 self._notify("s1-candidate-pool-changed", reason="s1-pool-created",
                     **pool.snapshot(), privateResourceDigest=catalog.resource_key)
             recovery_revision = pool.recovery_revision if private_enabled else None
-            recovery_scan = bool(private_enabled and pool.recovery_pending)
+            recovery_scan = bool(private_enabled and pool.recovery_pending and not pool.locked_id)
             if recovery_scan:
                 preferred = prior_source = None
             if private_enabled:
@@ -1445,6 +1445,7 @@ class LiveRuntime:
         scan_plan, scan_revision = (), None
         pose_priors = {}
         prior_binding = {}
+        sync_private_done = False
 
         def owns_ticket():
             return (self._stream_owner is owner and epoch == self._epoch
@@ -1606,6 +1607,54 @@ class LiveRuntime:
                             prior_reason = "pose-prior-scope-rejected"
                 except (ValueError, TypeError, KeyError, OSError):
                     pass  # A missing/unbound hint leaves the original full fit.
+            coord_rec = getattr(engine, "qt_s1_coordinate_recognition", None)
+            if (private_enabled and not pool.locked_id and not recovery_scan
+                    and len(pool.remaining) > 1 and coord_rec is not None
+                    and getattr(coord_rec.observer.filter, "has_warm_pool", None) is not None
+                    and coord_rec.observer.filter.has_warm_pool(pool.remaining, str(floor))):
+                with self._lock:
+                    sync_before = tuple(pool.remaining)
+                    sync_rev = pool.revision
+                    sync_scale_hint = None
+                    steady_sig_pre = self._steady_signature(captured)
+                    for key, entry in self._s1_steady_scales.items():
+                        if (key[1] == str(floor) and key[2] == tuple(frame.shape[:2])
+                                and key[3] == steady_sig_pre
+                                and entry.get("scope") == preference_scope
+                                and entry.get("resource_key") == catalog.resource_key):
+                            sync_scale_hint = entry.get("scale")
+                            break
+                try:
+                    if getattr(private_prepare, "_accepts_scale_hint", False):
+                        sync_ev = private_prepare(frame, sync_before, str(floor),
+                            cancelled=obsolete, scale_hint=sync_scale_hint)
+                    else:
+                        sync_ev = private_prepare(frame, sync_before, str(floor),
+                            cancelled=obsolete)
+                except Exception:
+                    sync_ev = None
+                if (isinstance(sync_ev, dict) and not obsolete()
+                        and (sync_ev.get("mode"), sync_ev.get("resourceKey"), sync_ev.get("floor"))
+                            == (catalog.mode, catalog.resource_key, str(floor))):
+                    sync_private_done = True
+                    with self._lock:
+                        if current() and self._s1_private_pool is pool and pool.revision == sync_rev:
+                            was_locked = pool.locked_id
+                            obs_reason = pool.observe(sync_ev)
+                            if obs_reason == "private-contradiction-recovery":
+                                self._private_contradiction_recovered(pool, was_locked, sync_ev, catalog)
+                            elif obs_reason == "private-pool-updated" and tuple(pool.remaining) != sync_before:
+                                self._notify("s1-candidate-pool-changed", reason=obs_reason,
+                                    **pool.snapshot(), privateResourceDigest=catalog.resource_key)
+                            if sync_ev.get("coordinateVerified") is True:
+                                for mid in pool.remaining:
+                                    mat = coord_rec.observer.filter.reference_to_client(sync_ev, mid, str(floor))
+                                    if mat is not None:
+                                        pose_priors.setdefault((mid, str(floor)), mat)
+                            if len(pool.remaining) == 1:
+                                preferred = pool.remaining[0]
+                            elif preferred not in pool.remaining:
+                                preferred = None
             allow_preferred_fast = (
                 not recovery_scan
                 and payload.get("forceCatalogue") is not True
@@ -1907,7 +1956,7 @@ class LiveRuntime:
             # A valid captured frame remains historical evidence after an
             # ordinary close, even if first paint lost the race. No UI authority
             # follows it. Queue ordering is capture admission, not finish time.
-            if private_enabled and not (pool.retain_locked_identity and pool.locked_id):
+            if private_enabled and not sync_private_done and not (pool.retain_locked_identity and pool.locked_id):
                 self._enqueue_private_observation(pool, engine, catalog, captured, frame, str(floor),
                     digest, epoch, frame_id, round_id, cycle, payload, private_sequence,
                     initial_scale_hint=immediate_scale)
@@ -1952,6 +2001,27 @@ class LiveRuntime:
                     continue
                 seen.add(id(eng))
                 EngineFactories._release_engine_caches(eng)
+
+    def _maybe_prewarm_s1_floor(self, engine, floor):
+        coord_rec = getattr(engine, "qt_s1_coordinate_recognition", None)
+        if coord_rec is None or not callable(getattr(coord_rec, "prepare_static_floor", None)):
+            return
+        flt = getattr(getattr(coord_rec, "observer", None), "filter", None)
+        if flt is None or flt.has_warm_pool(coord_rec.catalog.map_ids, str(floor)):
+            return
+        key = (id(coord_rec), str(floor))
+        if getattr(self, "_s1_prewarm_inflight", None) == key:
+            return
+        self._s1_prewarm_inflight = key
+        def _warm():
+            try:
+                coord_rec.prepare_static_floor(str(floor), cancelled=lambda: self._engine is not engine)
+            except Exception:
+                pass
+            finally:
+                if getattr(self, "_s1_prewarm_inflight", None) == key:
+                    self._s1_prewarm_inflight = None
+        threading.Thread(target=_warm, name=f"s1-prewarm-{floor}", daemon=True).start()
 
     def _clear_private_pool(self):
         self._s1_private_pool = None
@@ -7042,6 +7112,9 @@ class LiveRuntime:
                           floor=floor, layoutFamily="s1-vertical", controlAxis="vertical")
             if opened:
                 self._latest_map_frame = (frame, engine.pack.mode, floor_read)
+            warm_floor = floor or (contract.floor_id_for(selected) if (contract and type(selected) is int and selected in allowed_vals) else None)
+            if warm_floor in ("-1", "-2", "-3"):
+                self._maybe_prewarm_s1_floor(engine, warm_floor)
             self._remember_control_observation(frame, engine.pack.mode, result, floor_read)
             self._recognition_diagnostic("map-floor-observation", floor_read["reason"],
                 observation=result, floorRead=floor_read, elapsedMs=(time.monotonic()-started)*1000)

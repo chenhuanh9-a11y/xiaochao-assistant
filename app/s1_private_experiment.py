@@ -91,6 +91,7 @@ class PrivateRoundPool:
                 and len(self.eliminated) == len(self.map_ids) - 1):
             changed = self.locked_id != map_id
             self.locked_id = map_id
+            self.recovery_pending = False
             if changed:
                 self.revision += 1
             return changed
@@ -181,7 +182,8 @@ class PrivateCoordinateObserver:
                     if context is None:
                         continue
                     chain_count = len(observed_corner_chains(frame, context))
-                    if chain_count >= 6:
+                    area = int((visible[2] or {}).get("area", 0)) if len(visible) > 2 else 0
+                    if chain_count >= 6 or (chain_count >= 4 and area >= 15000):
                         contexts.append(context)
                     elif gate_located and chain_count >= 2:
                         vx0, vy0, vx1, vy1 = context["observationBounds"]
