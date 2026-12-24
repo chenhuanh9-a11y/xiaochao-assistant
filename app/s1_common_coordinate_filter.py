@@ -505,6 +505,7 @@ class CommonCoordinateFilter:
                         bk = (int(round(s * 40)), int(round(tr[0] / 12.0)), int(round(tr[1] / 12.0)))
                         buckets.setdefault(bk, []).append((s, float(tr[0]), float(tr[1])))
                 top_clusters = sorted(buckets.items(), key=lambda kv: len(kv[1]), reverse=True)[:10]
+                obs_dil = cv2.dilate(obs_mask, np.ones((25, 25), np.uint8)) > 0
                 hough_domains = []
                 seen_hough = set()
                 for _bk, votes in top_clusters:
@@ -517,7 +518,18 @@ class CommonCoordinateFilter:
                     ty = float(np.median([x[2] for x in votes]))
                     ci = np.rint(common_int_pts * s + np.array([tx, ty])).astype(int)
                     in_c = (ci[:, 0] >= 0) & (ci[:, 0] < ow) & (ci[:, 1] >= 0) & (ci[:, 1] < oh)
-                    if int(in_c.sum()) < 15 or float(obs_mask[ci[in_c, 1], ci[in_c, 0]].mean()) < 0.08:
+                    if int(in_c.sum()) < 15 or float(obs_mask[ci[in_c, 1], ci[in_c, 0]].mean()) < 0.12:
+                        continue
+                    # Verify the explored portion of the mine pit's 100%-shared walls actually matches obs_edge
+                    proj = np.rint(shared_pts * s + np.array([tx, ty])).astype(int)
+                    in_b = (proj[:, 0] >= 0) & (proj[:, 0] < ow) & (proj[:, 1] >= 0) & (proj[:, 1] < oh)
+                    if int(in_b.sum()) < 10:
+                        continue
+                    exp_mask = obs_dil[proj[in_b, 1], proj[in_b, 0]]
+                    exp_pts = proj[in_b][exp_mask]
+                    if len(exp_pts) < 10:
+                        continue
+                    if float((obs_edge_dist[exp_pts[:, 1], exp_pts[:, 0]] <= 6.0).mean()) < 0.45:
                         continue
                     centers = u_pts * s + np.array([tx, ty])
                     src_l = []
@@ -534,8 +546,9 @@ class CommonCoordinateFilter:
                             used_s.add(si)
                             src_l.append(u_pts[si])
                             obs_l.append(qpt)
+                    min_corners = 6 if len(votes) >= 3 else 8
                     key = tuple(sorted(used_s))
-                    if len(src_l) < 6 or key in seen_hough:
+                    if len(src_l) < min_corners or key in seen_hough:
                         continue
                     seen_hough.add(key)
                     dom = CommonCoordinateFilter._domain_from_vertices(src_l, obs_l, error=3.0)

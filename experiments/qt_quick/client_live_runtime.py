@@ -1848,7 +1848,7 @@ class LiveRuntime:
                 retry_full = False
                 with self._lock:
                     if (current() and self._s1_private_pool is pool and pool.revision == scan_revision
-                            and not pool.locked_id and not pool.retain_locked_identity):
+                            and not pool.locked_id):
                         pool.restore()
                         retry_full = True
                         preferred = None
