@@ -636,6 +636,130 @@ def build_mode_package(
         "resourceKind": "native-similarity-groups",
         "groups": [],
     })
+
+    # Derive cross-floor stairs & non-door room barriers directly from game layout + geometry.json
+    stairs_maps: dict[str, list[dict]] = {}
+    barriers_maps: dict[str, dict[str, list[list[float]]]] = {}
+    src_cfg_path = delivery_root / "source" / "map-configs.json"
+    if src_cfg_path.is_file():
+        src_cfg = json.loads(src_cfg_path.read_text(encoding="utf-8"))
+        rdefs = src_cfg.get("roomDefinitions") or {}
+        mcfgs = src_cfg.get("minimapConfigs") or {}
+        layouts_map = src_cfg.get("layouts") or {}
+
+        def _vox_w(v, pos, rot):
+            x, y, z = v
+            a, b = [(x, z), (z, -x - 1), (-x - 1, -z - 1), (-z - 1, x)][rot % 4]
+            return (a + pos[0], y + pos[1], b + pos[2])
+
+        for map_dir in map_dirs:
+            mid = map_dir.name
+            layout_rec = layouts_map.get(mid)
+            if not layout_rec:
+                continue
+            rooms_raw = layout_rec.get("room_data") or []
+            geo_by_sh: dict[int, dict] = {}
+            fl_barriers: dict[str, list[list[float]]] = {}
+            for fl_dir_name, gfloor, sh in FLOOR_DIR_TO_GAME:
+                gp = map_dir / fl_dir_name / "geometry.json"
+                if not gp.is_file():
+                    continue
+                fg = json.loads(gp.read_text(encoding="utf-8"))
+                geo_by_sh[sh] = fg
+                tx = fg["imageToMapPlaneXZ"][0][2]
+                ty = fg["imageToMapPlaneXZ"][1][2]
+                occ: dict[tuple[int, int], int] = {}
+                for ridx, (rid, pos, rot) in enumerate(rooms_raw):
+                    lf = sh - pos[1]
+                    if not mcfgs.get(f"{rid}_{lf}", {}).get("image_path"):
+                        continue
+                    for v in (rdefs.get(str(rid)) or {}).get("room_voxels") or ():
+                        wx, wy, wz = _vox_w(v, pos, rot)
+                        if wy == sh:
+                            occ[(wx, wz)] = ridx
+                door_edges = set()
+                for d in fg.get("sourceDoors") or ():
+                    a, b = d["owner"]["worldVoxels"]
+                    door_edges.add(tuple(sorted([(a[0], a[2]), (b[0], b[2])])))
+                segs: list[list[float]] = []
+                seen_e = set()
+                for (vx, vz), r1 in occ.items():
+                    for dx, dz in ((1, 0), (0, 1)):
+                        nb = (vx + dx, vz + dz)
+                        r2 = occ.get(nb)
+                        if r2 is None or r2 == r1:
+                            continue
+                        ek = ((vx, vz), nb)
+                        if ek in seen_e or ek in door_edges:
+                            continue
+                        seen_e.add(ek)
+                        if dx == 1:
+                            x = (vx + 1) * 60.0 - tx
+                            segs.append([round(x, 1), round(ty - vz * 60.0, 1), round(x, 1), round(ty - (vz + 1) * 60.0, 1)])
+                        else:
+                            y = ty - (vz + 1) * 60.0
+                            segs.append([round(vx * 60.0 - tx, 1), round(y, 1), round((vx + 1) * 60.0 - tx, 1), round(y, 1)])
+                if segs:
+                    fl_barriers[gfloor] = segs
+            if fl_barriers:
+                barriers_maps[mid] = fl_barriers
+
+            # Cross-floor stairs from multi-floor room instances
+            m_stairs: list[dict] = []
+            for ridx, (rid, pos, rot) in enumerate(rooms_raw):
+                rd = rdefs.get(str(rid)) or {}
+                drawn_shs = sorted({
+                    pos[1] + v[1]
+                    for v in rd.get("room_voxels") or ()
+                    if mcfgs.get(f"{rid}_{v[1]}", {}).get("image_path") and (pos[1] + v[1]) in geo_by_sh
+                })
+                if len(drawn_shs) < 2:
+                    continue
+                pts: dict[int, tuple[str, float, float]] = {}
+                for sh in drawn_shs:
+                    fg = geo_by_sh[sh]
+                    r_doors = [d["center"] for d in fg.get("doors") or () if d.get("ownerRoomIndex") == ridx or d.get("connectedRoomIndex") == ridx]
+                    if r_doors:
+                        cx = sum(p[0] for p in r_doors) / len(r_doors)
+                        cy = sum(p[1] for p in r_doors) / len(r_doors)
+                    else:
+                        pl = next((p for p in fg.get("placements") or () if p.get("roomIndex") == ridx), None)
+                        if pl is None:
+                            continue
+                        b = fg["boundsNativeArt"]
+                        cx = (pl["x"] + pl["W"] / 2.0 - b["minX"]) * 60.0 / 128.0
+                        cy = (pl["y"] + pl["H"] / 2.0 - b["minY"]) * 60.0 / 128.0
+                    pts[sh] = (str(fg["gameFloor"]), round(cx, 1), round(cy, 1))
+                for s1, s2 in zip(drawn_shs, drawn_shs[1:]):
+                    if s1 in pts and s2 in pts:
+                        f1, x1, y1 = pts[s1]
+                        f2, x2, y2 = pts[s2]
+                        m_stairs.append({
+                            "from": {"floor": f1, "x": x1, "y": y1},
+                            "to": {"floor": f2, "x": x2, "y": y2},
+                            "bidirectional": True,
+                            "label": str(rd.get("annotation") or rid),
+                        })
+            if m_stairs:
+                stairs_maps[mid] = m_stairs
+
+    if stairs_maps:
+        interfaces["stairs"] = "references/cross-floor-stairs.json"
+        base_files["references/cross-floor-stairs.json"] = _encode_json({
+            "schema": "xingtu-cross-floor-stairs-v1",
+            "sourceVersion": source_version,
+            "maps": stairs_maps,
+        })
+    if barriers_maps:
+        interfaces["navBarriers"] = "references/nav-barriers.json"
+        base_files["references/nav-barriers.json"] = _encode_json({
+            "schema": "xingtu-nav-barriers-v1",
+            "sourceVersion": source_version,
+            "maps": barriers_maps,
+        })
+    # Re-encode manifests with updated interfaces (stairs & navBarriers)
+    base_files["native-map-manifest.json"] = _encode_json(native_manifest_doc)
+    base_files["resource-context.json"] = _encode_json(context_doc)
     base_files["s1-private-assets/s1_entrance_coordinate_index.json"] = _encode_json({
         "schema": "s1-common-entrance-coordinate-index-v1",
         "sourceVersion": source_version,

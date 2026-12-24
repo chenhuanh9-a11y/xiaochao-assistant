@@ -100,13 +100,21 @@ class _WalkableFloor:
     """Lazy 8-connected walkable grid built from a floor's binary clean_mask,
     optionally enriched with true game room polygons."""
 
-    def __init__(self, image_size: tuple[int, int], mask_path: Path | None, *, true_rooms: dict | None = None):
+    def __init__(
+        self,
+        image_size: tuple[int, int],
+        mask_path: Path | None,
+        *,
+        true_rooms: dict | None = None,
+        nav_barriers: list | None = None,
+    ):
         self.image_size = image_size
         self._mask_path = mask_path
         self._grid: np.ndarray | None = None
         self._penalty: np.ndarray | None = None
         self._step = _GRID_STEP
         self._true_rooms_raw = true_rooms if isinstance(true_rooms, dict) and true_rooms.get("rooms") else None
+        self._nav_barriers = list(nav_barriers) if nav_barriers else []
         self._rooms: dict[str, dict] = {}
         self._room_polygons_np: list[tuple[str, np.ndarray]] = []
         self._rooms_ready = False
@@ -132,6 +140,18 @@ class _WalkableFloor:
             return
         small = cv2.resize(mask, (gw, gh), interpolation=cv2.INTER_AREA)
         walkable = (small > 0).astype(np.uint8)
+        if self._nav_barriers:
+            # Carve non-door shared walls between adjacent rooms so A* never shortcuts through solid partitions.
+            s = float(self._step)
+            for seg in self._nav_barriers:
+                if not isinstance(seg, (list, tuple)) or len(seg) != 4:
+                    continue
+                x1, y1, x2, y2 = (float(seg[0]), float(seg[1]), float(seg[2]), float(seg[3]))
+                gx1 = max(0, min(gw - 1, int(round(x1 / s))))
+                gy1 = max(0, min(gh - 1, int(round(y1 / s))))
+                gx2 = max(0, min(gw - 1, int(round(x2 / s))))
+                gy2 = max(0, min(gh - 1, int(round(y2 / s))))
+                cv2.line(walkable, (gx1, gy1), (gx2, gy2), 0, thickness=2)
         dist = cv2.distanceTransform(walkable, cv2.DIST_L2, 3)
         # Prefer corridor centers: cells right against walls incur a soft penalty.
         penalty = np.where(walkable > 0, 2.2 / (dist + 0.6), 0.0).astype(np.float32)
@@ -392,6 +412,7 @@ class _ImportedStructureGraph:
                 row["size"],
                 row.get("mask_cache"),
                 true_rooms=row.get("true_rooms"),
+                nav_barriers=row.get("nav_barriers"),
             )
         # Optional cross-floor stair transitions declared by the structure package.
         self.stairs: list[dict] = list(library._maps[map_id].get("stairs") or ())
@@ -666,6 +687,23 @@ class ImportedStructureRouteLibrary:
                         rooms_by_map_floor = {}
                 self._has_true_rooms = bool(rooms_by_map_floor)
 
+                barriers_by_map_floor: dict[tuple[str, str], list] = {}
+                barriers_rel = interfaces.get("navBarriers")
+                for candidate_rel in ([barriers_rel] if barriers_rel else []) + ["references/nav-barriers.json"]:
+                    if barriers_by_map_floor or not candidate_rel:
+                        break
+                    try:
+                        bdoc = reader.json(candidate_rel)
+                        bmaps = bdoc.get("maps") if isinstance(bdoc, dict) else None
+                        if isinstance(bmaps, dict):
+                            for bmid, bfloors in bmaps.items():
+                                if isinstance(bfloors, dict):
+                                    for bfid, segs in bfloors.items():
+                                        if isinstance(segs, list) and segs:
+                                            barriers_by_map_floor[(str(bmid), str(bfid))] = segs
+                    except (OSError, ValueError, KeyError, TypeError):
+                        barriers_by_map_floor = {}
+
                 version_dir = self.cache_root / f"{self.scope.season}_{self.scope.runtime_mode}_{comp_ref.manifest_sha256[:12]}"
                 version_dir.mkdir(parents=True, exist_ok=True)
                 self.root = version_dir
@@ -711,6 +749,7 @@ class ImportedStructureRouteLibrary:
                                 mask_cache=mask_cache,
                                 display_rel=display_rel,
                                 true_rooms=rooms_by_map_floor.get((mid, fid)),
+                                nav_barriers=barriers_by_map_floor.get((mid, fid)),
                             )
                     if floor_entries:
                         self._maps[mid] = dict(name=name, floors=floor_entries, stairs=stairs_by_map.get(mid, []))
