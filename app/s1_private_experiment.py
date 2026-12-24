@@ -183,7 +183,11 @@ class PrivateCoordinateObserver:
                         continue
                     chain_count = len(observed_corner_chains(frame, context))
                     area = int((visible[2] or {}).get("area", 0)) if len(visible) > 2 else 0
-                    if chain_count >= 6 or (chain_count >= 4 and area >= 15000):
+                    valid_corners = 0
+                    if chain_count < 6 and area >= 15000:
+                        from single_map_structure import current_part
+                        valid_corners = sum(1 for n in (current_part(frame, context, "nodes") or ()) if n.get("valid"))
+                    if chain_count >= 6 or (area >= 15000 and (chain_count >= 4 or valid_corners >= 8)):
                         contexts.append(context)
                     elif gate_located and chain_count >= 2:
                         vx0, vy0, vx1, vy1 = context["observationBounds"]

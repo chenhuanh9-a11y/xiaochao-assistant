@@ -82,7 +82,8 @@ class CommonCoordinateFilter:
             job = dict(items=[], masks=[], edges=[], fields=[], void_fields=[], keep=[], chain_index=0,
                        union_chains=[], union_rays=[], union_seen=set(), union_map=0,
                        union_node=0, vertex_map=0, vertex_seen={}, vertex_pts=[], vertex_rays=[],
-                       near_chains=[], near_rays=[], near_seen=set())
+                       near_chains=[], near_rays=[], near_seen=set(),
+                       seg_p0=[], seg_p1=[], seg_r0=[], seg_r1=[], seg_seen=set())
             self._pool_pending[pool_key] = job
         self._pool_pending.move_to_end(pool_key)
         items = job['items']
@@ -214,8 +215,8 @@ class CommonCoordinateFilter:
         if job['common_template'] is not None:
             cx0, cy0 = job['common_template']['commonXY0']
             ch0, cw0 = job['common_template']['commonCrop'].shape
-            x_lo, y_lo = cx0 - 900, cy0 - 900
-            x_hi, y_hi = cx0 + cw0 + 900, cy0 + ch0 + 900
+            x_lo, y_lo = cx0 - 1100, cy0 - 1100
+            x_hi, y_hi = cx0 + cw0 + 1100, cy0 + ch0 + 1100
             while job['vertex_map'] < len(masks):
                 if cancelled():
                     return None
@@ -233,6 +234,18 @@ class CommonCoordinateFilter:
                         job['vertex_pts'].append(pt)
                         job['vertex_rays'].append(rays)
                     if x_lo <= pt[0] <= x_hi and y_lo <= pt[1] <= y_hi:
+                        n1 = nodes[node['next']]
+                        if n1['valid']:
+                            p1 = np.asarray(n1['point'], float)
+                            if float(np.linalg.norm(p1 - pt)) >= 25.0:
+                                sk = (int(round(pt[0])), int(round(pt[1])),
+                                      int(round(p1[0])), int(round(p1[1])))
+                                if sk not in job['seg_seen']:
+                                    job['seg_seen'].add(sk)
+                                    job['seg_p0'].append(pt)
+                                    job['seg_p1'].append(p1)
+                                    job['seg_r0'].append(rays)
+                                    job['seg_r1'].append(np.asarray(n1['rays'], float))
                         idxs = (node['previous'], ni, node['next'])
                         if all(nodes[i]['valid'] for i in idxs):
                             ch = np.asarray([nodes[i]['point'] for i in idxs], float)
@@ -251,6 +264,12 @@ class CommonCoordinateFilter:
             near_c = np.asarray(job['near_chains'], dtype=np.float32).reshape(-1, 3, 2)
             near_r = np.asarray(job['near_rays'], dtype=np.float32).reshape(-1, 2, 2)
             near_lens = np.linalg.norm(near_c[:, [0, 2]] - near_c[:, 1, None], axis=2) if len(near_c) else np.empty((0, 2), dtype=np.float32)
+            sp0 = np.asarray(job['seg_p0'], dtype=np.float32).reshape(-1, 2)
+            sp1 = np.asarray(job['seg_p1'], dtype=np.float32).reshape(-1, 2)
+            sr0 = np.asarray(job['seg_r0'], dtype=np.float32).reshape(-1, 2, 2)
+            sr1 = np.asarray(job['seg_r1'], dtype=np.float32).reshape(-1, 2, 2)
+            slens = np.linalg.norm(sp1 - sp0, axis=1) if len(sp0) else np.empty((0,), dtype=np.float32)
+            sdirs = ((sp1 - sp0) / np.maximum(slens[:, None], 1e-6)) if len(sp0) else np.empty((0, 2), dtype=np.float32)
             common_template = dict(
                 common_template,
                 unionVertices=np.asarray(job['vertex_pts'], dtype=np.float32).reshape(-1, 2),
@@ -259,6 +278,7 @@ class CommonCoordinateFilter:
                 nearMineRays=near_r,
                 nearMineLengths=near_lens,
                 nearMineRatios=(near_lens[:, 0] / np.maximum(near_lens[:, 1], 1e-6)) if len(near_c) else np.empty((0,), dtype=np.float32),
+                segP0=sp0, segP1=sp1, segR0=sr0, segR1=sr1, segLens=slens, segDirs=sdirs,
             )
         data = dict(ids=tuple(ids), floor=floor, origin=lo, shape=shape,
                     prepared=PreparedStructure(job['distance'], prepared.chains[job['keep']], prepared.rays[job['keep']], prepared.pitch, prepared.shape),
@@ -425,10 +445,12 @@ class CommonCoordinateFilter:
         u_rays = tmpl_info['unionVertexRays']
         if len(u_pts) < 6:
             return []
-        from single_map_structure import observed_corner_chains
+        from single_map_structure import observed_corner_chains, current_part
         from structure_observation import observed_wall_fragment_edges
+        all_nodes = current_part(frame, ctx, 'nodes') or []
+        valid_nodes = [n for n in all_nodes if n.get('valid')]
         query = observed_corner_chains(frame, ctx)
-        if len(query) < 4:
+        if len(query) < 4 and len(valid_nodes) < 8:
             return []
         obs_edge = observed_wall_fragment_edges(frame, ctx)
         obs_mask = (ctx['query'] > 0).astype(np.uint8)
@@ -442,6 +464,89 @@ class CommonCoordinateFilter:
             _hyp, _matrix, ev = dom
             sr = ev.get('scaleRange') or []
             return bool(len(sr) == 2 and sr[0] > 0 and (sr[1] / sr[0]) <= 1.12)
+
+        # Stage A0: Fast (~12ms) 2-corner straight-wall Hough matcher for partial fog
+        # exploration (works even when 3-point chains collapse to 0 or 1 due to icons/fog).
+        sp0 = tmpl_info.get('segP0')
+        if sp0 is not None and len(sp0) and 8 <= len(valid_nodes) <= 90:
+            sr0 = tmpl_info['segR0']
+            sr1 = tmpl_info['segR1']
+            slens = tmpl_info['segLens']
+            sdirs = tmpl_info['segDirs']
+            q_segs = []
+            for n0 in all_nodes:
+                if not n0.get('valid'):
+                    continue
+                n1 = all_nodes[n0['next']]
+                if not n1.get('valid'):
+                    continue
+                p0 = np.asarray(n0['point'], float)
+                p1 = np.asarray(n1['point'], float)
+                seg_l = float(np.linalg.norm(p1 - p0))
+                if seg_l >= 15.0:
+                    q_segs.append((p0, seg_l, (p1 - p0) / seg_l, n0['rays'], n1['rays']))
+            if len(q_segs) >= 3:
+                buckets = {}
+                sh_ok = isinstance(scale_hint, (int, float)) and 0.15 <= float(scale_hint) <= 1.5
+                sh_val = float(scale_hint) if sh_ok else 0.0
+                for qp0, q_len, qd, qr0, qr1 in q_segs:
+                    if cancelled():
+                        return []
+                    ok = (((sdirs @ qd) >= 0.98)
+                          & (np.min(np.sum(sr0 * qr0, axis=2), axis=1) >= 0.94)
+                          & (np.min(np.sum(sr1 * qr1, axis=2), axis=1) >= 0.94))
+                    for si in np.flatnonzero(ok):
+                        s = q_len / float(slens[si])
+                        if not (0.20 <= s <= 1.25):
+                            continue
+                        if sh_ok and not (sh_val * 0.90 <= s <= sh_val * 1.10):
+                            continue
+                        tr = qp0 - sp0[si] * s
+                        bk = (int(round(s * 40)), int(round(tr[0] / 12.0)), int(round(tr[1] / 12.0)))
+                        buckets.setdefault(bk, []).append((s, float(tr[0]), float(tr[1])))
+                top_clusters = sorted(buckets.items(), key=lambda kv: len(kv[1]), reverse=True)[:10]
+                hough_domains = []
+                seen_hough = set()
+                for _bk, votes in top_clusters:
+                    if cancelled():
+                        return []
+                    if len(votes) < 2:
+                        break
+                    s = float(np.median([x[0] for x in votes]))
+                    tx = float(np.median([x[1] for x in votes]))
+                    ty = float(np.median([x[2] for x in votes]))
+                    ci = np.rint(common_int_pts * s + np.array([tx, ty])).astype(int)
+                    in_c = (ci[:, 0] >= 0) & (ci[:, 0] < ow) & (ci[:, 1] >= 0) & (ci[:, 1] < oh)
+                    if int(in_c.sum()) < 15 or float(obs_mask[ci[in_c, 1], ci[in_c, 0]].mean()) < 0.08:
+                        continue
+                    centers = u_pts * s + np.array([tx, ty])
+                    src_l = []
+                    obs_l = []
+                    used_s = set()
+                    for node in valid_nodes:
+                        qpt = np.asarray(node['point'], float)
+                        cand = np.flatnonzero(np.sum((centers - qpt) ** 2, axis=1) <= 10.0 ** 2)
+                        if not len(cand):
+                            continue
+                        cand = cand[np.min(np.sum(u_rays[cand] * node['rays'], axis=2), axis=1) >= 0.94]
+                        if len(cand) == 1 and int(cand[0]) not in used_s:
+                            si = int(cand[0])
+                            used_s.add(si)
+                            src_l.append(u_pts[si])
+                            obs_l.append(qpt)
+                    key = tuple(sorted(used_s))
+                    if len(src_l) < 6 or key in seen_hough:
+                        continue
+                    seen_hough.add(key)
+                    dom = CommonCoordinateFilter._domain_from_vertices(src_l, obs_l, error=3.0)
+                    if dom is not None and _is_narrow_domain(dom):
+                        hough_domains.append(dom)
+                    if len(hough_domains) >= 4:
+                        break
+                if hough_domains:
+                    first_m = hough_domains[0][1]
+                    if all(np.max(np.linalg.norm((extent @ (d[1] - first_m).T)[:, :2], axis=1)) <= 6.0 for d in hough_domains[1:]):
+                        return hough_domains
 
         # Stage A: Fast (<15ms) near-mine-pit branch-chain seeder for partial exploration
         # (<=30 observed chains, e.g. player explored mine pit + 1-2 side branches in fog).
