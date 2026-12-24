@@ -28,6 +28,31 @@ class CommonCoordinateFilter:
         self._cache.clear()
         self._pool_pending.clear()
 
+    @staticmethod
+    def _effective_image_to_entrance_xz(entry, ref=None):
+        transform = np.asarray(entry['imageToEntranceXZ'], float)
+        if not np.array_equal(transform[:2, :2], [[1, 0], [0, -1]]):
+            raise ValueError('coordinate-index-axes')
+        if ref is not None:
+            geo = (getattr(ref, 'metadata', None) or {}).get('sourceGeometry', {})
+            img_to_plane = geo.get('imageToMapPlaneXZ')
+            plane_xz = entry.get('entranceSourcePlaneXZ')
+            if (isinstance(img_to_plane, list) and len(img_to_plane) == 3
+                    and isinstance(plane_xz, (list, tuple)) and len(plane_xz) == 2):
+                try:
+                    m_plane = np.asarray(img_to_plane, dtype=np.float64)
+                    epx, epz = float(plane_xz[0]), float(plane_xz[1])
+                    if (m_plane.shape == (3, 3) and np.isfinite(m_plane).all()
+                            and np.isfinite(epx) and np.isfinite(epz)
+                            and np.array_equal(m_plane[:2, :2], [[1, 0], [0, -1]])
+                            and np.array_equal(m_plane[2], [0, 0, 1])):
+                        rx = float(int(round(epx - float(m_plane[0, 2]))))
+                        ry = float(int(round(float(m_plane[1, 2]) - epz)))
+                        transform = np.array([[1.0, 0.0, -rx], [0.0, -1.0, ry], [0.0, 0.0, 1.0]], dtype=float)
+                except (TypeError, ValueError):
+                    pass
+        return transform
+
     def _pool(self, ids, floor, cancelled):
         """Resume only immutable resource work; no frame/pose/evidence is cached.
 
@@ -52,7 +77,7 @@ class CommonCoordinateFilter:
                     self._cache.popitem(last=False)
             job = dict(items=[], masks=[], edges=[], fields=[], void_fields=[], keep=[], chain_index=0,
                        union_chains=[], union_rays=[], union_seen=set(), union_map=0,
-                       union_node=0)
+                       union_node=0, vertex_map=0, vertex_seen={}, vertex_pts=[], vertex_rays=[])
             self._pool_pending[pool_key] = job
         self._pool_pending.move_to_end(pool_key)
         items = job['items']
@@ -70,9 +95,7 @@ class CommonCoordinateFilter:
                 geo.get('rendererMetadataSha256') != entry['sourceRendererMetadataSha256'] or
                 list(ref.clean_mask.shape) != entry['shapeHW']):
                 raise ValueError('coordinate-reference-binding-mismatch:' + mid)
-            transform = np.asarray(entry['imageToEntranceXZ'], float)
-            if not np.array_equal(transform[:2, :2], [[1, 0], [0, -1]]):
-                raise ValueError('coordinate-index-axes')
+            transform = self._effective_image_to_entrance_xz(entry, ref)
             origin = np.array([transform[0, 2], -transform[1, 2]])
             if not np.array_equal(origin, np.rint(origin)):
                 raise ValueError('noninteger-native-origin')
@@ -163,12 +186,57 @@ class CommonCoordinateFilter:
                 job['union_map'] += 1
         if cancelled():
             return None
+        if 'common_template' not in job:
+            common_area = int(np.count_nonzero(common))
+            shared_area = int(np.count_nonzero(shared))
+            if common_area >= 50000 and shared_area >= 400:
+                from fast_structure_alignment import sample_edges
+                ys, xs = np.nonzero(common)
+                cx0, cy0, cx1, cy1 = int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+                step_i = max(1, len(xs) // 200)
+                job['common_template'] = dict(
+                    commonCrop=common[cy0:cy1, cx0:cx1].copy(),
+                    sharedCrop=shared[cy0:cy1, cx0:cx1].copy(),
+                    commonXY0=(cx0, cy0),
+                    sharedPoints=sample_edges(shared > 0, 200),
+                    commonInteriorPoints=np.column_stack([xs[::step_i], ys[::step_i]]).astype(float),
+                )
+            else:
+                job['common_template'] = None
+        if job['common_template'] is not None:
+            while job['vertex_map'] < len(masks):
+                if cancelled():
+                    return None
+                nodes = contour_graph(masks[job['vertex_map']])
+                for node in nodes:
+                    if not node['valid']:
+                        continue
+                    pt = np.asarray(node['point'], float)
+                    rays = np.asarray(node['rays'], float)
+                    key = (int(round(pt[0])), int(round(pt[1])),
+                           int(round(rays[0, 0] * 10)), int(round(rays[0, 1] * 10)),
+                           int(round(rays[1, 0] * 10)), int(round(rays[1, 1] * 10)))
+                    if key not in job['vertex_seen']:
+                        job['vertex_seen'][key] = True
+                        job['vertex_pts'].append(pt)
+                        job['vertex_rays'].append(rays)
+                job['vertex_map'] += 1
+        if cancelled():
+            return None
         if 'difference' not in job:
             job['difference'] = cv2.dilate((job['union_mask'] != common).astype(np.uint8), np.ones((31, 31), np.uint8))
+        common_template = job['common_template']
+        if common_template is not None:
+            common_template = dict(
+                common_template,
+                unionVertices=np.asarray(job['vertex_pts'], dtype=np.float32).reshape(-1, 2),
+                unionVertexRays=np.asarray(job['vertex_rays'], dtype=np.float32).reshape(-1, 2, 2),
+            )
         data = dict(ids=tuple(ids), floor=floor, origin=lo, shape=shape,
                     prepared=PreparedStructure(job['distance'], prepared.chains[job['keep']], prepared.rays[job['keep']], prepared.pitch, prepared.shape),
                     fields=fields, voidFields=void_fields, unionChains=np.asarray(job['union_chains']).reshape(-1, 3, 2),
-                    unionRays=np.asarray(job['union_rays']).reshape(-1, 2, 2), difference=job['difference'])
+                    unionRays=np.asarray(job['union_rays']).reshape(-1, 2, 2), difference=job['difference'],
+                    commonTemplate=common_template)
         # Completed static data is safe to retain even if the owning frame has
         # just expired. It must not authorize that obsolete frame's result.
         self._cache[pool_key] = data
@@ -257,6 +325,221 @@ class CommonCoordinateFilter:
         return np.asarray(hyp),matrix,dict(basis='current-floor-common-chain-vertices',commonChains=len(pairs),commonVertices=len(source),scaleRange=[low,high],pointCoordinateErrorBoundPx=error)
 
     @staticmethod
+    def _domain_from_vertices(src_pts, obs_pts, *, error=3.0):
+        if len(src_pts) < 6:
+            return None
+        source = np.asarray(src_pts, float)
+        observed = np.asarray(obs_pts, float)
+        if len(source) > 8:
+            c_s = np.median(source, axis=0)
+            c_o = np.median(observed, axis=0)
+            ds = source - c_s
+            do = observed - c_o
+            norms = np.hypot(ds[:, 0], ds[:, 1])
+            valid = norms >= 40.0
+            if int(valid.sum()) >= 4:
+                s_est = float(np.median(np.hypot(do[valid, 0], do[valid, 1]) / norms[valid]))
+                t_est = np.median(observed - s_est * source, axis=0)
+                res = np.max(np.abs(observed - (s_est * source + t_est)), axis=1)
+                inliers = res <= error
+                if int(inliers.sum()) >= 6:
+                    source, observed = source[inliers], observed[inliers]
+        low, high = .03, 6.
+        for i in range(len(source)):
+            for j in range(i):
+                for axis in (0, 1):
+                    ds = source[i, axis] - source[j, axis]
+                    dq = observed[i, axis] - observed[j, axis]
+                    if abs(ds) < 1:
+                        if abs(dq) > 2 * error:
+                            return None
+                        continue
+                    if ds < 0:
+                        ds, dq = -ds, -dq
+                    low = max(low, (dq - 2 * error) / ds)
+                    high = min(high, (dq + 2 * error) / ds)
+        if not 0 < low <= high or high / low > 1.12:
+            return None
+        step = min(.0008, max(.00005, (high - low) / 16))
+        hyp = []
+        for s in np.arange(low, high + step * .5, step):
+            offsets = observed - s * source
+            tl = offsets.max(0) - error
+            th = offsets.min(0) + error
+            if np.any(tl > th):
+                continue
+            xs = np.linspace(tl[0], th[0], max(2, int(np.ceil((th[0] - tl[0]) / 1.0)) + 1))
+            ys = np.linspace(tl[1], th[1], max(2, int(np.ceil((th[1] - tl[1]) / 1.0)) + 1))
+            hyp.extend((s, x, y) for x in xs for y in ys)
+            if len(hyp) > 20000:
+                return None
+        if not hyp:
+            return None
+        hyp = np.asarray(hyp)
+        residual = np.mean(np.sum((source[None, :, :] * hyp[:, None, 0, None] + hyp[:, None, 1:] - observed[None, :, :]) ** 2, axis=2), axis=1)
+        scale, tx, ty = hyp[int(np.argmin(residual))]
+        matrix = np.array([[scale, 0., tx], [0., scale, ty], [0., 0., 1.]], float)
+        evidence = dict(basis='current-floor-common-structure-vertices',
+                        commonVertices=len(source), scaleRange=[low, high],
+                        pointCoordinateErrorBoundPx=error, perCandidateFreeFit=False)
+        return hyp, matrix, evidence
+
+    @staticmethod
+    def _domains_from_common_structure(frame, ctx, data, cancelled, *, scale_hint=None):
+        """Locate the floor's invariant fixed structure (e.g. mine pit on B1/B2/B3)
+        without map IDs or exit-gate glyphs, then verify via shared walls and
+        unique pool-union corner vertices.
+        """
+        tmpl_info = data.get('commonTemplate')
+        if tmpl_info is None or ctx is None:
+            return []
+        u_pts = tmpl_info['unionVertices']
+        u_rays = tmpl_info['unionVertexRays']
+        if len(u_pts) < 6:
+            return []
+        from single_map_structure import observed_corner_chains
+        from structure_observation import observed_wall_fragment_edges
+        query = observed_corner_chains(frame, ctx)
+        if len(query) < 6:
+            return []
+        obs_edge = observed_wall_fragment_edges(frame, ctx)
+        obs_mask = (ctx['query'] > 0).astype(np.uint8)
+        oh, ow = obs_mask.shape
+        bx0, by0, bx1, by1 = ctx.get('observationBounds') or (0, 0, ow, oh)
+        bx0 = max(0, int(bx0) - 8)
+        by0 = max(0, int(by0) - 8)
+        bx1 = min(ow, int(bx1) + 8)
+        by1 = min(oh, int(by1) + 8)
+        roi_w, roi_h = bx1 - bx0, by1 - by0
+        if roi_w < 32 or roi_h < 32:
+            return []
+        common_crop = tmpl_info['commonCrop']
+        shared_crop = tmpl_info['sharedCrop']
+        cx0, cy0 = tmpl_info['commonXY0']
+        ch0, cw0 = common_crop.shape
+        common_f = common_crop.astype(np.float32)
+        shared_dil = cv2.dilate(shared_crop.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(np.float32)
+        obs_mask_roi = obs_mask[by0:by1, bx0:bx1]
+        obs_edge_roi = obs_edge[by0:by1, bx0:bx1]
+        obs_edge_dil = cv2.dilate(obs_edge_roi.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(np.float32)
+        obs_mask_f = obs_mask_roi.astype(np.float32)
+
+        def _make_feat(dscale):
+            sw = max(8, int(round(roi_w / dscale)))
+            sh = max(8, int(round(roi_h / dscale)))
+            return (cv2.resize(obs_mask_f, (sw, sh), interpolation=cv2.INTER_AREA)
+                    + 1.5 * cv2.resize(obs_edge_dil, (sw, sh), interpolation=cv2.INTER_AREA))
+
+        def _eval_scale(s, feat, dscale, *, ox_base=bx0, oy_base=by0):
+            tw = max(8, int(round(cw0 * s / dscale)))
+            th = max(8, int(round(ch0 * s / dscale)))
+            if tw >= feat.shape[1] - 2 or th >= feat.shape[0] - 2 or tw < 16 or th < 16:
+                return None
+            tmpl = (cv2.resize(common_f, (tw, th), interpolation=cv2.INTER_AREA)
+                    + 1.5 * cv2.resize(shared_dil, (tw, th), interpolation=cv2.INTER_AREA))
+            res = cv2.matchTemplate(feat, tmpl, cv2.TM_CCOEFF_NORMED)
+            _, max_val, _, max_loc = cv2.minMaxLoc(res)
+            tx = ox_base + max_loc[0] * dscale - cx0 * s
+            ty = oy_base + max_loc[1] * dscale - cy0 * s
+            return float(max_val), float(s), float(tx), float(ty)
+
+        def _seeds_for_scales(scales, *, fine_mults=(0.96, 0.98, 1.0, 1.02, 1.04)):
+            if cancelled():
+                return []
+            feat4 = _make_feat(4.0)
+            scored = []
+            for s in scales:
+                if cancelled():
+                    return []
+                r = _eval_scale(s, feat4, 4.0)
+                if r is not None and r[0] >= 0.45:
+                    scored.append(r)
+            if not scored:
+                return []
+            scored.sort(key=lambda x: x[0], reverse=True)
+            feat2 = _make_feat(2.0)
+            refined = []
+            seen_s = []
+            for _, s0, tx0, ty0 in scored:
+                if any(abs(s0 - ps) / ps < 0.08 for ps in seen_s):
+                    continue
+                seen_s.append(s0)
+                # Search only a local +-32px window around the coarse peak at 2x
+                px0 = int(round((tx0 + cx0 * s0 - bx0) / 2.0)) - 20
+                py0 = int(round((ty0 + cy0 * s0 - by0) / 2.0)) - 20
+                px1 = int(round((tx0 + (cx0 + cw0) * s0 - bx0) / 2.0)) + 20
+                py1 = int(round((ty0 + (cy0 + ch0) * s0 - by0) / 2.0)) + 20
+                px0 = max(0, px0); py0 = max(0, py0)
+                px1 = min(feat2.shape[1], px1); py1 = min(feat2.shape[0], py1)
+                sub2 = feat2[py0:py1, px0:px1]
+                for mult in fine_mults:
+                    if cancelled():
+                        return []
+                    r = _eval_scale(s0 * mult, sub2, 2.0, ox_base=bx0 + px0 * 2.0, oy_base=by0 + py0 * 2.0)
+                    if r is not None and r[0] >= 0.48:
+                        refined.append(r)
+                if len(seen_s) >= 2:
+                    break
+            refined.sort(key=lambda x: x[0], reverse=True)
+            return [(s, np.array([tx, ty], float)) for _, s, tx, ty in refined[:2]]
+
+        shared_pts = tmpl_info['sharedPoints']
+        common_int_pts = tmpl_info['commonInteriorPoints']
+        obs_edge_dist = cv2.distanceTransform((~obs_edge).astype(np.uint8), cv2.DIST_L2, 3)
+
+        def _verify_seeds(seeds):
+            domains = []
+            seen_dom = set()
+            for scale, tr in seeds:
+                if cancelled():
+                    return []
+                ci = np.rint(common_int_pts * scale + tr).astype(int)
+                in_c = (ci[:, 0] >= 0) & (ci[:, 0] < ow) & (ci[:, 1] >= 0) & (ci[:, 1] < oh)
+                if int(in_c.sum()) < 40 or float(obs_mask[ci[in_c, 1], ci[in_c, 0]].mean()) < 0.70:
+                    continue
+                proj = np.rint(shared_pts * scale + tr).astype(int)
+                in_b = (proj[:, 0] >= 0) & (proj[:, 0] < ow) & (proj[:, 1] >= 0) & (proj[:, 1] < oh)
+                if int(in_b.sum()) < 40:
+                    continue
+                hit = obs_edge_dist[proj[in_b, 1], proj[in_b, 0]] <= 6.0
+                if int(hit.sum()) < max(30, int(0.45 * int(in_b.sum()))):
+                    continue
+                centers = u_pts * scale + tr
+                src_list = []
+                obs_list = []
+                used_s = set()
+                for node in query:
+                    qpt = node['points'][1]
+                    d2 = np.sum((centers - qpt) ** 2, axis=1)
+                    cand = np.flatnonzero(d2 <= 10.0 ** 2)
+                    if not len(cand):
+                        continue
+                    ori = np.min(np.sum(u_rays[cand] * node['rays'], axis=2), axis=1) >= 0.95
+                    cand = cand[ori]
+                    if len(cand) == 1 and int(cand[0]) not in used_s:
+                        si = int(cand[0])
+                        used_s.add(si)
+                        src_list.append(u_pts[si])
+                        obs_list.append(qpt)
+                key = tuple(sorted(used_s))
+                if len(src_list) < 6 or key in seen_dom:
+                    continue
+                seen_dom.add(key)
+                dom = CommonCoordinateFilter._domain_from_vertices(src_list, obs_list, error=3.0)
+                if dom is not None:
+                    domains.append(dom)
+            return domains
+
+        if isinstance(scale_hint, (int, float)) and 0.15 <= float(scale_hint) <= 1.5:
+            sh = float(scale_hint)
+            hint_seeds = _seeds_for_scales([sh * m for m in (0.96, 1.0, 1.04)], fine_mults=(0.98, 1.0, 1.02))
+            hint_domains = _verify_seeds(hint_seeds)
+            if hint_domains:
+                return hint_domains
+        full_seeds = _seeds_for_scales(np.geomspace(0.20, 0.90, 26))
+        return _verify_seeds(full_seeds)
+
+    @staticmethod
     def _entrance_union_domain(frame, ctx, data, anchor, cancelled):
         """Gate first; retain scale intervals from ALL pool geometry, without IDs.
         Each source chain is in the same entrance-relative frame. The union is
@@ -334,7 +617,8 @@ class CommonCoordinateFilter:
             result.get('mode') != self.mode or result.get('resourceKey') != self.resource_key or
             map_id not in result.get('evaluatedMapIds', ())):
             return None
-        entrance_xz = np.asarray(self.entries[map_id][floor]['imageToEntranceXZ'], float)
+        ref = self.provider(map_id, floor)
+        entrance_xz = self._effective_image_to_entrance_xz(self.entries[map_id][floor], ref)
         xz_to_renderer = np.diag([1., -1., 1.])
         return np.asarray(result['matrixEntranceRendererToClient'], float) @ xz_to_renderer @ entrance_xz
 
@@ -442,6 +726,8 @@ class CommonCoordinateFilter:
             if domain is None and anchor is not None and str(floor) in getattr(self, 'entry_floors', frozenset(('-1',))):
                 domain = self._entrance_union_domain(frame,ctx,data,anchor,cancelled)
             domains = [domain] if domain is not None else self._domains_from_common(frame,ctx,data['prepared'],cancelled)
+            if not domains and domain is None:
+                domains = self._domains_from_common_structure(frame, ctx, data, cancelled, scale_hint=scale_hint)
             for domain in domains:
                 if anchor is not None:
                     domain=self._intersect_anchor(domain,anchor,data['origin'])
@@ -488,34 +774,50 @@ class CommonCoordinateFilter:
         wall_min_span = 20 if pose_available else 24
         checks=[];contradicted=[];h,w=data['shape']
         void_fields = data.get('voidFields') or [None] * len(data['ids'])
+        nom = np.array([matrix[0, 0], matrix[0, 2], matrix[1, 2]], dtype=float)
         for mid,field,void_field in zip(data['ids'],data['fields'],void_fields):
             bad = np.empty((0, 2), dtype=float)
             spread = np.zeros(2)
             wall_explicit = False
             if len(points) >= 12:
-                minimum=np.full(len(points),np.inf)
-                for startidx in range(0,len(hyp),512):
-                    if cancelled():return result('coordinate-work-obsolete')
-                    batch=hyp[startidx:startidx+512];xy=np.rint((points[None,:,:]-batch[:,None,1:])/batch[:,None,0,None]).astype(int)
-                    ok=(xy[:,:,0]>=0)&(xy[:,:,0]<w)&(xy[:,:,1]>=0)&(xy[:,:,1]<h)
-                    distances=field[np.clip(xy[:,:,1],0,h-1),np.clip(xy[:,:,0],0,w-1)]*batch[:,None,0];distances[~ok]=10000
-                    minimum=np.minimum(minimum,distances.min(0))
-                bad=points[minimum>wall_tol]
+                # Exact short-circuit: evaluate nominal pose (member of hyp) first to prune inlier points.
+                xy0 = np.rint((points - nom[1:]) / nom[0]).astype(int)
+                ok0 = (xy0[:, 0] >= 0) & (xy0[:, 0] < w) & (xy0[:, 1] >= 0) & (xy0[:, 1] < h)
+                d0 = field[np.clip(xy0[:, 1], 0, h - 1), np.clip(xy0[:, 0], 0, w - 1)] * nom[0]
+                d0[~ok0] = 10000
+                active_pts = points[d0 > wall_tol]
+                if len(active_pts) >= wall_min_pts:
+                    for startidx in range(0,len(hyp),512):
+                        if cancelled():return result('coordinate-work-obsolete')
+                        batch=hyp[startidx:startidx+512];xy=np.rint((active_pts[None,:,:]-batch[:,None,1:])/batch[:,None,0,None]).astype(int)
+                        ok=(xy[:,:,0]>=0)&(xy[:,:,0]<w)&(xy[:,:,1]>=0)&(xy[:,:,1]<h)
+                        distances=field[np.clip(xy[:,:,1],0,h-1),np.clip(xy[:,:,0],0,w-1)]*batch[:,None,0];distances[~ok]=10000
+                        active_pts=active_pts[distances.min(0)>wall_tol]
+                        if len(active_pts)<wall_min_pts:
+                            break
+                bad=active_pts
                 spread=np.ptp(bad,axis=0) if len(bad) else np.zeros(2)
                 wall_explicit=self._has_wall_contradiction(
                     bad, spread, min_points=wall_min_pts, min_span=wall_min_span,
                     min_2d_span=12)
             interior_bad = np.empty((0, 2), dtype=float)
             interior_explicit = False
-            if void_field is not None and len(interior_points) >= 16:
-                vmin = np.full(len(interior_points), np.inf)
-                for startidx in range(0, len(hyp), 512):
-                    if cancelled():return result('coordinate-work-obsolete')
-                    batch=hyp[startidx:startidx+512];xy=np.rint((interior_points[None,:,:]-batch[:,None,1:])/batch[:,None,0,None]).astype(int)
-                    ok=(xy[:,:,0]>=0)&(xy[:,:,0]<w)&(xy[:,:,1]>=0)&(xy[:,:,1]<h)
-                    vdist=void_field[np.clip(xy[:,:,1],0,h-1),np.clip(xy[:,:,0],0,w-1)]*batch[:,None,0];vdist[~ok]=10000
-                    vmin=np.minimum(vmin,vdist.min(0))
-                interior_bad = interior_points[vmin > 16.0]
+            if not wall_explicit and void_field is not None and len(interior_points) >= 16:
+                xy0 = np.rint((interior_points - nom[1:]) / nom[0]).astype(int)
+                ok0 = (xy0[:, 0] >= 0) & (xy0[:, 0] < w) & (xy0[:, 1] >= 0) & (xy0[:, 1] < h)
+                vd0 = void_field[np.clip(xy0[:, 1], 0, h - 1), np.clip(xy0[:, 0], 0, w - 1)] * nom[0]
+                vd0[~ok0] = 10000
+                active_ip = interior_points[vd0 > 16.0]
+                if len(active_ip) >= 16:
+                    for startidx in range(0, len(hyp), 512):
+                        if cancelled():return result('coordinate-work-obsolete')
+                        batch=hyp[startidx:startidx+512];xy=np.rint((active_ip[None,:,:]-batch[:,None,1:])/batch[:,None,0,None]).astype(int)
+                        ok=(xy[:,:,0]>=0)&(xy[:,:,0]<w)&(xy[:,:,1]>=0)&(xy[:,:,1]<h)
+                        vdist=void_field[np.clip(xy[:,:,1],0,h-1),np.clip(xy[:,:,0],0,w-1)]*batch[:,None,0];vdist[~ok]=10000
+                        active_ip=active_ip[vdist.min(0)>16.0]
+                        if len(active_ip)<16:
+                            break
+                interior_bad = active_ip
                 interior_explicit = has_interior_contradiction(interior_bad, min_points=16, min_span_px=28)
             explicit = wall_explicit or interior_explicit
             if explicit:contradicted.append(mid)

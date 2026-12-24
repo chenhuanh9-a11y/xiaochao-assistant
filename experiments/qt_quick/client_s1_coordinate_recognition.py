@@ -183,7 +183,7 @@ class PreparedS1CoordinateRecognition:
                 retainedPoolBytes=self.observer.filter.retained_pool_bytes,
                 elapsedMs=(time.perf_counter()-started)*1000)
 
-    def prepare(self, frame, pool_ids, floor, *, cancelled, stage=None):
+    def prepare(self, frame, pool_ids, floor, *, cancelled, stage=None, scale_hint=None):
         with self._lock:
             ids = tuple(pool_ids)
             if not ids or not set(ids) <= set(self.catalog.map_ids) or str(floor) not in self.catalog.floors:
@@ -191,8 +191,9 @@ class PreparedS1CoordinateRecognition:
             stopped = lambda: cancelled() or not self.current()
             if stopped():
                 return self._unavailable(ids, floor, 'coordinate-work-obsolete')
-            result = self.observer.prepare(frame, ids, str(floor), cancelled=stopped, stage=stage)
+            result = self.observer.prepare(frame, ids, str(floor), cancelled=stopped, stage=stage, scale_hint=scale_hint)
             return self._unavailable(ids, floor, 'coordinate-work-obsolete') if stopped() else result
+    prepare._accepts_scale_hint = True
 
     def pose_prior(self, source, floor, owner_scope):
         # Index, references and coordinate composition are read-only. Do not

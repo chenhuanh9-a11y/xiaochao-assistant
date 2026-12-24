@@ -466,8 +466,15 @@ def build_mode_package(
                     "resourcePath": ren_rel,
                 })
 
+            img_to_plane = geo.get("imageToMapPlaneXZ")
+            floor_rx, floor_ry = rx, ry
+            if (isinstance(img_to_plane, list) and len(img_to_plane) == 3
+                    and img_to_plane[0][:2] == [1, 0] and img_to_plane[1][:2] == [0, -1]
+                    and isinstance(plane_xz, list) and len(plane_xz) == 2):
+                floor_rx = int(round(float(plane_xz[0]) - float(img_to_plane[0][2])))
+                floor_ry = int(round(float(img_to_plane[1][2]) - float(plane_xz[1])))
             coord_index_map[gfloor] = {
-                "imageToEntranceXZ": [[1, 0, -rx], [0, -1, ry], [0, 0, 1]],
+                "imageToEntranceXZ": [[1, 0, -floor_rx], [0, -1, floor_ry], [0, 0, 1]],
                 "shapeHW": [int(h), int(w)],
                 "sourceCatalogSha256": source_catalog_sha256,
                 "sourceRendererMetadataSha256": geo_sha,

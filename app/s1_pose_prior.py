@@ -91,6 +91,22 @@ class CoordinatePriorIndex:
                 or not np.array_equal(xz[:2, :2], [[1, 0], [0, -1]])
                 or not np.array_equal(xz[2], [0, 0, 1])):
             raise ValueError('pose-prior-index-coordinate-contract')
+        img_to_plane = geometry.get('imageToMapPlaneXZ')
+        plane_xz = entry.get('entranceSourcePlaneXZ')
+        if (isinstance(img_to_plane, list) and len(img_to_plane) == 3
+                and isinstance(plane_xz, (list, tuple)) and len(plane_xz) == 2):
+            try:
+                m_plane = np.asarray(img_to_plane, dtype=np.float64)
+                epx, epz = float(plane_xz[0]), float(plane_xz[1])
+                if (m_plane.shape == (3, 3) and np.isfinite(m_plane).all()
+                        and np.isfinite(epx) and np.isfinite(epz)
+                        and np.array_equal(m_plane[:2, :2], [[1, 0], [0, -1]])
+                        and np.array_equal(m_plane[2], [0, 0, 1])):
+                    rx = float(int(round(epx - float(m_plane[0, 2]))))
+                    ry = float(int(round(float(m_plane[1, 2]) - epz)))
+                    xz = np.array([[1.0, 0.0, -rx], [0.0, -1.0, ry], [0.0, 0.0, 1.0]], dtype=np.float64)
+            except (TypeError, ValueError):
+                pass
         return np.diag([1., -1., 1.]) @ xz
 
     def make_hint(self, source, *, target_floor, current_owner_scope):

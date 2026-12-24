@@ -149,7 +149,17 @@ class PrivateCoordinateObserver:
         def stopped():
             return dict(coordinateVerified=False, evaluatedMapIds=list(pool_ids),
                 contradictedMapIds=[], unknownMapIds=list(pool_ids), reason="coordinate-work-obsolete")
-        anchor = run_stage("gate", lambda: self.locator.detect(frame, cancelled=cancelled))
+        entry_floors = getattr(self.filter, "entry_floors", frozenset(("-1",)))
+        if str(floor) in entry_floors:
+            anchor = run_stage("gate", lambda: self.locator.detect(frame, cancelled=cancelled))
+        else:
+            unknown_fn = getattr(self.locator, "_unknown", None)
+            if callable(unknown_fn):
+                anchor = unknown_fn("non-gate-floor", {})
+            else:
+                from types import SimpleNamespace
+                anchor = SimpleNamespace(status="unknown", reason="non-gate-floor",
+                                         center_px=None, localization_uncertainty_px=None)
         gate_ms = (time.perf_counter() - start) * 1000
         if anchor is None or cancelled():
             return stopped()
@@ -159,7 +169,6 @@ class PrivateCoordinateObserver:
         # a located entrance gate, allow smaller entrance islands (>=2 chains)
         # that contain the gate anchor so _entrance_union_domain can prune early;
         # anchorless common-chain matching still requires >=6 chains internally.
-        entry_floors = getattr(self.filter, "entry_floors", frozenset(("-1",)))
         gate_located = anchor.status == "located" and str(floor) in entry_floors
         gate_center = tuple(anchor.center_px) if gate_located else None
         def extract():
