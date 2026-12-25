@@ -25,7 +25,7 @@ def load_side_doors(root, entries, mode, profile, *, read_resource=None, typed_i
         bindings = {r['mapId']: r for r in index['entries']
                     if r['profile'] == profile and str(r['floor']) == '2'}
         doors = {r['mapId']: r for r in data['entries']}
-        if not targets or len(doors) != len(data['entries']) or set(doors) != set(targets):
+        if not targets or not doors or len(doors) != len(data['entries']) or not set(doors).issubset(set(targets)):
             raise ValueError('side-door inventory incomplete')
         for mid, door in doors.items():
             item, binding = targets[mid], bindings[mid]

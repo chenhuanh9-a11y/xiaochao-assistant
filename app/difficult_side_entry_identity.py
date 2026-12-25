@@ -918,8 +918,11 @@ class MapLocalEntryIdentity:
                 observed = observed_side_boundary(self._entry_observations(frame, context=context))
                 if observed is not None:
                     for row in rows:
-                        row['sideDoorConstraint'] = dict(door=self.side_doors[row['mapId']],
-                            observed=observed, unit=float(local_search[(row['mapId'], row['floor'])]['cell'])*12)
+                        door = self.side_doors.get(row['mapId'])
+                        search_entry = local_search.get((row['mapId'], row['floor']))
+                        if door is not None and search_entry is not None:
+                            row['sideDoorConstraint'] = dict(door=door,
+                                observed=observed, unit=float(search_entry['cell'])*12)
                     possible = [row for row in competitors if not self._side_door_contradicted(row)]
                     if possible and len(possible) < len(competitors):
                         optional_door = possible

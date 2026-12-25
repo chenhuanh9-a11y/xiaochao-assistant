@@ -101,7 +101,8 @@ def load_index(root, entries, doors, *, read_resource=None):
                 if binding in result:
                     raise ValueError('duplicate side local index map')
                 result[binding] = prepared
-        if set(result) != set(targets):
+        expected_bindings = {(mid, '2') for mid in doors}
+        if not expected_bindings or set(result) != expected_bindings:
             raise ValueError('side local index inventory incomplete')
         return result, None
     except (OSError, ValueError, KeyError, TypeError, IndexError, BadZipFile, zlib.error) as error:

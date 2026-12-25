@@ -78,8 +78,8 @@ def _extract_three_floors(bgr: np.ndarray) -> dict[str, dict]:
     sat = mx.astype(np.int16) - mn.astype(np.int16)
     # Map body has colored rooms/corridors/routes; excludes black background & white title text.
     fg = ((mx > 30) & (sat > 14)).astype(np.uint8) * 255
-    fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
-    fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+    fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
 
     num, labels, stats, centroids = cv2.connectedComponentsWithStats(fg, connectivity=8)
     comps = sorted(
@@ -623,8 +623,32 @@ def build_package(args) -> dict:
                 ),
             )
 
+        min_match_score = float(getattr(args, "min_match_score", 0.50))
+        valid_indices = []
+        skipped_rows = []
+        for idx in range(len(segmented)):
+            src_path, _fl_dict = segmented[idx]
+            mid_idx = assignment[idx]
+            mid = map_ids[mid_idx]
+            best_score = float(scores[idx, mid_idx])
+            row_sorted = sorted(float(x) for x in scores[idx])
+            second_score = row_sorted[-2] if len(row_sorted) >= 2 else 0.0
+            margin = best_score - second_score
+            if best_score < min_match_score:
+                skipped_rows.append(
+                    dict(
+                        sourceFile=str(src_path.relative_to(source_dir)),
+                        candidateMapId=mid,
+                        matchScore=round(best_score, 4),
+                        matchMargin=round(margin, 4),
+                        reason=f"below-min-match-score({min_match_score})",
+                    )
+                )
+            else:
+                valid_indices.append(idx)
+
         with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as pool:
-            processed = list(pool.map(process_assigned, range(len(segmented))))
+            processed = list(pool.map(process_assigned, valid_indices))
 
         layers = []
         match_rows = []
@@ -670,6 +694,7 @@ def build_package(args) -> dict:
             displayName=display_name,
             resourceVersion=args.resource_version,
             mapsMatched=len(match_rows),
+            mapsSkipped=len(skipped_rows),
             mapsInBase=len(map_ids),
             layerCount=export_result["layerCount"],
             maxDim=args.max_dim,
@@ -678,6 +703,7 @@ def build_package(args) -> dict:
             minMatchMargin=round(min(r["matchMargin"] for r in match_rows), 4),
             minAlignIou=round(min(align_ious), 4),
             avgAlignIou=round(sum(align_ious) / len(align_ious), 4),
+            skipped=skipped_rows,
             matches=match_rows,
         )
         if report_dir is not None:
@@ -706,6 +732,7 @@ def main(argv=None) -> int:
     parser.add_argument("--exclude", nargs="*", default=None, help="Filename substrings to ignore")
     parser.add_argument("--report-dir", default="", help="Optional directory to write build-report.json & overlay previews")
     parser.add_argument("--preview-count", type=int, default=3, help="Number of maps to render alignment overlay previews for")
+    parser.add_argument("--min-match-score", type=float, default=0.50, help="Skip source images with matchScore below this threshold (default: 0.50)")
     parser.add_argument("--overwrite", action="store_true", help="Overwrite existing output file")
     args = parser.parse_args(argv)
     summary = build_package(args)

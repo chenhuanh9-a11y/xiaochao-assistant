@@ -163,10 +163,14 @@ def _npy_vectors(raw):
     try:
         handle = BytesIO(raw)
         version = np.lib.format.read_magic(handle)
-        if version not in ((1, 0), (2, 0), (3, 0)):
+        if version == (1, 0):
+            shape, fortran_order, dtype = np.lib.format.read_array_header_1_0(
+                handle, max_header_size=_MAX_NPY_HEADER)
+        elif version in ((2, 0), (3, 0)):
+            shape, fortran_order, dtype = np.lib.format.read_array_header_2_0(
+                handle, max_header_size=_MAX_NPY_HEADER)
+        else:
             _reject('npy-version-unsupported')
-        shape, fortran_order, dtype = np.lib.format._read_array_header(
-            handle, version, max_header_size=_MAX_NPY_HEADER)
     except files.ImportRejected:
         raise
     except (ValueError, EOFError, TypeError, OverflowError, struct.error) as error:
