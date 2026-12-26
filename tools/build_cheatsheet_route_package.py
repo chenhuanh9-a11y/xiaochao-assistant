@@ -540,12 +540,78 @@ def _save_overlay_preview(
         preview_path.write_bytes(buf.tobytes())
 
 
+def _next_resource_version(requested: str, existing_output: Path) -> str:
+    """Auto-bump -r2/-r3 suffix if overwriting an existing archive with the same resourceVersion."""
+    if not existing_output.exists():
+        return requested
+    try:
+        with zipfile.ZipFile(existing_output, "r") as zf:
+            old_ver = str(json.loads(zf.read("manifest.json").decode("utf-8")).get("resourceVersion") or "")
+    except (OSError, KeyError, ValueError, zipfile.BadZipFile):
+        return requested
+    if old_ver != requested:
+        return requested
+    import re
+    m = re.match(r"^(.*)-r(\d+)$", requested)
+    if m:
+        return f"{m.group(1)}-r{int(m.group(2)) + 1}"
+    return f"{requested}-r2"
+
+
+def _verify_client_import(base_pkg: Path, route_pkg: Path) -> None:
+    """End-to-end verification through production ImportedResourceService (base + route)."""
+    import time
+    from PySide6.QtCore import QCoreApplication, QUrl
+    import client_paths as cp
+    import imported_resource_catalog as irc
+    from client_imported_providers import build_imported_engine_factories, SUPPORTED_CAPABILITIES
+    import client_imported_resources as cir
+
+    app = QCoreApplication.instance() or QCoreApplication([])
+
+    class _Lease:
+        def acquireResourceLease(self):
+            return object()
+        def releaseResourceLease(self, lease):
+            pass
+
+    def _run_one(svc, p: Path):
+        errs = []
+        c = svc.errorReported.connect(lambda e: errs.append(e))
+        svc.importArchive(QUrl.fromLocalFile(str(p)).toString())
+        t0 = time.time()
+        while svc.busy and time.time() - t0 < 45:
+            app.processEvents()
+            time.sleep(0.02)
+        app.processEvents()
+        svc.errorReported.disconnect()
+        if errs:
+            raise RuntimeError(f"客户端实机导入校验失败（{p.name}）：{errs}")
+
+    with tempfile.TemporaryDirectory(prefix="xingtu-route-verify-") as td:
+        sb = Path(td) / "sandbox"
+        sb.mkdir()
+        paths = cp.RuntimePaths(sb, False)
+        resolver = irc.ResourceResolver(paths.imported_resource_root, supported_capabilities=SUPPORTED_CAPABILITIES)
+        providers = build_imported_engine_factories(resolver, paths)
+        svc = cir.ImportedResourceService(resolver, paths=paths, engine_factories=providers)
+        svc.setLeaseProvider(_Lease())
+        try:
+            _run_one(svc, base_pkg)
+            _run_one(svc, route_pkg)
+        finally:
+            svc.shutdown()
+
+
 def build_package(args) -> dict:
     base_pkg = Path(args.base_package).resolve()
     source_dir = Path(args.source_dir).resolve()
     output = Path(args.output).resolve()
+    effective_version = args.resource_version
     if output.exists():
         if args.overwrite:
+            if not getattr(args, "no_auto_bump", False):
+                effective_version = _next_resource_version(args.resource_version, output)
             output.unlink()
         else:
             raise FileExistsError(f"输出文件已存在：{output}（如需覆盖请加 --overwrite）")
@@ -728,8 +794,12 @@ def build_package(args) -> dict:
             image_root,
             output,
             package_id=package_id,
-            resource_version=args.resource_version,
+            resource_version=effective_version,
         )
+        client_verified = False
+        if not getattr(args, "skip_client_verify", False):
+            _verify_client_import(base_pkg, output)
+            client_verified = True
 
         align_ious = [fl["alignIou"] for r in match_rows for fl in r["floors"].values()]
         summary = dict(
@@ -742,7 +812,8 @@ def build_package(args) -> dict:
             packageId=package_id,
             authorName=args.author_name,
             displayName=display_name,
-            resourceVersion=args.resource_version,
+            resourceVersion=effective_version,
+            clientImportVerified=client_verified,
             mapsMatched=len(match_rows),
             mapsSkipped=len(skipped_rows),
             mapsInBase=len(map_ids),
@@ -783,6 +854,8 @@ def main(argv=None) -> int:
     parser.add_argument("--report-dir", default="", help="Optional directory to write build-report.json & overlay previews")
     parser.add_argument("--preview-count", type=int, default=3, help="Number of maps to render alignment overlay previews for")
     parser.add_argument("--min-match-score", type=float, default=0.50, help="Skip source images with matchScore below this threshold (default: 0.50)")
+    parser.add_argument("--no-auto-bump", action="store_true", help="Disable automatic -r2/-r3 version bump when overwriting an existing route archive")
+    parser.add_argument("--skip-client-verify", action="store_true", help="Skip post-build production ImportedResourceService verification")
     parser.add_argument("--overwrite", action="store_true", help="Overwrite existing output file")
     args = parser.parse_args(argv)
     summary = build_package(args)

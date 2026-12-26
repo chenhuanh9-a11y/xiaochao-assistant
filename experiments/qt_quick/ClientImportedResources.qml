@@ -10,7 +10,7 @@ Item {
     property bool refreshAllowed: true
     property bool refreshPending: false
     signal importSelectionCancelled()
-    readonly property bool operationPending: archiveDialog.visible || legacyDialog.visible || resourceService.busy || resourceService.activationPlanOpen || resourceService.removalPlanOpen
+    readonly property bool operationPending: archiveDialog.visible || legacyDialog.visible || cleanupUnusedDialog.visible || versionConflictDialog.visible || resourceService.busy || resourceService.activationPlanOpen || resourceService.removalPlanOpen || resourceService.versionConflictOpen
     readonly property bool recoveryPending: resourceService.recoveryRequired
     readonly property var hostWindow: Window.window
     readonly property bool planVisible: hostWindow !== null && hostWindow.visible
@@ -20,11 +20,15 @@ Item {
     function removePackage(key) {
         if (!operationPending && !recoveryPending) resourceService.requestRemoval(key)
     }
+    function isSupportedDropUrl(url) {
+        const s = String(url || "").toLowerCase()
+        return s.endsWith(".xingtu-map") || s.endsWith(".xingtu-base") || s.endsWith(".xingtu-route") || s.endsWith(".zip")
+    }
     onActiveChanged: {
         if (active) refreshPending = true
         else resourceService.dismissActivationPlan()
     }
-    onPlanVisibleChanged: { syncActivationDialog(); syncRemovalDialog() }
+    onPlanVisibleChanged: { syncActivationDialog(); syncRemovalDialog(); syncConflictDialog() }
     function syncActivationDialog() {
         if (resourceService.activationPlanOpen && planVisible) {
             if (!activationDialog.visible) activationDialog.open()
@@ -36,14 +40,19 @@ Item {
             if (!removalDialog.visible) removalDialog.open()
         } else if (removalDialog.visible) removalDialog.close()
     }
+    function syncConflictDialog() {
+        if (resourceService.versionConflictOpen && planVisible) {
+            if (!versionConflictDialog.visible) versionConflictDialog.open()
+        } else if (versionConflictDialog.visible) versionConflictDialog.close()
+    }
     Connections {
         target: resourceService
-        function onChanged() { panel.syncRemovalDialog() }
+        function onChanged() { panel.syncRemovalDialog(); panel.syncConflictDialog() }
     }
     Connections {
         target: panel.hostWindow
-        function onVisibleChanged() { panel.syncRemovalDialog() }
-        function onVisibilityChanged() { panel.syncRemovalDialog() }
+        function onVisibleChanged() { panel.syncRemovalDialog(); panel.syncConflictDialog() }
+        function onVisibilityChanged() { panel.syncRemovalDialog(); panel.syncConflictDialog() }
     }
     function openImport(season) {
         if (!operationPending) archiveDialog.open()
@@ -71,7 +80,7 @@ Item {
         Label { text: "本地资源"; color: "#142b4b"; font.pixelSize: 18; font.bold: true }
         Label {
             Layout.fillWidth: true; wrapMode: Text.Wrap; color: "#354f75"; font.pixelSize: 14
-            text: "可同时选择多个结构包和作者路线包。星图会先启用基础结构和楼层控件，再导入配套路线。"
+            text: "直接将结构包（.xingtu-map）或路线包（.xingtu-route）拖入此区域，或点击下方按钮多选导入；星图会自动先启用结构包、再导入配套路线。"
         }
         Label {
             objectName: "resourceDirectoryLabel"
@@ -98,9 +107,36 @@ Item {
         RowLayout {
             spacing: 8; Layout.fillWidth: true
             AppButton { objectName: "importPackagesButton"; text: "导入资源包"; primary: true; enabled: !panel.operationPending; onClicked: panel.openImport("") }
+            AppButton {
+                objectName: "cleanupUnusedVersionsButton"
+                visible: resourceService.unusedOldVersionCount > 0
+                text: "清理旧版本 (" + resourceService.unusedOldVersionCount + ")"
+                enabled: panel.refreshAllowed && !panel.operationPending && !panel.recoveryPending
+                onClicked: cleanupUnusedDialog.open()
+            }
             AppButton { objectName: "checkPackagesButton"; text: "检查文件完整性"; enabled: !panel.operationPending; onClicked: resourceService.refresh() }
             AppButton { objectName: "downloadPackagesButton"; text: "下载资源包"; onClicked: clientCoordinator.navigate("downloads") }
             Item { Layout.fillWidth: true }
+        }
+        RowLayout {
+            visible: resourceService.leaseBlocked
+            Layout.fillWidth: true; spacing: 8
+            Label {
+                Layout.fillWidth: true; wrapMode: Text.Wrap; color: "#b8364a"; font.pixelSize: 13
+                text: "当前有进行中的识别回合，需先结束本局才能导入或切换资源。"
+            }
+            AppButton {
+                objectName: "endRoundForResourceButton"
+                text: "结束本局"
+                primary: true
+                visible: typeof session !== "undefined" && !!session
+                onClicked: {
+                    if (typeof session !== "undefined" && session) {
+                        session.dispatch("end_round")
+                    }
+                    resourceService.dismissLeaseBlocked()
+                }
+            }
         }
         ColumnLayout {
             visible: resourceService.recoveryRequired; Layout.fillWidth: true; spacing: 8
@@ -139,7 +175,7 @@ Item {
                                 AppButton {
                                     objectName: "activatePackageButton-" + packageDelegate.modelData.key + modelData.objectSuffix
                                     enabled: panel.refreshAllowed && !panel.operationPending && !panel.recoveryPending
-                                    text: packageDelegate.modelData.selectedContexts.indexOf(modelData.context) >= 0 ? "重新校验此版本" : modelData.label
+                                    text: packageDelegate.modelData.selectedContexts.indexOf(modelData.context) >= 0 ? "检查此版本" : modelData.label
                                     onClicked: resourceService.activatePackage(packageDelegate.modelData.key, modelData.season, modelData.mode)
                                 }
                                 Label {
@@ -174,7 +210,7 @@ Item {
                         }
                         AppButton {
                             objectName: "removePackageButton-" + packageDelegate.modelData.key
-                            text: "删除此资源包"
+                            text: "删除"
                             enabled: packageDelegate.modelData.canInspectRemoval && panel.refreshAllowed
                                 && !panel.operationPending && !panel.recoveryPending
                             onClicked: panel.removePackage(packageDelegate.modelData.key)
@@ -185,7 +221,7 @@ Item {
                 Label {
                     anchors.centerIn: parent; width: Math.min(parent.width, 440)
                     visible: packages.count === 0; horizontalAlignment: Text.AlignHCenter
-                    text: resourceService.busy ? "正在读取本地资源…" : "还没有资源包。先导入当前模式的结构包，楼层控件会一起带上。"
+                    text: resourceService.busy ? "正在读取本地资源…" : "还没有资源包。把结构包或路线包直接拖到这里，或点击上方「导入资源包」。"
                     color: "#526785"; wrapMode: Text.Wrap; font.pixelSize: 14
                 }
             }
@@ -194,6 +230,89 @@ Item {
             Layout.fillWidth: true
             Label { Layout.fillWidth: true; text: resourceService.message; wrapMode: Text.Wrap; color: "#354f75"; font.pixelSize: 14; textFormat: Text.PlainText }
             AppButton { text: "取消操作"; visible: resourceService.canCancel; onClicked: resourceService.cancel() }
+        }
+    }
+    DropArea {
+        id: resourceDropArea
+        objectName: "resourcePackageDropArea"
+        anchors.fill: parent
+        enabled: panel.active && !panel.operationPending && !panel.recoveryPending
+        onEntered: function(drag) {
+            if (drag.hasUrls && drag.urls.some(function(u) { return panel.isSupportedDropUrl(u) })) {
+                drag.accept(Qt.CopyAction)
+            } else {
+                drag.accepted = false
+            }
+        }
+        onDropped: function(drop) {
+            if (!drop.hasUrls) return
+            const valid = drop.urls.filter(function(u) { return panel.isSupportedDropUrl(u) })
+            if (valid.length > 0) {
+                drop.accept(Qt.CopyAction)
+                resourceService.importArchives(valid)
+            }
+        }
+        Rectangle {
+            anchors.fill: parent
+            visible: resourceDropArea.containsDrag
+            radius: 16
+            color: "#e8f1ff"
+            opacity: 0.92
+            border.width: 2
+            border.color: "#2f6fed"
+            Label {
+                anchors.centerIn: parent
+                text: "松开鼠标即可导入选中的结构包 / 路线包"
+                color: "#1746a2"
+                font.pixelSize: 17
+                font.bold: true
+            }
+        }
+    }
+    Dialog {
+        id: versionConflictDialog; objectName: "versionConflictOverwriteDialog"
+        parent: Overlay.overlay; anchors.centerIn: parent
+        width: Math.min(500, parent.width - 32)
+        title: "检测到同版本更新内容"
+        modal: true; closePolicy: Popup.CloseOnEscape
+        onRejected: resourceService.cancelVersionConflict()
+        contentItem: Label {
+            Layout.fillWidth: true; wrapMode: Text.Wrap; textFormat: Text.PlainText
+            text: resourceService.versionConflictSummary
+            color: "#354f75"
+        }
+        footer: DialogButtonBox {
+            AppButton { text: "取消"; onClicked: resourceService.cancelVersionConflict() }
+            AppButton {
+                objectName: "confirmVersionConflictOverwriteButton"
+                text: "覆盖替换旧版"; primary: true
+                enabled: !resourceService.busy && panel.refreshAllowed
+                onClicked: resourceService.confirmVersionConflictOverwrite()
+            }
+        }
+    }
+    Dialog {
+        id: cleanupUnusedDialog; objectName: "cleanupUnusedVersionsDialog"
+        parent: Overlay.overlay; anchors.centerIn: parent
+        width: Math.min(520, parent.width - 32)
+        title: "清理未使用的旧版本"
+        modal: true; closePolicy: Popup.CloseOnEscape
+        contentItem: Label {
+            Layout.fillWidth: true; wrapMode: Text.Wrap; textFormat: Text.PlainText
+            text: resourceService.unusedOldVersionSummary
+            color: "#354f75"
+        }
+        footer: DialogButtonBox {
+            AppButton { text: "取消"; onClicked: cleanupUnusedDialog.reject() }
+            AppButton {
+                objectName: "confirmCleanupUnusedButton"
+                text: "确认清理"; primary: true
+                enabled: !resourceService.busy && panel.refreshAllowed
+                onClicked: {
+                    cleanupUnusedDialog.close()
+                    resourceService.cleanupUnusedVersions()
+                }
+            }
         }
     }
     FileDialog {

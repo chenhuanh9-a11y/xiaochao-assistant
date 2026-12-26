@@ -212,6 +212,8 @@ class ImportedResourceService(QObject):
         self._activation_plan, self._activation_choices = None, {}
         self._activation_plan_id = ''
         self._removal_plan, self._removal_plan_id = None, ''
+        self._conflict_pending = None
+        self._lease_blocked = False
         self._legacy_resource_directory = ''
         self._resource_directory_exists = False
 
@@ -257,7 +259,7 @@ class ImportedResourceService(QObject):
     canCancel = Property(bool, lambda s: s._busy and s._kind != 'recover'
                          and s._import_report is None and not s._cancel.is_set(), notify=changed)
     pendingWrites = Property(bool, lambda s: s._busy and s._kind in {
-        'save', 'activate', 'remove', 'recover', 'migrate', 'cleanup-legacy'}, notify=changed)
+        'save', 'activate', 'remove', 'recover', 'migrate', 'cleanup-legacy', 'cleanup-unused', 'overwrite-remove'}, notify=changed)
     recoveryRequired = Property(bool, lambda s: s._catalog_issue in {
         'resource-catalog-recovery-required', 'resource-removal-recovery-required'}, notify=changed)
     activationPlanModel = Property(QObject, lambda s: s._activation_model, constant=True)
@@ -269,6 +271,11 @@ class ImportedResourceService(QObject):
     removalPlanOpen = Property(bool, lambda s: s._removal_plan is not None, notify=changed)
     removalPlanId = Property(str, lambda s: s._removal_plan_id, notify=changed)
     removalPlanSummary = Property(str, lambda s: s._removal_summary(), notify=changed)
+    versionConflictOpen = Property(bool, lambda s: s._conflict_pending is not None, notify=changed)
+    versionConflictSummary = Property(str, lambda s: s._version_conflict_summary(), notify=changed)
+    leaseBlocked = Property(bool, lambda s: s._lease_blocked, notify=changed)
+    unusedOldVersionCount = Property(int, lambda s: len(s._unused_old_rows()), notify=inventoryChanged)
+    unusedOldVersionSummary = Property(str, lambda s: s._unused_old_summary(), notify=inventoryChanged)
     resourceDirectory = Property(str, lambda s: str(s.resolver.root), constant=True)
     legacyResourceDirectory = Property(str, lambda s: s._legacy_resource_directory, notify=changed)
     canMigrateLegacyResources = Property(bool, lambda s: bool(s._legacy_resource_directory)
@@ -303,6 +310,7 @@ class ImportedResourceService(QObject):
             return False
         self._token += 1
         self._busy, self._kind = True, kind
+        self._lease_blocked = False
         self._cancel = threading.Event()
         self._message = {'list': '正在读取已保存版本…', 'refresh': '正在校验已保存文件…',
                          'save': '正在校验并导入资源包…',
@@ -310,6 +318,8 @@ class ImportedResourceService(QObject):
                          'plan': '正在核对基础版本与已选作者的配套关系…',
                          'inspect-remove': '正在核对删除范围与受影响资源…',
                          'remove': '正在删除已确认的资源文件…',
+                         'overwrite-remove': '正在移除旧的同版本资源包…',
+                         'cleanup-unused': '正在清理未使用的旧版本资源包…',
                          'migrate': '正在复制并校验旧版资源，原目录暂时保留…',
                          'cleanup-legacy': '正在核对并清理已迁入的旧版资源副本…',
                          'recover': '正在处理未完成的资源切换…'}[kind]
@@ -470,10 +480,36 @@ class ImportedResourceService(QObject):
                 admission['contexts'] = admit_import(views, self.resolver, cancelled=cancelled)
                 admission['displayRefs'] = tuple(view.component_ref for view in views
                                                  if view.component['type'] == 'display')
-            summary = save_archive(path, self.resolver.root, expected_archive_sha256=sha, cancelled=cancelled,
-                                   validate_components=validate_components,
-                                   expected_package_id=expected['packageId'] if expected is not None else None,
-                                   expected_archive_bytes=expected['bytes'] if expected is not None else None)
+            try:
+                summary = save_archive(path, self.resolver.root, expected_archive_sha256=sha, cancelled=cancelled,
+                                       validate_components=validate_components,
+                                       expected_package_id=expected['packageId'] if expected is not None else None,
+                                       expected_archive_bytes=expected['bytes'] if expected is not None else None)
+            except Exception as err:
+                if getattr(err, 'code', str(err)) == 'resource-archive-version-conflict' and expected is None and not defer_inventory:
+                    from imported_resource_archive import inspect_archive
+                    from imported_resource_inventory import list_saved_versions
+                    insp = inspect_archive(path, cancelled=cancelled)
+                    inv = list_saved_versions(self.resolver, verify=False, cancelled=cancelled)
+                    existing = next(
+                        (r for r in inv.rows if r['packageId'] == insp.package_id
+                         and r['resourceVersion'] == insp.resource_version
+                         and r.get('canInspectRemoval')),
+                        None,
+                    )
+                    if existing is not None:
+                        return dict(
+                            versionConflict=dict(
+                                fileUrl=url.toString(),
+                                packageId=existing['packageId'],
+                                resourceVersion=existing['resourceVersion'],
+                                manifestSha256=existing['manifestSha256'],
+                                friendlyTitle=_friendly_package_title(existing),
+                                selected=existing.get('status') == 'selected',
+                            ),
+                            inventory=inv,
+                        )
+                raise
             # A completed save is reported even if a cancellation arrives during
             # the following read. The immutable version may already be present.
             try:
@@ -715,6 +751,7 @@ class ImportedResourceService(QObject):
             return False
         self._lease = self._lease_provider.acquireResourceLease()
         if not self._lease:
+            self._lease_blocked = True
             self._message = '请先结束本局，并等待后台任务完成，再修改资源。'
             self.changed.emit()
             return False
@@ -746,6 +783,99 @@ class ImportedResourceService(QObject):
             return True
         self._release_lease()
         return False
+
+    def _version_conflict_summary(self):
+        c = self._conflict_pending
+        if c is None:
+            return ''
+        title = c.get('friendlyTitle') or c.get('packageId', '')
+        ver = c.get('resourceVersion', '')
+        extra = '\n当前正在使用该旧版本，覆盖后会自动切换到新导入的内容。' if c.get('selected') else ''
+        return f"本地已存在同版本号的资源包：\n{title}（版本 {ver}）\n但新文件内容与本地旧包不同。是否删除旧包并直接导入新包？{extra}"
+
+    @Slot()
+    def dismissLeaseBlocked(self):
+        if self._lease_blocked:
+            self._lease_blocked = False
+            self.changed.emit()
+
+    @Slot(result=bool)
+    def cancelVersionConflict(self):
+        if self._conflict_pending is None:
+            return False
+        self._conflict_pending = None
+        self._message = '已取消覆盖导入，保留原有资源包。'
+        self.changed.emit()
+        return True
+
+    @Slot(result=bool)
+    def confirmVersionConflictOverwrite(self):
+        if self._closed or self._busy or self._conflict_pending is None:
+            return False
+        conflict = self._conflict_pending
+        def remove_old(cancelled):
+            from imported_resource_removal import inspect_saved_version_removal, remove_saved_version
+            from client_imported_activation import selected_resource_validator
+            plan = inspect_saved_version_removal(
+                self.resolver, conflict['packageId'], conflict['resourceVersion'],
+                conflict['manifestSha256'], cancelled=cancelled)
+            validate = selected_resource_validator(self.resolver, self.paths, cancelled=cancelled,
+                qualifications=self._semantic_qualifications)
+            outcome = remove_saved_version(self.resolver, plan, cancelled=cancelled,
+                validate_selection=validate)
+            if outcome['status'] in {'version-removed', 'version-partially-removed'}:
+                validate.committed()
+            return dict(outcome=outcome, nextFileUrl=conflict['fileUrl'])
+        if not self._mutate(remove_old, 'overwrite-remove'):
+            return False
+        self._conflict_pending = None
+        self.changed.emit()
+        return True
+
+    def _unused_old_rows(self):
+        return [r for r in self._rows if r.get('status') != 'selected' and r.get('canInspectRemoval')]
+
+    def _unused_old_summary(self):
+        rows = self._unused_old_rows()
+        if not rows:
+            return ''
+        names = [f"· {r.get('friendlyTitle') or r.get('packageId')}（版本 {r.get('resourceVersion')}）" for r in rows[:8]]
+        if len(rows) > 8:
+            names.append(f"…等共 {len(rows)} 个未启用旧版本")
+        return f"将清理以下 {len(rows)} 个未使用的旧版本资源包（当前正在使用的版本不会被删除）：\n" + '\n'.join(names)
+
+    @Slot(result=bool)
+    def cleanupUnusedVersions(self):
+        if (self._closed or self._busy or self._activation_plan is not None
+                or self._removal_plan is not None or self.recoveryRequired):
+            return False
+        targets = [dict(r) for r in self._unused_old_rows()]
+        if not targets:
+            self._message = '没有可清理的未使用旧版本。'
+            self.changed.emit()
+            return False
+        def cleanup(cancelled):
+            from imported_resource_removal import inspect_saved_version_removal, remove_saved_version
+            from client_imported_activation import selected_resource_validator
+            removed_count, freed_bytes = 0, 0
+            for row in targets:
+                if cancelled():
+                    break
+                plan = inspect_saved_version_removal(
+                    self.resolver, row['packageId'], row['resourceVersion'],
+                    row['manifestSha256'], cancelled=cancelled)
+                if plan.get('affectedContexts') or plan.get('removedDisplays'):
+                    continue
+                validate = selected_resource_validator(self.resolver, self.paths, cancelled=cancelled,
+                    qualifications=self._semantic_qualifications)
+                outcome = remove_saved_version(self.resolver, plan, cancelled=cancelled,
+                    validate_selection=validate)
+                if outcome['status'] in {'version-removed', 'version-partially-removed'}:
+                    validate.committed()
+                    removed_count += 1
+                    freed_bytes += int(plan.get('bytes', 0))
+            return dict(removedCount=removed_count, freedBytes=freed_bytes)
+        return self._mutate(cleanup, 'cleanup-unused')
 
     @Slot(str, result=bool)
     def requestRemoval(self, key):
@@ -911,6 +1041,27 @@ class ImportedResourceService(QObject):
             self._message = ('资源切换尚未完成，请处理后再使用。' if self.recoveryRequired else
                              '资源选择记录无法读取；已保存的版本仍予保留。' if self._catalog_issue else
                              '已读取保存版本。' if kind == 'list' else '文件完整性校验已完成。')
+            conflict = value.get('versionConflict')
+            if conflict is not None:
+                self._conflict_pending = conflict
+                self._message = '检测到本地已有同版本号的旧资源包，请确认是否覆盖替换。'
+                self.changed.emit()
+                return
+            if kind == 'overwrite-remove':
+                outcome = value['activated']
+                next_url = outcome.get('nextFileUrl') if isinstance(outcome, dict) else None
+                self.resourcesChanged.emit()
+                if next_url:
+                    self._import(next_url)
+                    return
+            if kind == 'cleanup-unused':
+                outcome = value['activated'] or {}
+                cnt = int(outcome.get('removedCount', 0))
+                mb = float(outcome.get('freedBytes', 0)) / 1048576.0
+                self._message = (f'已清理 {cnt} 个未使用的旧版本资源包，释放 {mb:.1f} MB 空间。'
+                                 if cnt > 0 else '没有可清理的未使用旧版本。')
+                if cnt > 0:
+                    self.resourcesChanged.emit()
             summary = value.get('summary')
             if summary is not None:
                 contexts = value.get('baseContexts', ())
@@ -1043,6 +1194,9 @@ class ImportedResourceService(QObject):
                 canActivate=bool(contexts),
                 activatableContexts=contexts,
             ))
+        decorated.sort(key=lambda r: (0 if r.get('status') == 'selected' else 1,
+                                      str(r.get('friendlyTitle') or ''),
+                                      str(r.get('resourceVersion') or '')))
         rows = decorated
         current_keys = {row['key'] for row in rows}
         for key in tuple(self._display_models):
@@ -1081,7 +1235,19 @@ class ImportedResourceService(QObject):
         elif code.startswith('original-controls-'):
             self._message = '楼层控件校验未通过，请在帮助页查看具体错误码和资源校验详情。'
         if code in {'resource-archive-invalid-zip', 'resource-archive-directory-format'}:
-            self._message = '资源包压缩文件已损坏或格式无效。'
+            self._message = '资源包压缩文件已损坏或格式无效，请重新下载后再导入。'
+        elif code == 'resource-archive-version-conflict':
+            self._message = '本地已存在同版本号但内容不同的资源包，请先删除旧版本再重新导入。'
+        elif code == 'resource-archive-storage-conflict':
+            self._message = '目标资源目录正被占用，请关闭占用程序后重试。'
+        elif code in {'resource-archive-not-regular-file', 'resource-archive-unavailable'}:
+            self._message = '无法读取该文件，请确认文件未被移动、占用，且不是文件夹。'
+        elif code == 'resource-archive-too-large':
+            self._message = '文件体积超出上限，请确认选择的是星图资源包。'
+        elif code in {'original-similarity-unavailable', 'original-declared-side-door-anchors-json-invalid'}:
+            self._message = '结构包内部校验未通过，请重新获取最新版结构包。'
+        elif code == 'resource-operation-failed':
+            self._message = '导入未完成，请核对资源包是否完整，或在帮助页导出日志反馈。'
         if self._batch:
             self._message += f'（{code}）'
         self.errorReported.emit(dict(title='资源操作未完成', summary=self._message,
@@ -1107,4 +1273,6 @@ class ImportedResourceService(QObject):
         self._import_report = None
         self._clear_activation_plan()
         self._clear_removal_plan()
+        self._conflict_pending = None
+        self._lease_blocked = False
         self.cancel()
