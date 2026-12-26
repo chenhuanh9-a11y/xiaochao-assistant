@@ -66,8 +66,8 @@ def _tight_crop(mask: np.ndarray) -> np.ndarray:
     return (mask[y : y + h, x : x + w] > 0).astype(np.uint8)
 
 
-def _extract_three_floors(bgr: np.ndarray) -> dict[str, dict]:
-    """Segment a 3-floor composite cheat sheet into `-1`, `-2`, `-3` crops + silhouettes."""
+def _extract_three_floors(bgr: np.ndarray, *, optional_fourth_floor: str | None = "-4") -> dict[str, dict]:
+    """Segment a 3-floor (or 4-floor with bottom-left `-4`) composite cheat sheet into per-floor crops."""
     h, w = bgr.shape[:2]
     scale = 0.25
     sw, sh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
@@ -82,22 +82,27 @@ def _extract_three_floors(bgr: np.ndarray) -> dict[str, dict]:
     fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
 
     num, labels, stats, centroids = cv2.connectedComponentsWithStats(fg, connectivity=8)
-    comps = sorted(
+    ranked = sorted(
         [
             (int(stats[i, cv2.CC_STAT_AREA]), i, float(centroids[i][0]), float(centroids[i][1]), stats[i])
             for i in range(1, num)
         ],
         reverse=True,
-    )[:3]
+    )
+    comps = ranked[:3]
     if len(comps) < 3:
         raise ValueError(f"未能从合图中分离出 3 个楼层区域（仅找到 {len(comps)} 个）")
 
-    # Bottom-most is -3; among top two, left-most is -1 and right-most is -2.
+    # Bottom-most of the main 3 is -3; among top two, left-most is -1 and right-most is -2.
     by_y = sorted(comps, key=lambda c: c[3])
     f3 = by_y[2]
     top_two = sorted(by_y[:2], key=lambda c: c[2])
     f1, f2 = top_two[0], top_two[1]
     assigned = [("-1", f1), ("-2", f2), ("-3", f3)]
+
+    # Optional 4th panel (e.g. expanded -4 abyss floor in bottom-left quadrant)
+    if optional_fourth_floor and len(ranked) >= 4 and ranked[3][0] >= 4000:
+        assigned.append((optional_fourth_floor, ranked[3]))
 
     # Build per-floor distance maps at 1/4 scale so adjacent annotations (矿车/正门/发令台)
     # are assigned to their nearest floor without bleeding from other floors.
@@ -115,7 +120,7 @@ def _extract_three_floors(bgr: np.ndarray) -> dict[str, dict]:
     for fid, (_, lbl, _, _, st) in assigned:
         other_fids = [f for f, _ in assigned if f != fid]
         d_self = dist_maps[fid]
-        d_other = np.minimum(dist_maps[other_fids[0]], dist_maps[other_fids[1]])
+        d_other = np.minimum.reduce([dist_maps[f] for f in other_fids])
         # Keep region within keep_radius of this floor AND closer to this floor than others.
         keep_small = ((d_self <= keep_radius_small) & (d_self < d_other - 2.0)).astype(np.uint8)
 
@@ -333,15 +338,23 @@ def _solve_assignment(score_matrix: np.ndarray) -> list[int]:
     return mapping
 
 
-def _register_floor_affine(src_mask: np.ndarray, ref_mask: np.ndarray) -> tuple[list[list[float]], float]:
+def _register_floor_affine_single(
+    src_mask: np.ndarray,
+    ref_mask: np.ndarray,
+    *,
+    init_params: tuple[float, float, float, float] | None = None,
+) -> tuple[list[list[float]], float]:
     """Find accurate axis-aligned affine (sx, sy, tx, ty) mapping src_mask -> ref_mask."""
     sx0, sy0, sw0, sh0 = _tight_bbox(src_mask)
     rx0, ry0, rw0, rh0 = _tight_bbox(ref_mask)
 
-    sx = rw0 / max(1.0, float(sw0))
-    sy = rh0 / max(1.0, float(sh0))
-    tx = rx0 - sx0 * sx
-    ty = ry0 - sy0 * sy
+    if init_params is not None:
+        sx, sy, tx, ty = init_params
+    else:
+        sx = rw0 / max(1.0, float(sw0))
+        sy = rh0 / max(1.0, float(sh0))
+        tx = rx0 - sx0 * sx
+        ty = ry0 - sy0 * sy
 
     rh, rw = ref_mask.shape[:2]
 
@@ -422,6 +435,33 @@ def _register_floor_affine(src_mask: np.ndarray, ref_mask: np.ndarray) -> tuple[
         [0, 0, 1],
     ]
     return matrix, float(best_iou)
+
+
+def _register_floor_affine(src_mask: np.ndarray, ref_mask: np.ndarray) -> tuple[list[list[float]], float]:
+    """Register src_mask to ref_mask, handling detached or omitted rooms (e.g. -4 boss room)."""
+    best_m, best_iou = _register_floor_affine_single(src_mask, ref_mask)
+    if best_iou >= 0.85:
+        return best_m, best_iou
+    num, labels, stats, _ = cv2.connectedComponentsWithStats((ref_mask > 0).astype(np.uint8), connectivity=8)
+    if num > 2:
+        largest_lbl = max(range(1, num), key=lambda i: int(stats[i, cv2.CC_STAT_AREA]))
+        main_ref = (labels == largest_lbl).astype(np.uint8)
+        m_main, iou_main = _register_floor_affine_single(src_mask, main_ref)
+        if iou_main > best_iou:
+            best_m, best_iou = m_main, iou_main
+    if best_iou >= 0.85:
+        return best_m, best_iou
+    # Fallback for connected-but-omitted rooms (e.g. boss room touching the main -4 loop):
+    # try isotropic scale matched to either width or height, anchored to each bbox corner.
+    sx0, sy0, sw0, sh0 = _tight_bbox(src_mask)
+    rx0, ry0, rw0, rh0 = _tight_bbox(ref_mask)
+    for s in (rw0 / max(1.0, float(sw0)), rh0 / max(1.0, float(sh0))):
+        for tx_c in (rx0 - sx0 * s, rx0 + rw0 - (sx0 + sw0) * s):
+            for ty_c in (ry0 - sy0 * s, ry0 + rh0 - (sy0 + sh0) * s):
+                m_c, iou_c = _register_floor_affine_single(src_mask, ref_mask, init_params=(s, s, tx_c, ty_c))
+                if iou_c > best_iou:
+                    best_m, best_iou = m_c, iou_c
+    return best_m, best_iou
 
 
 def _compress_rgba_png(
@@ -542,6 +582,13 @@ def build_package(args) -> dict:
                 mask = (ref.clean_mask > 0).astype(np.uint8)
                 ref_masks[mid][fl] = mask
                 ref_tight[mid][fl] = _tight_crop(mask)
+            if "-4" not in floors:
+                ref4 = provider("shared-structure", mid, "-4")
+                if ref4 is not None:
+                    mask4 = (ref4.clean_mask > 0).astype(np.uint8)
+                    if mask4.sum() > 0:
+                        ref_masks[mid]["-4"] = mask4
+                        ref_tight[mid]["-4"] = _tight_crop(mask4)
 
         # Segment or load all cheat-sheet sources in parallel
         if layout_mode == "per-floor":
@@ -579,7 +626,10 @@ def build_package(args) -> dict:
 
             floor_layers = []
             floor_stats = {}
-            for fl in floors:
+            active_floors = list(floors)
+            if "-4" not in active_floors and "-4" in fl_dict and "-4" in ref_masks[mid]:
+                active_floors.append("-4")
+            for fl in active_floors:
                 fl_data = fl_dict[fl]
                 matrix_orig, align_iou = _register_floor_affine(fl_data["silhouette"], ref_masks[mid][fl])
                 rgba = _cutout_with_structure_mask(
