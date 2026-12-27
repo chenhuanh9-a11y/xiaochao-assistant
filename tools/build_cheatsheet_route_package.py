@@ -745,6 +745,17 @@ def build_package(args) -> dict:
         for idx in range(len(segmented)):
             src_path, _fl_dict = segmented[idx]
             mid_idx = assignment[idx]
+            if mid_idx < 0:
+                skipped_rows.append(
+                    dict(
+                        sourceFile=str(src_path.relative_to(source_dir)),
+                        candidateMapId="",
+                        matchScore=round(float(scores[idx].max()), 4) if len(scores[idx]) else 0.0,
+                        matchMargin=0.0,
+                        reason="unassigned-extra-image",
+                    )
+                )
+                continue
             mid = map_ids[mid_idx]
             best_score = float(scores[idx, mid_idx])
             row_sorted = sorted(float(x) for x in scores[idx])
