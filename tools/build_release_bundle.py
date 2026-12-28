@@ -24,9 +24,9 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_BUILD_VENV_PYTHON = Path(r"E:\codex project\inno-redo-9-final-validation\work\build-venv\Scripts\python.exe")
 DEFAULT_DOTNET_DIR = Path(r"E:\codex project\2026-11-09\full-csharp-validation\dotnet-sdk-10.0.403")
 DEFAULT_IFW_BIN = Path(r"E:\codex\tools\qtifw-4.11.0\bin")
-DEFAULT_RESOURCE_ROOT = Path(r"E:\codex\temp\xingtu-1.1.18-resources")
-DEFAULT_RESOURCE_INV = Path(r"E:\codex\temp\xingtu-1.1.18-resource-inventory.json")
-DEFAULT_SEED_DIR = Path(r"E:\codex\deliveries\星图-结构包更新-2.106.3194610")
+DEFAULT_RESOURCE_ROOT = Path(r"E:\codex\temp\xingtu-1.1.21-resources")
+DEFAULT_RESOURCE_INV = Path(r"E:\codex\temp\xingtu-1.1.21-resource-inventory.json")
+DEFAULT_SEED_DIR = Path(r"E:\codex\deliveries\星图-结构包-非嵌套-2.106.3194610")
 DEFAULT_SEED_PACKS = (
     "星图-磷光症-噩梦-结构包-2.106.3194610.xingtu-map",
     "星图-磷光症-困难-结构包-2.106.3194610.xingtu-map",
@@ -110,6 +110,8 @@ def main(argv=None) -> int:
     parser.add_argument("--notes", type=Path, default=None, help="Optional release notes .txt file to copy & preview-validate")
     parser.add_argument("--extra-upload", type=Path, action="append", default=[], help="Extra files to copy into 待上传-<version>")
     parser.add_argument("--seed-dir", type=Path, default=DEFAULT_SEED_DIR)
+    parser.add_argument("--resource-root", type=Path, default=DEFAULT_RESOURCE_ROOT)
+    parser.add_argument("--resource-inventory", type=Path, default=DEFAULT_RESOURCE_INV)
     parser.add_argument("--upload-dir", type=Path, default=None, help="Override 待上传-<version> directory")
     parser.add_argument("--skip-tests", action="store_true")
     parser.add_argument("--skip-seed-verify", action="store_true")
@@ -124,7 +126,7 @@ def main(argv=None) -> int:
             raise FileNotFoundError(f"缺少内置结构包：{sp}")
 
     if not args.skip_tests:
-        _run([sys.executable, "-m", "pytest", "tests/test_client_resource_batch.py", "tests/test_imported_structure_route_plaza.py", "-q"])
+        _run([sys.executable, "-m", "pytest", "tests/test_client_resource_batch.py", "tests/test_imported_structure_route_plaza.py", "tests/test_android_native_planner.py", "-q"])
 
     if not args.skip_seed_verify:
         print(">>> 正在用真实客户端导入流程校验 4 个内置结构包…", flush=True)
@@ -140,6 +142,10 @@ def main(argv=None) -> int:
     env["GIT_CONFIG_KEY_0"] = "safe.directory"
     env["GIT_CONFIG_VALUE_0"] = "*"
     env["PATH"] = f"{DEFAULT_DOTNET_DIR};{DEFAULT_IFW_BIN};{env.get('PATH', '')}"
+    if not env.get("NUGET_PACKAGES"):
+        nuget_link = Path(r"C:\Users\Administrator\.nuget\packages")
+        if nuget_link.exists():
+            env["NUGET_PACKAGES"] = str(nuget_link.resolve())
 
     sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(ROOT), env=env, text=True).strip()
     short_sha = sha[:12]
@@ -152,8 +158,8 @@ def main(argv=None) -> int:
         py_exe, "tools/build_qt_client.py",
         "--instance", "production",
         "--source-commit", sha,
-        "--resource-root", str(DEFAULT_RESOURCE_ROOT),
-        "--resource-inventory", str(DEFAULT_RESOURCE_INV),
+        "--resource-root", str(args.resource_root),
+        "--resource-inventory", str(args.resource_inventory),
         "--stage-only",
         "--output-dir", str(stage_dir),
     ], env=env)
