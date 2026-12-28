@@ -1019,7 +1019,8 @@ RESOURCE_INSTALLATION_POLICY = dict(existingBasePlane="user-imported-catalog-onl
 def resource_file_family(relative):
     """Strict families used by the generated production [Files] projection."""
     relative = relative.casefold()
-    if relative in _PROGRAM_IDENTITY or relative.startswith(("_internal/assets/brand/", "_internal/assets/support/")):
+    if relative in _PROGRAM_IDENTITY or relative.startswith(("_internal/assets/brand/", "_internal/assets/support/",
+                                                            "_internal/assets/route-planner/")):
         return "program"
     if relative.startswith("_internal/assets/custom-maps/"):
         return "editor"
@@ -1292,6 +1293,16 @@ def main(argv=None):
     declaration, resources, omitted, replaced, contract = validate_resources(args.resource_root, args.resource_inventory,
                                                                          bundled_packages=args.bundled_package,
                                                                          instance=args.instance, source=source)
+    # New program builds must carry the complete Android planner resource lock.
+    # Historic user structure packages remain separate and are never overwritten.
+    sys.path.insert(0, str(ROOT / "app"))
+    from android_planner_resource_lock import PLANNER_RESOURCES, MODEL_SHA256, DRAFT_SHA256
+    if (sha256(ROOT / "app/android_route_model.js") != MODEL_SHA256
+            or sha256(ROOT / "app/android_route_draft.js") != DRAFT_SHA256):
+        raise ValueError("Android planner code does not match its graph inventory")
+    for name, expected, _ in PLANNER_RESOURCES.values():
+        if resources.get(name, {}).get("sha256", "").lower() != expected:
+            raise ValueError("Missing or mismatched Android planner resource: " + name)
     author_paths = selected_bundled_author_paths(resources, args.bundled_package, args.instance)
     if BRAND_ICON not in resources or resources[BRAND_ICON]["sha256"].lower() != BRAND_ICON_SHA256:
         raise ValueError("The existing supplied Xingtu ICO must be present in the locked resource inventory")

@@ -13,6 +13,7 @@ import heapq
 import io
 import math
 import tempfile
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -417,12 +418,42 @@ class _ImportedStructureGraph:
         # Optional cross-floor stair transitions declared by the structure package.
         self.stairs: list[dict] = list(library._maps[map_id].get("stairs") or ())
         self.template_id = map_id
+        self.android_planner = None
+        self._android_planner_checked = False
+        self._android_planner_lock = threading.RLock()
         self.navigation_digest = hashlib.sha256(
             f"imported-structure:{library.version}:{map_id}:{','.join(self.floor_order)}".encode("utf-8")
         ).hexdigest()
 
-    def pick(self, floor: str, x: float, y: float) -> dict:
+    def _verified_android_planner(self):
+        with self._android_planner_lock:
+            if not self._android_planner_checked:
+                from android_native_route_planner import AndroidNativePlanner, resource_root
+                try:
+                    self.android_planner = AndroidNativePlanner(self, self.library.planner_resource_root or resource_root())
+                except (OSError, RouteError, KeyError, ValueError):
+                    # Existing packages and future maps without a binding retain
+                    # their native graph. No source is inferred from appearance.
+                    pass
+                self._android_planner_checked = True
+            return self.android_planner
+
+    def uses_android_editing(self, floor):
+        planner = self._verified_android_planner()
+        return bool(planner and floor in planner.matrix)
+
+    def can_connect_floors(self, previous, target):
+        planner = self._verified_android_planner()
+        if (planner and self.library.scope.id != "legacy-nightmare"
+                and previous in planner.matrix and target in planner.matrix):
+            return planner.android.can_change_floor(previous, target)
+        return True
+
+    def pick(self, floor: str, x: float, y: float, *, pixels_per_native_unit=None) -> dict:
         fid = str(floor)
+        planner = self._verified_android_planner()
+        if planner and fid in planner.matrix:
+            return planner.pick(fid, x, y, pixels_per_native_unit=pixels_per_native_unit)
         wf = self.floors.get(fid)
         if wf is None:
             raise RouteError("地图楼层不属于当前结构包")
@@ -485,6 +516,18 @@ class _ImportedStructureGraph:
         return result
 
     def plan(self, points):
+        planner = self._verified_android_planner()
+        if planner:
+            return planner.plan(points or [])
+        return self._plan_native(points)
+
+    @property
+    def plan_warning(self):
+        planner = self.android_planner
+        gaps = getattr(planner, "gaps", [])
+        return f"第{gaps[0][0]}段：{gaps[0][1]}" if gaps else ""
+
+    def _plan_native(self, points):
         segments = []
         prev = None
         for idx, pt in enumerate(points or ()):
@@ -528,12 +571,20 @@ class _ImportedStructureGraph:
                 continue
             color = pt.get("highlight")
             if _valid_color(color):
-                poly = wf.room_contour_at(float(pt["x"]), float(pt["y"]), room=pt.get("room"))
+                # Android room IDs are not native polygon IDs. Locate the
+                # native contour geometrically instead of conflating namespaces.
+                room = None if self.uses_android_editing(fid) else pt.get("room")
+                poly = wf.room_contour_at(float(pt["x"]), float(pt["y"]), room=room)
                 if len(poly) >= 3:
                     polygons.append((poly, color.upper()))
         return polygons
 
     def document(self, points):
+        planner = self._verified_android_planner()
+        if planner:
+            document = planner.document(points)
+            if document is not None:
+                return document
         scope = self.library.scope
         cleaned = []
         for pt in points or ():
@@ -563,8 +614,9 @@ class _ImportedStructureGraph:
 class ImportedStructureRouteLibrary:
     """Route editor & display library backed by an active imported structure package."""
 
-    def __init__(self, resolver, scope: RouteScope, cache_root: Path):
+    def __init__(self, resolver, scope: RouteScope, cache_root: Path, *, planner_resource_root=None):
         self.resolver = resolver
+        self.planner_resource_root = planner_resource_root
         self.scope = scope
         self.cache_root = Path(cache_root)
         self.root = self.cache_root
@@ -1131,7 +1183,23 @@ class ImportedStructureRouteLibrary:
         if self.scope.season == "s1":
             from map_landmarks import bound_entry
 
+            from s1_android_route_registration import S1_CURRENT
+
             pair = signature, plan.get("floorAssociationSignature")
+            current = S1_CURRENT.get(mid)
+            if template == f"season-s1-{mid}" and current and pair == current[0]:
+                floors = {}
+                for fid in route_floors:
+                    registration = current[1].get(fid)
+                    if registration is None:
+                        raise RouteError("磷光症路线楼层未提供已验证的安卓坐标绑定")
+                    from android_native_route_planner import s1_floor_registration
+                    validated = s1_floor_registration(self, mid, fid)
+                    if validated is None:
+                        raise RouteError("磷光症路线结构绑定与当前底图不匹配")
+                    grid, matrix = validated
+                    floors[fid] = grid, matrix
+                return "cell", floors
             if template != f"season-s1-{mid}" or pair not in S1_ROUTE_SIGNATURES.get(mid, ()):
                 raise RouteError("磷光症路线导航或楼层资料版本不匹配")
             floors = {}
@@ -1267,8 +1335,12 @@ class ImportedStructureRouteLibrary:
                                   "当前结构包缺少这张路线底图的坐标绑定")
                 continue
             try:
-                decoded = [self._decode_imported_point(mid, point, default_color=default_color,
-                            coordinate_kind=kind, floor_coordinates=floors) for point in points]
+                planner = self.graph(mid)._verified_android_planner() if kind == "cell" else None
+                if planner and planner.matches_document(plan):
+                    decoded = planner.decode_document(points, default_color)
+                else:
+                    decoded = [self._decode_imported_point(mid, point, default_color=default_color,
+                                coordinate_kind=kind, floor_coordinates=floors) for point in points]
             except RouteError as error:
                 report["droppedPoints"] += len(points)
                 report.setdefault("pointError", str(error))

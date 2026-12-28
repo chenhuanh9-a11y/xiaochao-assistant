@@ -45,6 +45,7 @@ datas.append((str(root / "app" / "s1_room_polygons.json.gz"), "."))
 datas.append((str(root / "app" / "s1_map_landmarks.json"), "."))
 datas.append((str(root / "app" / "control-data" / "s0-floor-templates-v1.npz"), "control-data"))
 datas.append((str(root / "app" / "android_route_model.js"), "."))
+datas.append((str(root / "app" / "android_route_draft.js"), "."))
 datas.append((str(Path(inputs["profilePath"])), "."))
 for distribution in ("PySide6-Essentials", "shiboken6", "numpy", "opencv-python-headless", "Pillow", "psutil"):
     datas += copy_metadata(distribution)

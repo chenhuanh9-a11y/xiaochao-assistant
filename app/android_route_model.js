@@ -31,7 +31,8 @@
     var nav = {
       cols: raw.cols, rows: raw.rows, step: raw.step, width: raw.width, height: raw.height,
       edges: decode(raw.edges, size, Uint8Array), labels: decode(raw.labels, size, Uint16Array),
-      rooms: raw.rooms || [], size: size, unitsPerPixel: raw.unitsPerPixel || 1
+      rooms: raw.rooms || [], size: size, unitsPerPixel: raw.unitsPerPixel || 1,
+      sourceRoomGuide: !!(raw.source && raw.source.kind === "source-room-connectivity" && raw.source.registeredMapId)
     };
     nav.clearance = clearance(nav);
     // Soft wall cost: narrow doors stay traversable, while a longer centre line
@@ -143,6 +144,57 @@
     return true;
   }
   function straightPath(nav, cells) {
+    if (!nav.sourceRoomGuide || cells.length < 2) return straightPathLegacy(nav, cells);
+    var ranges = [], occupied = 0;
+    for (var i = 0; i < cells.length - 1; i++) {
+      if (i < occupied) continue;
+      var current = cells[i], next = cells[i + 1];
+      var dx = next % nav.cols - current % nav.cols, dy = Math.floor(next / nav.cols) - Math.floor(current / nav.cols);
+      if (!dx || !dy) continue;
+      if (i && cells[i + 1] - cells[i] === cells[i] - cells[i - 1]) continue;
+      var limit = i + 1;
+      while (limit + 1 < cells.length) {
+        var a = cells[limit], b = cells[limit + 1];
+        if ((b % nav.cols - a % nav.cols) * dx < 0 || (Math.floor(b / nav.cols) - Math.floor(a / nav.cols)) * dy < 0) break;
+        limit++;
+      }
+      for (var end = limit; end >= i + 12; end--) {
+        if (diagonalCorridor(nav, cells, i, end)) {
+          ranges.push([i, end]); occupied = end; break;
+        }
+      }
+    }
+    if (!ranges.length) return straightPathLegacy(nav, cells);
+    var result = [], anchor = 0;
+    function append(part) { part.forEach(function(cell) { if (!result.length || result[result.length - 1] !== cell) result.push(cell); }); }
+    ranges.forEach(function(range) {
+      append(straightPathLegacy(nav, cells.slice(anchor, range[0] + 1)));
+      append([cells[range[0]], cells[range[1]]]);
+      anchor = range[1];
+    });
+    append(straightPathLegacy(nav, cells.slice(anchor)));
+    return centerPath(nav, centerPath(nav, joinDiagonalTurns(nav, result)));
+  }
+  function joinDiagonalTurns(nav, points) {
+    var result = points.slice();
+    for (var i = 1; i + 2 < result.length; i++) {
+      var a = location(nav, result[i - 1]), b = location(nav, result[i]), c = location(nav, result[i + 1]), d = location(nav, result[i + 2]);
+      var ux = b.x - a.x, uy = b.y - a.y, vx = d.x - c.x, vy = d.y - c.y;
+      if (!ux || !uy || !vx || !vy || Math.hypot(c.x - b.x, c.y - b.y) > nav.step * 6) continue;
+      var cross = ux * vy - uy * vx;
+      if (Math.abs(cross) < 1e-7) continue;
+      var t = ((c.x - a.x) * vy - (c.y - a.y) * vx) / cross;
+      var x = Math.round((a.x + t * ux - nav.step / 2) / nav.step), y = Math.round((a.y + t * uy - nav.step / 2) / nav.step);
+      if (x < 0 || y < 0 || x >= nav.cols || y >= nav.rows) continue;
+      var at = y * nav.cols + x, p = location(nav, at);
+      if (Math.max(Math.hypot(p.x - b.x, p.y - b.y), Math.hypot(p.x - c.x, p.y - c.y)) > nav.step * 8) continue;
+      if (!lineClear(nav, result[i - 1], at) || !lineClear(nav, at, result[i + 2])) continue;
+      result.splice(i, 2, at);
+    }
+    return result;
+  }
+
+  function straightPathLegacy(nav, cells) {
     if (cells.length < 2) return cells.slice();
     var expanded = [cells[0]];
     for (var i = 1; i < cells.length; i++) {
@@ -814,7 +866,23 @@
     if (template.scenario === "phosphorescence" && /^[a-f0-9]{64}$/.test(template.floorAssociationSignature || "")) result.floorAssociationSignature = template.floorAssociationSignature;
     return result;
   }
+  function retainCompatiblePoints(floors, points) {
+    var kept = [], lost = [], carryStart = false;
+    (points || []).forEach(function(point, index) {
+      var nav = floors[point.floor];
+      var valid = nav && nav.edges[point.cell] && (point.kind !== "room" || (nav.rooms || []).some(function(room) { return room.id === point.roomId && room.cell === point.cell; }));
+      if (valid) {
+        var copy = JSON.parse(JSON.stringify(point));
+        if (carryStart) { copy.start = true; carryStart = false; }
+        kept.push(copy);
+      } else {
+        lost.push(index + 1);
+        carryStart = carryStart || point.start === true;
+      }
+    });
+    return { points: kept, lost: lost };
+  }
   return { floors: FLOORS, prepare: prepare, pointAt: pointAt, location: location, findPath: findPath, plan: plan, transitionsForTemplate: transitionsForTemplate, floorPaths: floorPaths, floorSegments: floorSegments, document: document,
-    snapCell: snapCell, migratePoints: migratePoints, migrate: migrate,
+    snapCell: snapCell, migratePoints: migratePoints, retainCompatiblePoints: retainCompatiblePoints, migrate: migrate,
     lineClear: lineClear, straightPath: straightPath, entranceAt: entranceAt, selectionAt: selectionAt, markerPosition: markerPosition, markerGroups: markerGroups, strokePaths: strokePaths, ribbonEdges: ribbonEdges };
 });

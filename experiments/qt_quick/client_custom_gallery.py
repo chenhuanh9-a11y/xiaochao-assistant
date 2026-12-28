@@ -5,6 +5,8 @@ from collections import OrderedDict
 from copy import deepcopy
 import hashlib
 import json
+import math
+import numpy as np
 import os
 from pathlib import Path
 import re
@@ -454,6 +456,7 @@ class CustomGalleryService(QObject):
                 segments = []
                 try:
                     segments = graph.plan(points)
+                    state["planError"] = getattr(graph, "plan_warning", "")
                 except RouteError as error:
                     state["planError"] = str(error)
                 inverse = asset.to_image
@@ -822,7 +825,8 @@ class CustomGalleryService(QObject):
         self.changed.emit()
 
     @Slot(float, float)
-    def addPoint(self, image_x, image_y):
+    @Slot(float, float, float)
+    def addPoint(self, image_x, image_y, pixels_per_image_unit=0):
         def edit():
             points = self._store.route(self._gallery, self._map)
             if len(points) >= getattr(self.library, "max_points", MAX_POINTS):
@@ -830,7 +834,12 @@ class CustomGalleryService(QObject):
             asset = self.library.floor(self._map, self._floor)
             u, v, z = asset.to_native @ [image_x, image_y, 1]
             graph = self.library.graph(self._map)
-            target = graph.pick(self._floor, float(u / z), float(v / z))
+            android_editing = getattr(graph, "uses_android_editing", lambda floor: False)(self._floor)
+            if android_editing:
+                scale = pixels_per_image_unit / math.sqrt(abs(float(np.linalg.det(asset.to_native)))) if pixels_per_image_unit else None
+                target = graph.pick(self._floor, float(u / z), float(v / z), pixels_per_native_unit=scale)
+            else:
+                target = graph.pick(self._floor, float(u / z), float(v / z))
             if target is None:
                 raise ValueError("请点击房间内部或可走的道路")
             target["color"] = self._color
@@ -838,6 +847,20 @@ class CustomGalleryService(QObject):
                 target["width"] = self._line_width
             if self._start and points:
                 target["start"] = True
+            if android_editing:
+                previous = points[-1] if points else None
+                if previous and not self._start:
+                    if not graph.can_connect_floors(previous["floor"], target["floor"]):
+                        raise RouteError("这两层之间没有已确认的通路，请先分段")
+                    if self._same_target(previous, target):
+                        self._status = "这里已经是路线上的目标"
+                        return
+                # Android visits are sequential, including roads and stairs.
+                # Never insert a new via point into a nearby earlier segment.
+                points.append(target)
+                self._edit(points)
+                self._start = False
+                return
             try:
                 segments = graph.plan(points)
             except RouteError:
