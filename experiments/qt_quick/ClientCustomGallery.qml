@@ -3,6 +3,7 @@ import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Dialogs
 import QtQuick.Layouts
+import QtQuick.Window
 
 Item {
     id: root
@@ -624,7 +625,8 @@ Item {
                             if (mouse.x<ox || mouse.y<oy || mouse.x>width-ox || mouse.y>height-oy) return
                             root.savedPointsScrollY = points.contentY
                             customGalleryService.addPoint((mouse.x-ox)*root.state.imageWidth/art.paintedWidth,
-                                (mouse.y-oy)*root.state.imageHeight/art.paintedHeight)
+                                (mouse.y-oy)*root.state.imageHeight/art.paintedHeight,
+                                art.paintedWidth/root.state.imageWidth * Screen.devicePixelRatio)
                         }
                     }
                 }
@@ -730,7 +732,7 @@ Item {
                 }
             }
         }
-        Label { text: root.state.busy ? "正在保存或规划…" : (root.state.message || root.state.planError || (root.state.readonly ? "默认图库只读，可复制后编辑" : "路线修改后自动保存")); wrapMode: Text.WordWrap; Layout.fillWidth: true; color: root.state.planError ? "#a34837" : "#526785" }
+        Label { text: root.state.busy ? "正在保存或规划…" : (root.state.planError || root.state.message || (root.state.readonly ? "默认图库只读，可复制后编辑" : "路线修改后自动保存")); wrapMode: Text.WordWrap; Layout.fillWidth: true; color: root.state.planError ? "#a34837" : "#526785" }
     }
     Dialog {
         id: nameDialog

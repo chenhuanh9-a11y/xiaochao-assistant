@@ -23,6 +23,7 @@ from route_plaza_registration import normalized_artwork_point
 from route_scopes import SCOPES
 
 MODEL_FILE = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "android_route_model.js"
+DRAFT_FILE = MODEL_FILE.with_name("android_route_draft.js")
 JS_FLOORS = {"B1": "minus-1", "1": "1", "2": "2", "3": "3", "4": "4", "-1": "b1", "-2": "b2", "-3": "b3", "-4": "b4"}
 UI_FLOORS = {v: k for k, v in JS_FLOORS.items()}
 
@@ -276,13 +277,17 @@ class _Coordinates:
 
 
 class ScopedRouteGraph:
-    def __init__(self, library, mid):
+    def __init__(self, library, mid, *, navigation_loader=None):
         self.library, self.mid = library, mid
         self.template = deepcopy(library._templates[mid])
         self.raw, self.floors, self._edges = {}, {}, {}
+        self._draft_legs = OrderedDict()
+        self._draft_lock = threading.RLock()
+        self._transitions = None
         for row in self.template["floors"]:
             floor = UI_FLOORS[row["id"]]
-            raw = json.loads(library.checked(library.scope.asset_prefix + row["navigation"]).read_text("utf-8"))
+            path = library.scope.asset_prefix + row["navigation"]
+            raw = navigation_loader(path) if navigation_loader is not None else json.loads(library.checked(path).read_text("utf-8"))
             if (raw.get("width"), raw.get("height")) != (row["width"], row["height"]):
                 raise RouteError("路线导航与底图尺寸不一致")
             self.raw[row["id"]] = raw
@@ -294,7 +299,7 @@ class ScopedRouteGraph:
             self._edges[row["id"]] = np.repeat(np.array(runs[::2], dtype=np.uint8), runs[1::2])
             self.floors[floor] = SimpleNamespace(points=_Coordinates(raw))
 
-    def _execute(self, expression, **values):
+    def _execute(self, expression, *, draft=False, **values):
         # An engine lives and dies inside this worker call. No Qt object is cached.
         from PySide6.QtQml import QJSEngine
         engine = QJSEngine()
@@ -302,6 +307,10 @@ class ScopedRouteGraph:
         result = engine.evaluate(script, str(MODEL_FILE))
         if result.isError():
             raise RouteError(result.toString())
+        if draft:
+            result = engine.evaluate(DRAFT_FILE.read_text("utf-8"), str(DRAFT_FILE))
+            if result.isError():
+                raise RouteError(result.toString())
         source = "var model=NightmareRouteModel.createForFloors(" + json.dumps(list(self.raw)) + ");"
         source += "var raw=" + json.dumps(self.raw, separators=(",", ":")) + ";var floors={};"
         source += "Object.keys(raw).forEach(function(f){floors[f]=model.prepare(raw[f]);});"
@@ -360,12 +369,79 @@ class ScopedRouteGraph:
             decoded.append(value)
         return decoded
 
-    def pick(self, floor, x, y):
+    def pick(self, floor, x, y, *, pixels_per_unit=None):
         fid = JS_FLOORS[floor]
         row = next(f for f in self.template["floors"] if f["id"] == fid)
-        point = self._execute("model.selectionAt(floors[fid],fid,entries,x,y,18)",
-                              fid=fid, entries=row.get("entrances", []), x=x, y=y)
+        if pixels_per_unit and pixels_per_unit > 0:
+            expr = """(function(){var p=model.selectionAt(floors[fid],fid,entries,x,y,Math.max(10,18/scale));
+               if(p && p.kind==="via" && !entries.some(function(e){return e.cell===p.cell;}))
+                 p=NightmareRouteDraft.snapLanding(model,floors,model.transitionsForTemplate(template),p,{x:x,y:y},scale);
+               return p;})()"""
+            point = self._execute(expr, draft=True, fid=fid, entries=row.get("entrances", []),
+                                  x=x, y=y, scale=pixels_per_unit)
+        else:
+            point = self._execute("model.selectionAt(floors[fid],fid,entries,x,y,18)",
+                                  fid=fid, entries=row.get("entrances", []), x=x, y=y)
         return self.decode_points([point])[0] if point else None
+
+    def can_change_floor(self, previous, target):
+        if previous == target:
+            return True
+        with self._draft_lock:
+            if self._transitions is None:
+                self._transitions = self._execute("model.transitionsForTemplate(template)")
+            start, end = JS_FLOORS[previous], JS_FLOORS[target]
+            seen, pending = {start}, [start]
+            while pending:
+                floor = pending.pop()
+                if floor == end:
+                    return True
+                for stair in self._transitions:
+                    association = stair.get("kind") == "floor-association"
+                    source = stair["fromFloor"] if association else stair["from"]["floor"]
+                    dest = stair["toFloor"] if association else stair["to"]["floor"]
+                    reverse = association or stair.get("bidirectional") is not False
+                    nxt = dest if source == floor else source if reverse and dest == floor else None
+                    if nxt is not None and nxt not in seen:
+                        seen.add(nxt)
+                        pending.append(nxt)
+            return False
+
+    def draft_plan(self, points):
+        """Use Android draft gap semantics and only compute new directed legs."""
+        encoded = self.encode_points(points)
+        result, gaps = [], []
+        with self._draft_lock:
+            keys = {}
+            missing = []
+            for i in range(1, len(encoded)):
+                a, b = encoded[i-1], encoded[i]
+                if b.get("start"):
+                    continue
+                key = (a["floor"], a["cell"], b["floor"], b["cell"])
+                keys[i] = key
+                if key not in self._draft_legs and key not in (keys[j] for j in missing):
+                    missing.append(i)
+            if missing:
+                solved = self._execute("NightmareRouteDraft.solve(model,floors,model.transitionsForTemplate(template),points,missing)",
+                                       draft=True, points=encoded, missing=missing)
+                for i, leg in zip(missing, solved):
+                    self._draft_legs[keys[i]] = leg
+            for i, key in keys.items():
+                leg = self._draft_legs[key]
+                self._draft_legs.move_to_end(key)
+                if "error" in leg:
+                    gaps.append((i, leg["error"]))
+                    continue
+                result.append(dict(start=i-1, end=i, cost=leg["cost"],
+                                   color=points[i].get("color") or DEFAULT_COLOR,
+                                   width=points[i].get("width") or "normal",
+                                   cells=[(UI_FLOORS[p["floor"]], p["cell"]) for p in leg["cells"]]))
+            cached_cells = sum(len(leg.get("cells", ())) for leg in self._draft_legs.values())
+            while len(self._draft_legs) > 512 or cached_cells > 200000:
+                _, evicted = self._draft_legs.popitem(last=False)
+                cached_cells -= len(evicted.get("cells", ()))
+        return result, gaps
 
     def document(self, points):
         encoded = self.encode_points(points)
