@@ -177,22 +177,27 @@ def verify_program(policy, target):
     return dict(verified=True, files=len(entries))
 
 
-def _seed_resource_packages(target: Path, seed_packages: list) -> dict:
-    """Import bundled .xingtu-map base packages and activate any missing contexts.
+def _seed_resource_packages(target: Path, seed_packages: list, *, replace_existing: bool = False) -> dict:
+    """Import bundled .xingtu-map base packages and activate bundled contexts.
 
-    Preserves all existing user-installed packages, active contexts, and author displays
-    on upgrade; activates all 4 bundled base contexts out-of-the-box on a fresh install.
+    - Fresh install (replace_existing=False): activates missing contexts out-of-the-box.
+    - Upgrade with bundled Setup (replace_existing=True): replaces existing base structure
+      packages with the newly bundled versions and automatically removes superseded old
+      base structure versions, while preserving user author route packs and custom routes.
     """
     if not seed_packages:
-        return dict(seeded=0, activated=[])
+        return dict(seeded=0, activated=[], removedOld=0)
     import uuid
     import imported_resource_activation as activation
     import imported_resource_archive as archive
     import imported_resource_catalog as catalog
+    import imported_resource_inventory as inventory_mod
+    import imported_resource_removal as removal_mod
 
     resources_root = _safe(target / "program/resources")
     resources_root.mkdir(parents=True, exist_ok=True)
     seeded_refs = {}
+    seeded_pkg_ids = set()
     for row in seed_packages:
         rel = row["path"]
         src = _safe(target / rel)
@@ -200,7 +205,31 @@ def _seed_resource_packages(target: Path, seed_packages: list) -> dict:
             continue
         if src.stat().st_size != row["bytes"] or hashlib.sha256(src.read_bytes()).hexdigest() != row["sha256"]:
             raise ValueError("seed-resource-byte-mismatch:" + str(row.get("packageId", rel)))
-        summary = archive.save_archive(src, resources_root)
+        try:
+            summary = archive.save_archive(src, resources_root)
+        except Exception as err:
+            if getattr(err, "code", str(err)) == "resource-archive-version-conflict" and replace_existing:
+                insp = archive.inspect_archive(src)
+                resolver_tmp = catalog.ResourceResolver(resources_root)
+                inv = inventory_mod.list_saved_versions(resolver_tmp, verify=False)
+                existing_row = next(
+                    (r for r in inv.rows if r["packageId"] == insp.package_id
+                     and r["resourceVersion"] == insp.resource_version
+                     and r.get("canInspectRemoval")),
+                    None,
+                )
+                if existing_row is not None:
+                    plan = removal_mod.inspect_saved_version_removal(
+                        resolver_tmp, existing_row["packageId"],
+                        existing_row["resourceVersion"], existing_row["manifestSha256"],
+                    )
+                    removal_mod.remove_saved_version(resolver_tmp, plan, validate_selection=lambda _: None)
+                    summary = archive.save_archive(src, resources_root)
+                else:
+                    raise
+            else:
+                raise
+        seeded_pkg_ids.add(summary.package_id)
         by_comp = {ref.component_id: ref for ref in summary.component_refs}
         base_ref = by_comp.get("base")
         ctrl_ref = by_comp.get("controls")
@@ -213,6 +242,7 @@ def _seed_resource_packages(target: Path, seed_packages: list) -> dict:
             pass
 
     activated = []
+    removed_old = 0
     if seeded_refs:
         catalog_path = resources_root / "catalog.json"
         if catalog_path.is_file():
@@ -223,20 +253,24 @@ def _seed_resource_packages(target: Path, seed_packages: list) -> dict:
         changed = False
         for ctx_key, (base_ref, ctrl_ref) in sorted(seeded_refs.items()):
             existing = contexts.get(ctx_key) or {}
-            if existing.get("recognitionBase") is None or existing.get("controls") is None:
+            new_base = dict(
+                packageId=base_ref.package_id,
+                resourceVersion=base_ref.resource_version,
+                componentId=base_ref.component_id,
+                manifestSha256=base_ref.manifest_sha256,
+            )
+            new_ctrl = dict(
+                packageId=ctrl_ref.package_id,
+                resourceVersion=ctrl_ref.resource_version,
+                componentId=ctrl_ref.component_id,
+                manifestSha256=ctrl_ref.manifest_sha256,
+            )
+            missing = existing.get("recognitionBase") is None or existing.get("controls") is None
+            different = existing.get("recognitionBase") != new_base or existing.get("controls") != new_ctrl
+            if missing or (replace_existing and different):
                 contexts[ctx_key] = dict(
-                    recognitionBase=dict(
-                        packageId=base_ref.package_id,
-                        resourceVersion=base_ref.resource_version,
-                        componentId=base_ref.component_id,
-                        manifestSha256=base_ref.manifest_sha256,
-                    ),
-                    controls=dict(
-                        packageId=ctrl_ref.package_id,
-                        resourceVersion=ctrl_ref.resource_version,
-                        componentId=ctrl_ref.component_id,
-                        manifestSha256=ctrl_ref.manifest_sha256,
-                    ),
+                    recognitionBase=new_base,
+                    controls=new_ctrl,
                     reviewedGroups=existing.get("reviewedGroups"),
                 )
                 activated.append(ctx_key)
@@ -255,7 +289,32 @@ def _seed_resource_packages(target: Path, seed_packages: list) -> dict:
                     expected_catalog_stamp=snap.catalog_stamp,
                     validate=lambda _: None,
                 )
-    return dict(seeded=len(seeded_refs), activated=activated)
+        if replace_existing and seeded_pkg_ids:
+            # Automatically remove superseded old base structure versions for seeded packageIds
+            # while leaving all newly seeded versions, active versions, and user author route packs untouched.
+            seeded_versions = {(ref.package_id, ref.resource_version)
+                               for pair in seeded_refs.values() for ref in pair}
+            resolver_clean = catalog.ResourceResolver(resources_root)
+            inv_after = inventory_mod.list_saved_versions(resolver_clean, verify=False)
+            for row in inv_after.rows:
+                if ((row.get("packageId"), row.get("resourceVersion")) not in seeded_versions
+                        and row.get("status") != "selected"
+                        and row.get("canInspectRemoval")
+                        and row.get("packageId") in seeded_pkg_ids):
+                    try:
+                        plan = removal_mod.inspect_saved_version_removal(
+                            resolver_clean, row["packageId"],
+                            row["resourceVersion"], row["manifestSha256"],
+                        )
+                        if not plan.get("affectedContexts") and not plan.get("removedDisplays"):
+                            outcome = removal_mod.remove_saved_version(
+                                resolver_clean, plan, validate_selection=lambda _: None
+                            )
+                            if outcome.get("status") in {"version-removed", "version-partially-removed"}:
+                                removed_old += 1
+                    except Exception:
+                        pass
+    return dict(seeded=len(seeded_refs), activated=activated, removedOld=removed_old)
 
 
 def verify(policy, target):

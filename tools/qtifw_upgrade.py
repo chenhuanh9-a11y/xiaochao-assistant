@@ -466,10 +466,18 @@ def _finish(policy, target, record):
     if pending(policy, target) != record:
         raise ValueError("upgrade-pending-changed-before-completion")
     _safe(target / "program" / PENDING).unlink()
+    seed_packages = policy.get("seedResourcePackages") or []
+    seed_result = None
+    if seed_packages:
+        from qtifw_trial_helper import _seed_resource_packages
+        seed_result = _seed_resource_packages(target, seed_packages, replace_existing=True)
     _mark_upgraded_onboarding_complete(target)
     _cleanup_post_upgrade_registrations(target)
-    return dict(success=True, mode="update", target=str(target), backup=record["backup"],
-                programFiles=len(policy["files"]), userData="retained-in-place")
+    result = dict(success=True, mode="update", target=str(target), backup=record["backup"],
+                  programFiles=len(policy["files"]), userData="retained-in-place")
+    if seed_result is not None:
+        result["seedResources"] = seed_result
+    return result
 
 
 def _mark_upgraded_onboarding_complete(target):

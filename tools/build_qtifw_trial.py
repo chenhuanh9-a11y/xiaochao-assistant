@@ -234,8 +234,11 @@ def main():
             src = Path(raw_src).resolve(strict=True)
             if not src.is_file():
                 raise ValueError(f"seed-resource-package-missing: {src}")
-            with zipfile.ZipFile(src, "r") as zf:
-                manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+            import imported_resource_archive as irar
+            with irar._open_archive(src) as (arch, _digest):
+                manifest_entry = next(e for e in arch.infolist() if e.filename == "manifest.json")
+                with arch.open(manifest_entry, "r") as mf:
+                    manifest = json.loads(mf.read().decode("utf-8"))
             pkg_id = str(manifest["packageId"])
             res_ver = str(manifest["resourceVersion"])
             contexts = []
