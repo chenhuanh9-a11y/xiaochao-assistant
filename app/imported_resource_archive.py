@@ -11,9 +11,11 @@ from __future__ import annotations
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import hashlib
+import json
 import os
 from pathlib import Path
 import stat
+import struct
 import uuid
 import zipfile
 import zlib
@@ -34,6 +36,139 @@ MAX_TOTAL_BYTES = files.MAX_TOTAL_BYTES
 MAX_ARCHIVE_BYTES = files.MAX_ARCHIVE_BYTES
 _READ_BYTES = 1024 * 1024
 _DIRECTORY_BYTES = 4 * 1024 * 1024
+FLAT_PACKAGE_MAGIC = b'XTPK\x01\x00\x00\x00'
+FLAT_PACKAGE_SCHEMA = 'xingtu-flat-package-v1'
+
+
+class _FlatEntryInfo:
+    """Minimal ZipInfo-compatible descriptor for a flat XTPK container entry."""
+
+    def __init__(self, filename: str, offset: int, file_size: int, stored_size: int, codec: str = 'raw'):
+        self.filename = filename
+        self.orig_filename = filename
+        self.offset = offset
+        self.file_size = file_size
+        self.stored_size = stored_size
+        self.codec = codec
+        self.external_attr = 0
+        self.flag_bits = 0
+        self.compress_type = zipfile.ZIP_DEFLATED if codec == 'zlib' else zipfile.ZIP_STORED
+
+    def is_dir(self) -> bool:
+        return False
+
+
+class _FlatEntryStream:
+    """Bounded read-only slice stream over an open flat XTPK handle."""
+
+    def __init__(self, handle, start: int, stored_size: int, codec: str = 'raw'):
+        self._handle = handle
+        self._pos = start
+        self._remaining = stored_size
+        self._codec = codec
+        self._decomp = zlib.decompressobj() if codec == 'zlib' else None
+        self._buf = bytearray()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+    def read(self, n: int = -1) -> bytes:
+        want = None if (n is None or n < 0) else int(n)
+        if want == 0:
+            return b''
+        if self._decomp is None:
+            if self._remaining <= 0:
+                return b''
+            to_read = self._remaining if want is None else min(want, self._remaining)
+            self._handle.seek(self._pos)
+            block = self._handle.read(to_read)
+            self._pos += len(block)
+            self._remaining -= len(block)
+            return block
+        while (want is None or len(self._buf) < want) and (self._remaining > 0 or self._decomp.unconsumed_tail):
+            if self._decomp.unconsumed_tail:
+                chunk = self._decomp.unconsumed_tail
+            else:
+                to_read = min(self._remaining, _READ_BYTES)
+                self._handle.seek(self._pos)
+                chunk = self._handle.read(to_read)
+                self._pos += len(chunk)
+                self._remaining -= len(chunk)
+                if not chunk:
+                    break
+            max_out = 0 if want is None else max(1, want - len(self._buf))
+            self._buf.extend(self._decomp.decompress(chunk, max_out))
+        if self._remaining <= 0 and not self._decomp.unconsumed_tail and not self._decomp.eof:
+            self._buf.extend(self._decomp.flush())
+        if want is None:
+            out = bytes(self._buf)
+            self._buf.clear()
+            return out
+        out = bytes(self._buf[:want])
+        del self._buf[:want]
+        return out
+
+
+class _FlatPackageReader:
+    """Non-nested flat container reader matching the ZipFile subset used by save_archive."""
+
+    def __init__(self, handle, file_size: int):
+        handle.seek(0)
+        magic = handle.read(len(FLAT_PACKAGE_MAGIC))
+        if magic != FLAT_PACKAGE_MAGIC:
+            _reject('invalid-zip')
+        raw_len = handle.read(4)
+        if len(raw_len) != 4:
+            _reject('invalid-zip')
+        (header_len,) = struct.unpack('<I', raw_len)
+        if not 2 <= header_len <= _DIRECTORY_BYTES:
+            _reject('directory-format')
+        data_start = len(FLAT_PACKAGE_MAGIC) + 4 + header_len
+        if data_start > file_size:
+            _reject('directory-format')
+        raw_header = handle.read(header_len)
+        if len(raw_header) != header_len:
+            _reject('directory-format')
+        try:
+            doc = json.loads(raw_header.decode('utf-8'))
+        except (UnicodeDecodeError, ValueError) as error:
+            raise files.ImportRejected('resource-archive-directory-format') from error
+        if not isinstance(doc, dict) or doc.get('schema') != FLAT_PACKAGE_SCHEMA:
+            _reject('directory-format')
+        raw_entries = doc.get('entries')
+        if not isinstance(raw_entries, list) or not 2 <= len(raw_entries) <= MAX_FILES + 1:
+            _reject('invalid-entry-count')
+        infos = []
+        cursor = 0
+        for row in raw_entries:
+            if not isinstance(row, dict):
+                _reject('directory-format')
+            name = row.get('name')
+            offset = row.get('offset')
+            size = row.get('size')
+            stored_size = row.get('storedSize', size)
+            codec = row.get('codec', 'raw')
+            if (not isinstance(name, str) or type(offset) is not int or type(size) is not int
+                    or type(stored_size) is not int or codec not in ('raw', 'zlib')
+                    or offset < cursor or size < 0 or stored_size < 0
+                    or data_start + offset + stored_size > file_size):
+                _reject('directory-format')
+            cursor = offset + stored_size
+            infos.append(_FlatEntryInfo(name, data_start + offset, size, stored_size, codec))
+        self.fp = handle
+        self._handle = handle
+        self._infos = infos
+
+    def infolist(self):
+        return list(self._infos)
+
+    def open(self, entry: _FlatEntryInfo, mode: str = 'r'):
+        if mode != 'r' or not isinstance(entry, _FlatEntryInfo):
+            _reject('unsupported-entry')
+        return _FlatEntryStream(self._handle, entry.offset, entry.stored_size, entry.codec)
 
 
 @dataclass(frozen=True)
@@ -133,18 +268,25 @@ def _open_archive(zip_path, expected_sha256=None, *, verify_final_digest=False):
         if _stamp(current_path) != stamp:
             _reject('changed')
         handle.seek(0)
-        try:
-            directory = validate_zip_directory(handle, max_entries=MAX_FILES + 1,
-                                               max_directory_bytes=_DIRECTORY_BYTES, reject=_reject)
-            reader = NonOwningBoundedReader(handle,
-                max_read_bytes=_DIRECTORY_BYTES + ZIP_END_WINDOW_BYTES, reject=_reject,
-                directory_snapshot=directory)
-            with zipfile.ZipFile(reader) as archive:
-                reader.release_metadata()
-                _same_archive(path, handle, stamp)
-                yield archive, digest
-        except (zipfile.BadZipFile, EOFError) as error:
-            raise files.ImportRejected('resource-archive-invalid-zip') from error
+        head = handle.read(len(FLAT_PACKAGE_MAGIC))
+        handle.seek(0)
+        if head == FLAT_PACKAGE_MAGIC:
+            archive = _FlatPackageReader(handle, before.st_size)
+            _same_archive(path, handle, stamp)
+            yield archive, digest
+        else:
+            try:
+                directory = validate_zip_directory(handle, max_entries=MAX_FILES + 1,
+                                                   max_directory_bytes=_DIRECTORY_BYTES, reject=_reject)
+                reader = NonOwningBoundedReader(handle,
+                    max_read_bytes=_DIRECTORY_BYTES + ZIP_END_WINDOW_BYTES, reject=_reject,
+                    directory_snapshot=directory)
+                with zipfile.ZipFile(reader) as archive:
+                    reader.release_metadata()
+                    _same_archive(path, handle, stamp)
+                    yield archive, digest
+            except (zipfile.BadZipFile, EOFError) as error:
+                raise files.ImportRejected('resource-archive-invalid-zip') from error
         _same_archive(path, handle, stamp)
         if verify_final_digest:
             # Windows permits restoring FileBasicInfo after an in-place write.

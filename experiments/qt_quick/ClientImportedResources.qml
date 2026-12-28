@@ -319,8 +319,8 @@ Item {
         id: archiveDialog; objectName: "resourceArchiveDialog"
         title: "选择星图结构包或作者路线包"
         fileMode: FileDialog.OpenFiles
-        nameFilters: ["星图资源包 (*.xingtu-map *.xingtu-base *.xingtu-route)",
-                      "星图结构包 (*.xingtu-map *.xingtu-base)", "作者路线包 (*.xingtu-route)"]
+        nameFilters: ["星图资源包 (*.xingtu-map *.xingtu-base *.xingtu-route *.zip)",
+                      "星图结构包 (*.xingtu-map *.xingtu-base *.zip)", "作者路线包 (*.xingtu-route *.zip)"]
         onAccepted: resourceService.importArchives(selectedFiles)
         onRejected: panel.importSelectionCancelled()
     }
