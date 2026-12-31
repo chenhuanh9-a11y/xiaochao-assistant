@@ -726,7 +726,15 @@ Item {
                         AppButton { variant: "outline"; text: "撤销"; Layout.fillWidth: true; implicitWidth: 70; enabled: root.state.canUndo && !root.state.busy; onClicked: customGalleryService.undo() }
                         AppButton { variant: "outline"; text: "重做"; Layout.fillWidth: true; implicitWidth: 70; enabled: root.state.canRedo && !root.state.busy; onClicked: customGalleryService.redo() }
                     }
-                    AppButton { variant: "danger"; text: "清空路线"; Layout.fillWidth: true; enabled: root.state.points.length>0 && !root.state.readonly && !root.state.busy; onClicked: customGalleryService.requestClearRoute() }
+                    AppButton {
+                        objectName: "customMinecartTarget"
+                        text: "添加矿车目标"
+                        visible: !!root.state.hasMinecartTarget && !root.state.readonly
+                        enabled: !root.state.busy && !root.state.pendingKind
+                        Layout.fillWidth: true
+                        onClicked: customGalleryService.addMinecart()
+                    }
+                    AppButton { variant: "danger"; text: "清空路线"; Layout.fillWidth: true; enabled: (root.state.points.length>0 || !!root.state.hasFourthDrawing) && !root.state.readonly && !root.state.busy; onClicked: customGalleryService.requestClearRoute() }
                     Label { visible: root.state.readonly; text: "默认图库只读，复制后即可绘制。"; color: "#526785"; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                     AppButton { visible: root.state.readonly; text: "复制后编辑"; Layout.fillWidth: true; enabled: !root.state.busy && !root.state.dataError; onClicked: root.askName("copy", (root.state.galleryName || "路线") + "副本") }
                 }

@@ -265,9 +265,15 @@ def _json(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
 
 
-def prepare_maps(library, gallery, *, cancelled=lambda: False):
+def prepare_maps(library, gallery, *, cancelled=lambda: False, include_fourth=False, local_file=False):
     if gallery.get("readonly") or gallery.get("source") or gallery.get("originWorkId") or gallery.get("id") == "default":
         raise AccountError("请选择自己的可编辑图库；下载作品及其副本仅供个人使用")
+    if not local_file and getattr(getattr(library, "scope", None), "season", None) == "s1":
+        from fourth_floor_routes import publication_rows
+        rows = publication_rows(gallery.get("maps", {}), include_fourth)
+        if not rows:
+            raise AccountError("没有可投稿的上层路线。如需分享独立 B4，请勾选一同投稿")
+        gallery = dict(gallery, maps=rows)
     if hasattr(library, "package_maps"):
         return library.package_maps(gallery, cancelled)
     maps, seen = [], set()

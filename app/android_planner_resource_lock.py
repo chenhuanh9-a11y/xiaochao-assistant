@@ -1,6 +1,8 @@
 """Generated immutable Android route graph resource lock."""
 SOURCE_COMMIT = '55346bcb7caa0679fe8abdc90242c0debafccc75'
-MODEL_SHA256 = '0772e128e4b1acfc184ab591c802556515a8eaf36b575a9847b10602910c5d45'
+GRAPH_MODEL_SHA256 = '0772e128e4b1acfc184ab591c802556515a8eaf36b575a9847b10602910c5d45'
+MODEL_COMMIT = '377165c882546a8fa2e10938b4458f739c361de2'
+MODEL_SHA256 = '64d19aa7691057779ed1af09d67acb81c5295cc731108ebcd93501184aefce55'
 DRAFT_SHA256 = '3694e5a7c673d34b1eddc65f84b29485401c88eb15bb20cafec3c22420ce8998'
 PLANNER_RESOURCES = {('classic-hard', 'difficult-map-01'): ('assets/route-planner/classic-hard/difficult-map-01.json.gz',
                                         '5f1d11a147ddafafe9c6448ae1e281733190a280bed740de00198c85da6f14f3',

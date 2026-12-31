@@ -159,10 +159,24 @@ class AndroidNativePlanner:
     def gaps(self):
         return getattr(self._local, "gaps", [])
 
+    def native_segments(self, lines, index=0):
+        output = []
+        for line in lines:
+            current, run = None, []
+            for fid, cell in line["cells"] + [(None, None)]:
+                if fid != current:
+                    if run:
+                        output.append(dict(floor=current, color=line["color"], width=line["width"],
+                                           points=run, end=line["end"] + index))
+                    current, run = fid, []
+                if fid is not None:
+                    xy = self.android.floors[fid].points[cell]
+                    run.append(self.transform(self.matrix[fid], *xy))
+        return output
+
     def plan(self, points):
         converted = [self.point(p) for p in points]
-        # Split into verified Android runs; use the original graph only for
-        # adjacent points unsupported by the source graph (e.g. B4).
+        # Split into upper runs. The fourth floor has a separate graph and display protocol.
         output, index = [], 0
         self._local.gaps = []
         while index < len(points):
@@ -174,17 +188,7 @@ class AndroidNativePlanner:
                 end += 1
             lines, gaps = self.android.draft_plan(converted[index:end])
             self.gaps.extend((idx + index, error) for idx, error in gaps)
-            for line in lines:
-                current, run = None, []
-                for fid, cell in line["cells"] + [(None, None)]:
-                    if fid != current:
-                        if run:
-                            output.append(dict(floor=current, color=line["color"], width=line["width"],
-                                               points=run, end=line["end"] + index))
-                        current, run = fid, []
-                    if fid is not None:
-                        xy = self.android.floors[fid].points[cell]
-                        run.append(self.transform(self.matrix[fid], *xy))
+            output.extend(self.native_segments(lines, index))
             index = end
         for idx in range(1, len(points)):
             if converted[idx-1] is not None and converted[idx] is not None:
@@ -192,7 +196,12 @@ class AndroidNativePlanner:
             if points[idx].get("start", points[idx].get("newStart", False)):
                 continue
             try:
-                legs = self.native._plan_native(points[idx-1:idx+1])
+                a, b = points[idx-1:idx+1]
+                if (a["floor"] != b["floor"] and "-4" in (a["floor"], b["floor"])
+                        and self.native.fourth()):
+                    legs = self.native.fourth().cross(self, a, b)
+                else:
+                    legs = self.native._plan_native([a, b])
                 if not legs:
                     self.gaps.append((idx, "这一段没有已确认的通路"))
                 for segment in legs:

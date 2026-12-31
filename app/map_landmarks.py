@@ -1,7 +1,7 @@
 """S1 map landmarks: important room names and minecart spots (display only).
 
 Minecart spots are the B1 minecart exit models plus the rooms named 「矿车」
-(B2/B3 evacuation points) and 「矿车中转站」 (B1/B2 transfer stations).  They
+(B2/B3/B4 evacuation points) and 「矿车中转站」 (B1/B2 transfer stations).  They
 all belong to the 矿车位置 switch, never to the 重点房间 switch.
 
 Ported from the Android client (``assets/custom-map-landmarks.js`` and
@@ -137,6 +137,11 @@ def floor_entry(map_id, floor, *, data=None) -> dict | None:
     data = load_data() if data is None else data
     if not data:
         return None
+    if str(floor) == "-4" and data is _DATA and _DATA_PATH == DATA_FILE:
+        from fourth_floor_planner import cart_landmark
+        marker = cart_landmark(str(map_id))
+        if marker:
+            return marker
     for maps in data["modes"].values():
         row = maps.get(str(map_id), {}).get(str(floor))
         if row is not None:

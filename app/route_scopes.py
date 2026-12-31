@@ -36,6 +36,21 @@ class RouteScope:
         return "difficult" if self.mode == "hard" else "nightmare"
 
 
+# Reviewed removals from the S1 route catalog (Android SeasonRetiredRoutes).
+# Never treat an arbitrary missing template or a different difficulty as retired.
+_RETIRED_ROUTES = {
+    "season-s1-hard": frozenset(("106009", "106014", "106020")),
+    "season-s1-nightmare": frozenset(("107018",)),
+}
+
+
+def retired_route(scope, mid, plan):
+    return (mid in _RETIRED_ROUTES.get(scope.id, ())
+            and plan.get("templateId") == f"season-s1-{mid}" and plan.get("sourceMapId") == mid
+            and (plan.get("scenario", scope.scenario), plan.get("difficulty", scope.mode))
+            == (scope.scenario, scope.mode))
+
+
 _LOCK = threading.RLock()
 
 SCOPES = {

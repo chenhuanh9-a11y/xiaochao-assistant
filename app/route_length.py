@@ -334,8 +334,12 @@ def summarize_route_length(
         start_idx = seg.get("start")
         if start_idx is None and isinstance(end_idx, int):
             start_idx = end_idx - 1
-        if isinstance(end_idx, int):
-            segment_by_end[end_idx] = (seg, per_floor)
+        if isinstance(end_idx, int) and end_idx >= 0:
+            # Native plans emit one span per floor for the same target.
+            # The point badge must include all walks, never the stair jump.
+            _, combined = segment_by_end.setdefault(end_idx, (seg, {}))
+            for fid, dist in per_floor.items():
+                combined[fid] = combined.get(fid, 0.0) + dist
         seg_px = sum(per_floor.values())
         seg_units = pixels_to_units(seg_px, reference_long_edge, units_per_long_edge=units_per_long_edge)
         prev_pt = points[start_idx] if isinstance(start_idx, int) and 0 <= start_idx < len(points) else None

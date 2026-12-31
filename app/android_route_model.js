@@ -8,6 +8,7 @@
     return result;
   }
   var api = createForFloors();
+  api.createFourthGuide = function() { return factory(["b4"]); };
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.NightmareRouteModel = api;
 })(typeof self !== "undefined" ? self : this, function(floorIds) {

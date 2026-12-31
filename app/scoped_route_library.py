@@ -20,7 +20,8 @@ from PIL import Image
 
 from custom_maps import DEFAULT_COLOR, RouteError
 from route_plaza_registration import normalized_artwork_point
-from route_scopes import SCOPES
+from route_scopes import SCOPES, retired_route
+import fourth_floor_routes as fourth
 
 MODEL_FILE = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "android_route_model.js"
 DRAFT_FILE = MODEL_FILE.with_name("android_route_draft.js")
@@ -49,7 +50,12 @@ class ScopedRouteLibrary:
                 raise ValueError("路线资源格式无效")
             self._files = manifest["files"]
             self.version = manifest["sourceCommit"]
-            if hashlib.sha256(MODEL_FILE.read_bytes()).hexdigest() != manifest.get("routeModelSha256"):
+            from android_planner_resource_lock import GRAPH_MODEL_SHA256, MODEL_SHA256
+            current = hashlib.sha256(MODEL_FILE.read_bytes()).hexdigest()
+            expected = manifest.get("routeModelSha256")
+            # The reviewed change only adds a separate B4 factory. The old
+            # upper-floor graph resources still use the same three-floor API.
+            if current != expected and (current, expected) != (MODEL_SHA256, GRAPH_MODEL_SHA256):
                 raise ValueError("路线规划模型与地图资料版本不一致")
             artwork_name = "pcport/readable-artwork.json"
             if artwork_name in self._files:
@@ -207,6 +213,8 @@ class ScopedRouteLibrary:
         for mid, row in gallery.get("maps", {}).items():
             if cancelled():
                 raise RouteError("已停止投稿")
+            if fourth.attachment(row):
+                raise RouteError("当前编辑资源没有独立 B4 底图，请使用对应结构包或导出 JSON")
             if not row.get("points"):
                 continue
             plan = self.graph(mid).document(row["points"])
@@ -221,12 +229,18 @@ class ScopedRouteLibrary:
                 self.scope.id, self.scope.scenario, self.scope.mode):
             raise RouteError("路线包不属于当前场景或难度")
         bindings = {row["id"]: mid for mid, row in self._templates.items()}
-        maps = {}
+        maps, retired = {}, 0
         for entry in manifest["maps"]:
-            plan = entry.get("routePlan")
+            plan = entry.get("routePlan") if isinstance(entry, dict) else None
+            if (isinstance(plan, dict) and plan.get("templateId") not in bindings
+                    and retired_route(self.scope, str(plan.get("sourceMapId")), plan)):
+                retired += 1
+                continue
             if not isinstance(plan, dict) or plan.get("templateId") not in bindings:
                 raise RouteError("路线包包含未知地图")
             mid = bindings[plan["templateId"]]
+            if fourth.attachment(entry):
+                raise RouteError("当前编辑资源没有独立 B4 底图，请使用对应结构包")
             if mid in maps:
                 raise RouteError("路线包地图重复")
             graph = self.graph(mid)
@@ -263,7 +277,7 @@ class ScopedRouteLibrary:
             graph.document(points)  # Replan; never trust downloaded segments.
             if points:
                 maps[mid] = dict(points=points)
-        return maps, dict(maps=len(maps), missingMaps=0, droppedPoints=0)
+        return maps, dict(maps=len(maps), missingMaps=retired, retiredMaps=retired, droppedPoints=0)
 
 
 class _Coordinates:
@@ -311,7 +325,9 @@ class ScopedRouteGraph:
             result = engine.evaluate(DRAFT_FILE.read_text("utf-8"), str(DRAFT_FILE))
             if result.isError():
                 raise RouteError(result.toString())
-        source = "var model=NightmareRouteModel.createForFloors(" + json.dumps(list(self.raw)) + ");"
+        factory = ("createFourthGuide()" if list(self.raw) == ["b4"] else
+                   "createForFloors(" + json.dumps(list(self.raw)) + ")")
+        source = "var model=NightmareRouteModel." + factory + ";"
         source += "var raw=" + json.dumps(self.raw, separators=(",", ":")) + ";var floors={};"
         source += "Object.keys(raw).forEach(function(f){floors[f]=model.prepare(raw[f]);});"
         source += "var template=" + json.dumps(self.template, separators=(",", ":")) + ";"

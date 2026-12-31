@@ -16,6 +16,7 @@ structure itself.
 """
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass
 import hashlib
 import heapq
@@ -782,15 +783,32 @@ def _clean_points(raw, *, floors=FLOORS, max_points=MAX_POINTS) -> list[dict]:
     return points[:max_points]
 
 
+GALLERY_MAX_BYTES = 4 * 1024 * 1024
+
+
+def encode_gallery(payload):
+    """Use the same size limit for on-disk saves, local exports and re-imports."""
+    data = json.dumps(payload, ensure_ascii=False, indent=1).encode("utf-8")
+    if len(data) > GALLERY_MAX_BYTES:
+        data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if len(data) > GALLERY_MAX_BYTES:
+            raise RouteError("图库 JSON 超过 4 MiB，请减少路线或拆分图库")
+    return data
+
+
 def _clean_gallery(raw, *, scope=None) -> dict | None:
+    from fourth_floor_routes import attachment, validate
     if not isinstance(raw, dict) or not isinstance(raw.get("id"), str) or not raw["id"]:
         return None
     maps = {}
     for map_id, route in (raw.get("maps") or {}).items() if isinstance(raw.get("maps"), dict) else ():
         points = _clean_points(route.get("points") if isinstance(route, dict) else None,
                                **(dict(floors=scope.floors, max_points=512 if scope.id == "classic-hard" else 128) if scope else {}))
-        if points:
-            maps[str(map_id)] = dict(points=points)
+        ink = attachment(route) if isinstance(route, dict) else {}
+        if ink:
+            validate(scope, str(map_id), ink)
+        if points or ink:
+            maps[str(map_id)] = dict(points=points, **deepcopy(ink))
     gallery = dict(id=raw["id"], name=str(raw.get("name") or "未命名图库")[:24], maps=maps)
     if raw.get("theme") in BASE_THEME_MAP and raw.get("theme") != DEFAULT_THEME:
         gallery["theme"] = raw["theme"]
@@ -845,6 +863,10 @@ class GalleryStore:
                           if isinstance(value, str) and len(value) == 64]
                 galleries = [gallery for gallery in map(self._clean_gallery, raw.get("galleries") or ())
                              if gallery and gallery["id"] != DEFAULT_GALLERY_ID]
+            except RouteError as error:
+                # Never rewrite or move a gallery with an unreadable drawing.
+                self._write_blocked = True
+                self.load_error = f"{error}，原图库已保留，本次不会保存修改。"
             except (TypeError, AttributeError):
                 self._set_aside("图库文件内容无效")
             else:
@@ -951,13 +973,14 @@ class GalleryStore:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             temporary = self.path.with_suffix(".tmp")
-            with open(temporary, "w", encoding="utf-8") as handle:
-                handle.write(json.dumps(payload, ensure_ascii=False, indent=1))
+            data = encode_gallery(payload)
+            with open(temporary, "wb") as handle:
+                handle.write(data)
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(temporary, self.path)
             return True
-        except OSError:
+        except (OSError, RouteError):
             return False
 
     def _save_error(self) -> OSError:
@@ -1042,6 +1065,12 @@ class GalleryStore:
             route = (gallery or {}).get("maps", {}).get(str(map_id))
             return [dict(point) for point in route["points"]] if route else []
 
+    def fourth_drawing(self, gallery_id, map_id):
+        from fourth_floor_routes import attachment
+        with self._lock:
+            gallery = self._find(gallery_id) or {}
+            return deepcopy(attachment(gallery.get("maps", {}).get(str(map_id), {})))
+
     def drawn_maps(self, gallery_id) -> set[str]:
         with self._lock:
             return set((self._find(gallery_id) or {}).get("maps", {}))
@@ -1088,19 +1117,31 @@ class GalleryStore:
             self.revision += 1
             return True
 
-    def set_route(self, gallery_id, map_id, points) -> bool:
+    def set_route(self, gallery_id, map_id, points, *, ink=None) -> bool:
         with self._lock:
             gallery = self._find(gallery_id)
             if gallery is None or self.readonly(gallery_id):
                 return False
             points = _clean_points(points, **(dict(floors=self.scope.floors,
                 max_points=512 if self.scope.id == "classic-hard" else 128) if self.scope else {}))
-            if points:
-                gallery["maps"][str(map_id)] = dict(points=points)
+            from fourth_floor_routes import attachment, validate
+            mid = str(map_id)
+            old = gallery["maps"].get(mid)
+            data = attachment(old or {}) if ink is None else attachment(ink)
+            if data:
+                validate(self.scope, mid, data)
+            if points or data:
+                gallery["maps"][mid] = dict(points=points, **deepcopy(data))
             else:
-                gallery["maps"].pop(str(map_id), None)
+                gallery["maps"].pop(mid, None)
+            if not self._save():
+                if old is None:
+                    gallery["maps"].pop(mid, None)
+                else:
+                    gallery["maps"][mid] = old
+                return False
             self.revision += 1
-            return self._save()
+            return True
 
     def export(self, gallery_id, *, include_source=False) -> dict:
         with self._lock:

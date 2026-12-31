@@ -22,12 +22,13 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from custom_maps import DEFAULT_COLOR, RouteError, draw_route, marker_groups
+import fourth_floor_routes as fourth
 from map_display_names import format_map_display_name
 from route_plaza_registration import (
     CLASSIC_S0, LEGACY_S0, S1_DISPLAY_REGISTRATION, S1_ROUTE_SIGNATURES,
     grid_artwork_point, normalized_artwork_point,
 )
-from route_scopes import RouteScope, structure_package_import_hint
+from route_scopes import RouteScope, retired_route, structure_package_import_hint
 
 
 _GRID_STEP = 4
@@ -419,6 +420,8 @@ class _ImportedStructureGraph:
         self.stairs: list[dict] = list(library._maps[map_id].get("stairs") or ())
         self.template_id = map_id
         self.android_planner = None
+        self._fourth_checked = False
+        self._fourth = None
         self._android_planner_checked = False
         self._android_planner_lock = threading.RLock()
         self.navigation_digest = hashlib.sha256(
@@ -438,12 +441,28 @@ class _ImportedStructureGraph:
                 self._android_planner_checked = True
             return self.android_planner
 
+    def fourth(self):
+        with self._android_planner_lock:
+            if not self._fourth_checked:
+                from fourth_floor_planner import FourthPlanner
+                self._fourth = FourthPlanner.open(self.library, self.map_id)
+                self._fourth_checked = True
+            return self._fourth
+
     def uses_android_editing(self, floor):
+        if floor == "-4" and self.fourth():
+            return True
         planner = self._verified_android_planner()
         return bool(planner and floor in planner.matrix)
 
     def can_connect_floors(self, previous, target):
         planner = self._verified_android_planner()
+        if previous != target and "-4" in (previous, target) and self.fourth():
+            leaving = previous == "-4"
+            upper = target if leaving else previous
+            return bool(planner and upper in planner.matrix and "-3" in planner.matrix
+                        and next(self.fourth().ports(planner, leaving), None)
+                        and planner.android.can_change_floor(*(("-3", upper) if leaving else (upper, "-3"))))
         if (planner and self.library.scope.id != "legacy-nightmare"
                 and previous in planner.matrix and target in planner.matrix):
             return planner.android.can_change_floor(previous, target)
@@ -452,6 +471,8 @@ class _ImportedStructureGraph:
     def pick(self, floor: str, x: float, y: float, *, pixels_per_native_unit=None) -> dict:
         fid = str(floor)
         planner = self._verified_android_planner()
+        if fid == "-4" and self.fourth():
+            return self.fourth().pick(x, y)
         if planner and fid in planner.matrix:
             return planner.pick(fid, x, y, pixels_per_native_unit=pixels_per_native_unit)
         wf = self.floors.get(fid)
@@ -541,8 +562,13 @@ class _ImportedStructureGraph:
             is_start = bool(pt.get("start", pt.get("newStart", False)))
             if prev is not None and not is_start:
                 if prev[0] == floor:
-                    path_pts = self.floors[floor].shortest_path(prev[1], pos)
+                    if floor == "-4" and self.fourth():
+                        path_pts = self.fourth().leg(prev[1], pos)
+                    else:
+                        path_pts = self.floors[floor].shortest_path(prev[1], pos)
                     segments.append(dict(floor=floor, color=color, width=width, points=path_pts, end=idx))
+                elif "-4" in (prev[0], floor) and self.fourth():
+                    raise RouteError("缺少对应的跨层导航，请先分段")
                 else:
                     segments.extend(self._cross_floor_segments(prev[0], prev[1], floor, pos, color, width, idx))
             prev = (floor, pos)
@@ -627,6 +653,7 @@ class ImportedStructureRouteLibrary:
         self.error = ""
         self._maps = {}
         self._graphs = {}
+        self._graph_lock = threading.RLock()
         self._has_true_rooms = False
         self._load_from_resolver()
 
@@ -1034,18 +1061,22 @@ class ImportedStructureRouteLibrary:
         key = str(mid)
         if key not in self._maps:
             raise RouteError("当前结构包中找不到该地图")
-        if key in self._graphs:
-            # Refresh LRU recency
-            g = self._graphs.pop(key)
-            self._graphs[key] = g
-            return g
-        self._graphs[key] = _ImportedStructureGraph(self, key)
-        while len(self._graphs) > 3:
-            self._graphs.pop(next(iter(self._graphs)))
-        return self._graphs[key]
+        # Preview and live display workers may request the same graph concurrently.
+        with self._graph_lock:
+            graph = self._graphs.pop(key, None)
+            if graph is None:
+                graph = _ImportedStructureGraph(self, key)
+            self._graphs[key] = graph
+            while len(self._graphs) > 3:
+                self._graphs.pop(next(iter(self._graphs)))
+            return graph
 
     def validate_reference(self, mid, floor, clean_mask):
-        if not self.has(mid) or clean_mask is None:
+        from map_landmarks import mask_sha256
+        binding = self.landmark_binding(mid, floor)
+        if (not binding or clean_mask is None
+                or tuple(clean_mask.shape) != (binding["height"], binding["width"])
+                or mask_sha256(clean_mask) != binding["maskSha256"]):
             raise RouteError("自定义地图与当前结构包不匹配")
 
     def icon_overlay(self, mid, floor):
@@ -1075,7 +1106,7 @@ class ImportedStructureRouteLibrary:
                 return (raw > 16).astype(np.uint8) * 255
         return None
 
-    def render_layer(self, mid, floor, reference, points, *, point_numbers=False, theme="original"):
+    def render_layer(self, mid, floor, reference, points, *, point_numbers=False, theme="original", ink=None):
         from custom_maps import DEFAULT_THEME, BASE_THEME_MAP, recolor_base_image
         self.validate_reference(mid, floor, reference.clean_mask)
         canvas = self.image(mid, floor)
@@ -1092,6 +1123,8 @@ class ImportedStructureRouteLibrary:
                     canvas, rmask, theme, walkable_mask=wmask, doors=doors
                 )
         segments = graph.plan(points)
+        if ink and str(floor) == "-4":
+            segments = fourth.display_segments(self, mid, ink) + segments
         markers = marker_groups(points, str(floor), per_floor=True) if point_numbers else []
         draw_route(
             ImageDraw.Draw(canvas), lambda p: p, graph.floor_lines(segments, str(floor)), markers,
@@ -1112,7 +1145,13 @@ class ImportedStructureRouteLibrary:
         for mid, row in (gallery.get("maps") or {}).items():
             if cancelled():
                 raise RouteError("已停止投稿")
-            if not row.get("points") or not self.has(mid):
+            if not self.has(mid):
+                continue
+            if fourth.attachment(row) or (self.scope.id == "season-s1-nightmare" and mid in fourth.FOURTH
+                                           and fourth.has_fourth(row)):
+                maps.append(fourth.package_entry(self, mid, row))
+                continue
+            if not row.get("points"):
                 continue
             plan = self.graph(mid).document(row["points"])
             maps.append(dict(
@@ -1124,6 +1163,7 @@ class ImportedStructureRouteLibrary:
             ))
         if not 1 <= len(maps) <= self.scope.max_maps:
             raise RouteError("请选择含有已保存路线的图库")
+        fourth.check_shared_size(maps)
         return maps
 
     @staticmethod
@@ -1308,27 +1348,33 @@ class ImportedStructureRouteLibrary:
         seen = set()
         report = dict(maps=0, missingMaps=0, droppedPoints=0,
                       versionMismatchMaps=0, legacyNavigationMaps=0)
+        fourth.check_shared_size(manifest.get("maps") or ())
         for entry in manifest.get("maps") or ():
             plan = entry.get("routePlan") if isinstance(entry, dict) else None
             if not isinstance(plan, dict):
                 raise RouteError("路线包缺少路线规划数据")
             mid, template = self._route_map(entry, plan)
-            if not self.has(mid):
-                report["missingMaps"] += 1
-                continue
             if mid in seen:
                 raise RouteError("路线包地图重复")
             seen.add(mid)
+            if not self.has(mid):
+                report["missingMaps"] += 1
+                if retired_route(self.scope, mid, plan):
+                    report["retiredMaps"] = report.get("retiredMaps", 0) + 1
+                continue
             if (plan.get("scenario", self.scope.scenario) != self.scope.scenario
                     or plan.get("difficulty", self.scope.mode) != self.scope.mode):
                 raise RouteError("路线方案不属于当前场景或难度")
             default_color = str(plan.get("lineColor") or DEFAULT_COLOR)
             points = plan.get("points")
-            if (not isinstance(points, list) or not 1 <= len(points) <= self.max_points
+            ink = fourth.import_attachment(self, mid, entry, schema_version)
+            if (not isinstance(points, list) or not (points or ink) or len(points) > self.max_points
                     or any(not isinstance(point, dict) for point in points)):
                 raise RouteError("路线点格式或数量无效")
             try:
                 kind, floors = self._route_coordinates(mid, template, plan, points)
+                if ink and not fourth.matches(self, mid, ink["b4Drawing"]):
+                    raise RouteError("B4 路线与当前结构包的底图不匹配")
             except (RouteError, KeyError) as error:
                 report["versionMismatchMaps"] += 1
                 report.setdefault("bindingError", str(error) if isinstance(error, RouteError) else
@@ -1345,6 +1391,6 @@ class ImportedStructureRouteLibrary:
                 report["droppedPoints"] += len(points)
                 report.setdefault("pointError", str(error))
                 continue
-            maps[mid] = dict(points=decoded)
+            maps[mid] = dict(points=decoded, **ink)
         report["maps"] = len(maps)
         return maps, report

@@ -20,7 +20,10 @@ from season_context import normalize_season, season_label
 from route_scopes import SCOPES
 
 
-def _route_hash(points):
+def _route_hash(state, floor):
+    points = state["points"]
+    if str(floor) == "-4" and state.get("fourthDrawing"):
+        points = [points, state["fourthDrawing"]]
     return hashlib.sha256(json.dumps(points, sort_keys=True, separators=(",", ":"),
                                     ensure_ascii=False).encode("utf-8")).hexdigest()
 
@@ -149,7 +152,7 @@ class CustomGalleryDisplay:
                 if hasattr(library, "manifest_digest")
                 else hashlib.sha256((library.root / "manifest.json").read_bytes()).hexdigest()
             )
-            route_hash = _route_hash(state["points"])
+            route_hash = _route_hash(state, floor)
             theme = state.get("theme", "original")
             with self._lock:
                 point_numbers, numbers_generation = self._point_numbers, self._numbers_generation
@@ -163,8 +166,9 @@ class CustomGalleryDisplay:
             with self._lock:
                 cached = self._layers.get(key)
             if cached is None:
+                extra = {"ink": state["fourthDrawing"]} if str(floor) == "-4" and state.get("fourthDrawing") else {}
                 pixels = (library.render_layer(str(map_id), str(floor), reference, state["points"],
-                                               point_numbers=point_numbers, theme=theme)
+                                               point_numbers=point_numbers, theme=theme, **extra)
                           if scope is not None else render_game_layer(library, str(map_id), str(floor), state["points"],
                                                                       point_numbers=point_numbers, theme=theme))
                 if (pixels.dtype != np.uint8 or pixels.ndim != 3 or pixels.shape[2] != 4
@@ -185,7 +189,7 @@ class CustomGalleryDisplay:
                 else hashlib.sha256((library.root / "manifest.json").read_bytes()).hexdigest()
             )
             if (current is None or current["library"] is not library
-                    or _route_hash(current["points"]) != route_hash
+                    or _route_hash(current, floor) != route_hash
                     or current.get("theme", "original") != theme
                     or current_manifest_hash != manifest_hash):
                 raise ValueError("custom-gallery-changed-during-render")
