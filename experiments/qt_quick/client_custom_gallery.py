@@ -50,6 +50,17 @@ def _sharing_note(maps):
     return " ".join(lines)
 
 
+def _shared_opening_floor(gallery, map_id, current, available):
+    """Open a shared map on one of its targets or its published B4 strokes."""
+    if not (gallery.get("source") or gallery.get("originWorkId")):
+        return current
+    row = gallery.get("maps", {}).get(map_id, {})
+    targets = [p["floor"] for p in row.get("points", []) if p.get("floor") in available]
+    if row.get("b4Drawing") and "-4" in available:
+        targets.append("-4")
+    return current if not targets or current in targets else targets[0]
+
+
 def _outline_floors(library, graph):
     """Room anchors allow routing even when this map has no room polygons."""
     if not getattr(library, "has_true_rooms", False):
@@ -846,6 +857,11 @@ class CustomGalleryService(QObject):
         def select():
             if not self.library.has(mid):
                 raise ValueError("地图资源不可用")
+            # Only a map-card/choice action may switch away from a stale
+            # empty floor. Explicit floor changes and refreshes stay untouched.
+            available = (self.library.map_floors(mid) if hasattr(self.library, "map_floors")
+                         else getattr(self.library, "floor_ids", FLOORS))
+            self._floor = _shared_opening_floor(self._committed.get(self._gallery, {}), mid, self._floor, available)
             self._map = mid
             self._editing = True
             self._past, self._future = [], []
