@@ -41,26 +41,47 @@ ApplicationWindow { width: 720; height: 700; visible: false; ClientRouteSubmissi
 """, QUrl.fromLocalFile(str(path)))
     window, = engine.rootObjects()
     try:
-        choices = [dict(id="one", name="A", generation=8), dict(id="two", name="B", generation=8)]
+        choices = [dict(id="one", name="A", generation=8), dict(id="two", name="B", generation=8, sharingNote="B4 分享提示")]
         service.state.update(editorOpen=True, submissionChoices=choices)
         service.changed.emit()
         app.processEvents()
         assert window.findChild(QObject, "submissionIncludeFourth") is None
         gallery = window.findChild(QQuickItem, "submissionGallery")
         submit = window.findChild(QQuickItem, "submissionSubmit")
+        note = window.findChild(QQuickItem, "submissionSharingNote")
+        assert note.property("text") == ""
         gallery.setProperty("currentIndex", 1)
+        assert note.property("text") == "B4 分享提示"
         updated = [dict(choices[1], generation=9), dict(choices[0], generation=9)]
         service.state.update(submissionChoices=updated)
         service.changed.emit()
         app.processEvents()
         assert gallery.property("currentValue") == "two" and not service.actions
+        assert note.property("text") == "B4 分享提示"
         assert QMetaObject.invokeMethod(submit, "click")
         assert service.actions == [("two", "本机路线", 9)]
         service.state.update(submissionChoices=updated[1:])
         service.changed.emit()
         app.processEvents()
         assert not submit.isEnabled() and len(service.actions) == 1
+        assert note.property("text") == ""
     finally:
         window.close()
         engine.deleteLater()
         app.processEvents()
+
+
+def test_share_note_only_mentions_features_in_current_gallery():
+    from copy import deepcopy
+    from client_custom_gallery import _sharing_note
+    standard = {"first": {"points": [dict(floor="-1", color="#FF4D4F", start=True)]}}
+    assert _sharing_note(standard) == _sharing_note({}) == ""
+    style = {"second": {"points": [dict(floor="-2", width="thin")]}}
+    assert "线宽" in _sharing_note(style) and "B4" not in _sharing_note(style)
+    assert "高亮" in _sharing_note({"id": {"points": [dict(highlight="#FFD54F")]}})
+    assert "B4" in _sharing_note({"id": {"b4Drawing": {"strokes": [[[1, 1], [2, 2]]]}}})
+    mixed = {**standard, **style, "third": {"points": [dict(floor="-4")]}}
+    original = deepcopy(mixed)
+    note = _sharing_note(mixed)
+    assert "矿车" in note and "跨层" in note and "线宽" in note
+    assert mixed == original

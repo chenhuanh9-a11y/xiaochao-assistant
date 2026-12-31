@@ -13,7 +13,7 @@ Dialog {
     parent: Overlay.overlay
     anchors.centerIn: parent
     width: Math.min(540, parent ? parent.width - 32 : 540)
-    height: Math.min(580, parent ? parent.height - 24 : 580)
+    height: Math.min(580 + (sharingNote.visible ? sharingNote.implicitHeight + 10 : 0), parent ? parent.height - 24 : 580)
     modal: true; focus: true
     closePolicy: Popup.CloseOnEscape
     title: state.editorVersion ? "更新修订" : "投稿路线"
@@ -65,6 +65,13 @@ Dialog {
                 model: root.choices; textRole: "name"; valueRole: "id"
                 enabled: !root.state.busy && !root.state.submissionLocked
                 Accessible.name: "选择要投稿的图库"
+            }
+            Label {
+                id: sharingNote; objectName: "submissionSharingNote"
+                readonly property var choice: root.choices[gallery.currentIndex]
+                text: choice && choice.sharingNote ? choice.sharingNote : ""
+                visible: text.length > 0; color: "#854D0E"
+                Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
             }
             Label { visible: gallery.count === 0; text: "还没有个人图库，请到自定义图库复制或新建并保存路线。"; color: "#526785"; Layout.fillWidth: true; wrapMode: Text.WordWrap }
             ProgressBar {

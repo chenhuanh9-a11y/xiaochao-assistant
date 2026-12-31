@@ -30,6 +30,26 @@ from route_length import (UNIT_SHORT_DESCRIPTION, empty_route_length, map_floor_
                           map_reference_span, summarize_route_length)
 
 
+def _sharing_note(maps):
+    """Explain lossy fields without changing the local gallery or the archive."""
+    has_fourth = has_local_style = False
+    for entry in maps.values():
+        has_fourth |= bool(entry.get("b4Drawing"))
+        for point in entry.get("points", []):
+            has_fourth |= point.get("floor") == "-4"
+            has_local_style |= point.get("width") in ("thin", "thick") or bool(point.get("highlight"))
+            if has_fourth and has_local_style:
+                break
+        if has_fourth and has_local_style:
+            break
+    lines = []
+    if has_fourth:
+        lines.append("B4 会分享彩色线条，矿车目标和完整跨层顺序不会随包保存。")
+    if has_local_style:
+        lines.append("自定义线宽和房间高亮仅保留在本机。")
+    return " ".join(lines)
+
+
 class _Signals(QObject):
     done = Signal(object, object)
 
@@ -75,6 +95,7 @@ class CustomGalleryService(QObject):
         self._library_root = self.library.root
         self._committed_lock = threading.RLock()
         self._committed = {}
+        self._sharing_notes = {}
         self._committed_generation = 0
         self._committed_library = self.library
         self.default_path = Path(default_path)
@@ -381,12 +402,15 @@ class CustomGalleryService(QObject):
 
     def _publish_committed(self):
         galleries = {gid: self._store.export(gid, include_source=True) for gid, _name, _ro in self._store.galleries()}
+        notes = {gid: _sharing_note(gallery.get("maps", {})) for gid, gallery in galleries.items()
+                 if gid != "default" and not gallery.get("source") and not gallery.get("originWorkId")}
         with self._committed_lock:
             def downloads(rows):
                 return {gid: row for gid, row in rows.items() if row.get("source")}
             if downloads(self._committed) != downloads(galleries):
                 self._preview_revision += 1
             self._committed = galleries
+            self._sharing_notes = notes
             self._committed_generation += 1
             self._committed_library = self.library
             self._committed_digest = self._digest
@@ -509,6 +533,7 @@ class CustomGalleryService(QObject):
             saved = self._committed.get(gid, {})
             maps = saved.get("maps", {})
             galleries.append(dict(id=gid, name=name, readonly=ro, source=store.source(gid),
+                                  sharingNote=self._sharing_notes.get(gid, ""),
                                   originWorkId=saved.get("originWorkId"), drawnCount=len(available & maps.keys())))
         if self._gallery not in [g["id"] for g in galleries]:
             self._gallery = galleries[0]["id"]
@@ -1285,7 +1310,8 @@ class CustomGalleryService(QObject):
 
     def submissionChoices(self):
         """UI snapshot only; never read the writer's mutable GalleryStore."""
-        return [dict(id=row["id"], name=row["name"], generation=self._committed_generation)
+        return [dict(id=row["id"], name=row["name"], generation=self._committed_generation,
+                     sharingNote=row.get("sharingNote", ""))
                 for row in self._state["galleries"]
                 if row["id"] != "default" and not row.get("readonly") and not row.get("source") and not row.get("originWorkId")]
 
