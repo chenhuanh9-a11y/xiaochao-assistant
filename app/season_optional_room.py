@@ -80,6 +80,24 @@ def _sizes(length, round_head):
     return np.asarray(sizes, dtype=np.float64).reshape(-1, 3).T
 
 
+def _edge_runs(edge, pad):
+    """Enumerate the original vertical runs, in column then top-to-bottom order."""
+    band = edge[pad:edge.shape[0] - pad]
+    # Pad the ends with False. Every run now has exactly two transitions.
+    # Batches bound temporary storage even on a dense, noisy client crop.
+    for offset in range(0, band.shape[1], 64):
+        columns = band[:, offset:offset + 64].T
+        if not columns.any():
+            continue
+        xs, ys = np.nonzero(np.diff(columns, axis=1, prepend=False, append=False))
+        positions = (ys + pad).reshape(-1, 2)
+        xs = xs[::2]
+        start = 0
+        for end in (*np.flatnonzero(xs[1:] != xs[:-1]) + 1, len(xs)):
+            yield int(xs[start]) + offset, positions[start:end]
+            start = end
+
+
 def _matches(query, round_head, cancelled):
     height, width = query.shape
     expected = _PROBES[int(round_head)]
@@ -100,15 +118,12 @@ def _matches(query, round_head, cancelled):
 
         edge = view[:, :-1] & ~view[:, 1:]
         pad = 3 if round_head else 5
-        for x in np.flatnonzero(edge[pad:h-pad].any(axis=0)):
-            x = int(x)
+        for x, spans in _edge_runs(edge, pad):
             if cancelled and cancelled():
                 return []
             if not ((32 if round_head else 8) <= x < w - pad):
                 continue
-            changes = np.diff(np.pad(edge[pad:h-pad, x].astype(np.int8), (1, 1)))
-            for start, end in zip(np.flatnonzero(changes == 1) + pad,
-                                  np.flatnonzero(changes == -1) + pad):
+            for start, end in spans:
                 length = int(end - start)
                 if not ((2 <= length <= 32) if round_head else (12 <= length <= 90)):
                     continue
@@ -218,6 +233,15 @@ def core(query, recovery=None, *, cancelled=None):
     return Core(exclude(query), exclude(recovery) if recovery is not None else None, removed, regions)
 
 
+def _channel_extrema(image):
+    # The mask uses integer BGR maxima and minima, not HSV conversion or
+    # rounded grayscale. Avoid two full reductions over the channel axis.
+    if image.ndim == 3 and image.shape[2] == 3 and image.dtype == np.uint8 and image.size:
+        blue, green, red = cv2.split(image)
+        return cv2.max(cv2.max(blue, green), red), cv2.min(cv2.min(blue, green), red)
+    return image.max(axis=2), image.min(axis=2)
+
+
 class Observation:
     """One synchronous frame/scan; only bounds-keyed rectangles are cached."""
     def __init__(self, frame):
@@ -232,7 +256,7 @@ class Observation:
         # continue to consume their own masks. Measure the backdrop on the
         # capture, never on a candidate or its projected reference.
         if self._floor is None:
-            high, low = self.frame.max(axis=2), self.frame.min(axis=2)
+            high, low = _channel_extrema(self.frame)
             light = (high.astype(np.uint16) + low) // 2
             histogram = np.bincount(light.ravel(), minlength=256)
             total = light.size
@@ -250,7 +274,7 @@ class Observation:
         sw, sh = max(1, math.floor(rw * scale + .5)), max(1, math.floor(rh * scale + .5))
         if (sw, sh) != (rw, rh):
             patch = cv2.resize(patch, (sw, sh), interpolation=cv2.INTER_NEAREST)
-        high, low = patch.max(axis=2), patch.min(axis=2)
+        high, low = _channel_extrema(patch)
         light = (high.astype(np.uint16) + low) // 2
         raster = ((light >= self._floor) & (light <= 178) & (high-low <= 72)).astype(np.uint8)
         count, labels, stats, _ = cv2.connectedComponentsWithStats(raster, connectivity=4)

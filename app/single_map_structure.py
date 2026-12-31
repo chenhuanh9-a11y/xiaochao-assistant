@@ -59,12 +59,14 @@ def _regional_observed_edges_patch(frame, query):
 def regional_observed_edges(frame,query):
     """Compute the identical local operator only where query edges exist."""
     edge=cv2.morphologyEx(query,cv2.MORPH_GRADIENT,np.ones((3,3),np.uint8))>0
-    yy,xx=np.nonzero(edge)
-    if not len(xx): return edge
+    # Find the same exclusive bounds without allocating a pair of arrays
+    # containing every foreground coordinate on every client-sized island.
+    x,y,w,h=cv2.boundingRect(edge.view(np.uint8))
+    if not w or not h: return edge
     # 9x9 local range (radius4) plus sharp-edge dilation (radius1).
     # This halo also exceeds Gaussian+Sobel and marker-guard dependencies.
-    x0,x1=max(0,int(xx.min())-5),min(query.shape[1],int(xx.max())+6)
-    y0,y1=max(0,int(yy.min())-5),min(query.shape[0],int(yy.max())+6)
+    x0,x1=max(0,x-5),min(query.shape[1],x+w+5)
+    y0,y1=max(0,y-5),min(query.shape[0],y+h+5)
     result=np.zeros_like(edge)
     result[y0:y1,x0:x1]=_regional_observed_edges_patch(frame[y0:y1,x0:x1],query[y0:y1,x0:x1]) & edge[y0:y1,x0:x1]
     return result
