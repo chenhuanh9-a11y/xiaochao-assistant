@@ -529,8 +529,32 @@ Item {
                     id: art
                     objectName: "customMapImage"
                     anchors.fill: parent; anchors.margins: 12
-                    source: root.state.imageUrl || ""
-                    asynchronous: true; cache: true; fillMode: Image.PreserveAspectFit
+                    readonly property string previewUrl: root.editing ? (root.state.imageUrl || "") : ""
+                    property string immediateUrl: ""
+                    property bool detachPending: false
+                    readonly property bool immediate: !!immediateUrl && immediateUrl === previewUrl
+                    source: detachPending ? "" : previewUrl
+                    asynchronous: !immediate; cache: !immediate; fillMode: Image.PreserveAspectFit
+                    // Gallery thumbnails and the editor share Qt's async reader.
+                    // If it stalls, retry this one bounded local preview outside the pending cache.
+                    onPreviewUrlChanged: {
+                        immediateUrl = ""
+                        if (previewRetry.running) previewRetry.restart()
+                    }
+                    Timer {
+                        id: previewRetry
+                        interval: 1500
+                        running: art.status === Image.Loading && !art.immediate
+                                 && art.previewUrl.startsWith("file:") && art.previewUrl.toLowerCase().endsWith(".png")
+                                 && root.state.imageWidth > 0 && root.state.imageHeight > 0
+                                 && root.state.imageWidth * root.state.imageHeight <= 16000000
+                        onTriggered: {
+                            if (art.status !== Image.Loading || !root.editing || art.immediate) return
+                            art.detachPending = true
+                            art.immediateUrl = art.previewUrl
+                            art.detachPending = false
+                        }
+                    }
                     sourceSize.width: 1400
                     onStatusChanged: drawing.requestPaint()
                     onPaintedWidthChanged: drawing.requestPaint()
@@ -630,6 +654,13 @@ Item {
                                 art.paintedWidth/root.state.imageWidth * Screen.devicePixelRatio)
                         }
                     }
+                }
+                Label {
+                    objectName: "customPreviewStatus"
+                    anchors.centerIn: parent; width: parent.width - 40
+                    horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap; color: "#526785"
+                    visible: !!art.previewUrl && (art.status === Image.Loading || art.status === Image.Error)
+                    text: art.status === Image.Error ? "底图加载失败，请刷新地图资源后重试。" : "正在加载底图…"
                 }
                 Label { anchors.centerIn: parent; width: parent.width-40; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap; color: "#526785"; visible: !root.state.imageUrl; text: root.state.libraryMessage || "请选择一张地图" }
             }
