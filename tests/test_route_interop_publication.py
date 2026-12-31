@@ -60,3 +60,15 @@ def test_native_only_archive_stays_local_before_draft_or_update(scope_id):
             attempt.run(client)
         assert attempt.draft is None and not attempt.creation_unknown
     assert gallery == old
+
+def test_new_registered_android_catalog_uses_the_same_publication_guard(monkeypatch):
+    from dataclasses import replace
+    from android_planner_resource_lock import PLANNER_RESOURCES
+
+    scope = replace(SCOPES["season-s1-nightmare"], id="new-registered-catalog")
+    monkeypatch.setitem(SCOPES, scope.id, scope)
+    monkeypatch.setitem(PLANNER_RESOURCES, (scope.id, "map"), ("resource", "digest", {}))
+    native, = prepare_maps(native_library(), personal_gallery())
+    client = SimpleNamespace(authorized=lambda *args: pytest.fail("must not create a draft"))
+    with pytest.raises(AccountError, match="安卓"):
+        Submission("test", [native], "本地验证", "", scope_id=scope.id).run(client)

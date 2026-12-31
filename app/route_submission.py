@@ -417,7 +417,8 @@ class Submission:
         check_cancelled(cancelled)
         # Local file exchange also accepts PC-only x/y plans. Community
         # catalogs require an Android template and lossless grid cells.
-        if self.scope_id in ("legacy-nightmare", "classic-hard", "season-s1-hard", "season-s1-nightmare"):
+        from android_planner_resource_lock import PLANNER_RESOURCES
+        if any(scope == self.scope_id for scope, _ in PLANNER_RESOURCES):
             for entry in self.maps or ():
                 plan = entry["routePlan"]
                 if (plan.get("version") != 2 or plan.get("navigationVersion") != 1
