@@ -1346,7 +1346,9 @@ class CustomGalleryService(QObject):
         def install():
             if cancelled() or not self.plazaContextCurrent(context):
                 raise AccountError("已取消下载，未导入路线")
+            from route_plaza import check_update
             name, maps, source, report = prepared
+            check_update(self._store, source, report)
             gid = self._write(lambda: self._store.install_plaza(name, maps, source))
             result.update(gallery=gid, report=report)
         self._run(install, "路线已下载，可在自定义图库中选用", galleries_changed=True,

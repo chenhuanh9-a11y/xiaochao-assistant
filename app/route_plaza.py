@@ -282,6 +282,11 @@ def read_manifest(archive: bytes, package: dict, version: dict) -> dict:
         raise AccountError("路线包场景与下载授权不一致")
     if not isinstance(manifest.get("maps"), list) or not 1 <= len(manifest["maps"]) <= scope.max_maps:
         raise AccountError("路线包地图数量异常")
+    # Local file exchange and older receipts can omit the counts. If granted,
+    # compare them to the entire manifest, before filtering retired templates.
+    for field, count in (("map_count", len(manifest["maps"])), ("image_count", manifest.get("imageCount", 0))):
+        if field in package and (type(package[field]) is not int or type(count) is not int or package[field] != count):
+            raise AccountError("路线包的地图或图片数量与下载授权不一致")
     return manifest
 
 
@@ -440,7 +445,10 @@ def prepare_install(account: AccountService, library: CustomMapLibrary, route: P
         raise AccountError(library.error or "自定义地图资源未安装")
     manifest, grant = download(account, route)
     check_cancelled()
-    maps, report = convert_manifest(library, manifest)
+    try:
+        maps, report = convert_manifest(library, manifest)
+    except RouteError:
+        raise AccountError("路线包的地图或绘制数据不匹配，未导入") from None
     check_cancelled()
     if not maps:
         if report.get("versionMismatchMaps"):
@@ -454,7 +462,20 @@ def prepare_install(account: AccountService, library: CustomMapLibrary, route: P
     return name, maps, source, report
 
 
+def check_update(store, source, report):
+    """A partial download must never replace an installed work.
+
+    Only reviewed retirements are expected to be missing. A first install can
+    still include the compatible subset and report what was skipped.
+    """
+    incomplete = (report.get("versionMismatchMaps") or report.get("droppedPoints")
+                  or report.get("missingMaps", 0) > report.get("retiredMaps", 0))
+    if incomplete and source["workId"] in store.plaza_versions():
+        raise AccountError("更新包有地图缺失、版本不符或无效路线点，已保留原版。请检查地图资源后重试")
+
+
 def install(account: AccountService, library: CustomMapLibrary, store, route: PlazaRoute) -> tuple[str, dict]:
     """Download, convert and save as a read-only gallery. Returns (gallery id, report)."""
     name, maps, source, report = prepare_install(account, library, route)
+    check_update(store, source, report)
     return store.install_plaza(name, maps, source), report
