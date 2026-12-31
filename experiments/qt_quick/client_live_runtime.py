@@ -1456,14 +1456,15 @@ class LiveRuntime:
             self._automatic_candidate_rows = [dict(row, key=row["mapId"], identityKind="candidate") for row in rows]
             self._update_candidates(rows, floor)
             # Cursor only. It does not confirm or authorize a map/pose.
-            if rows and self._gate.selected_id not in report["supportedMapIds"]:
+            if rows and self._gate.selected_id not in {row["mapId"] for row in rows}:
                 self._gate.select(rows[0]["mapId"])
         self._recognition_diagnostic("identity-rank", "s1-current-structure-proposals",
             inputs=dict(floor=floor, frameId=frame_id, budgetSeconds=S1_STRUCTURE_CANDIDATE_BUDGET_SECONDS),
             structureEvidence={key:value for key,value in report.items() if key != "poses"})
-        self._notify("structure-candidates", reason=("s1-current-candidate-display" if self._s1_provisional_enabled()
-            else "s1-structure-candidates-awaiting-confirmation"),
-            supportedMapIds=report["supportedMapIds"], scanComplete=report["scanComplete"], identityVerified=False)
+        reason = ("s1-current-candidate-display" if self._s1_provisional_enabled()
+                  else "s1-structure-candidates-awaiting-confirmation")
+        self._notify("structure-candidates", reason=reason if rows else self._unresolved_structure_reason(session, ticket),
+            supportedMapIds=[row["mapId"] for row in rows], scanComplete=report["scanComplete"], identityVerified=False)
         if self._s1_provisional_enabled() and rows:
             # A fresh observation always starts at its current highest-ranked
             # supported hypothesis, never at a remembered display map.
@@ -1626,7 +1627,7 @@ class LiveRuntime:
                 self._automatic_candidate_rows = [dict(row, key=row["mapId"], identityKind="candidate") for row in rows]
                 self._update_candidates(rows, floor)
                 # A list update must not change an already materialized choice.
-                if first_result is None and rows and self._gate.selected_id not in report["supportedMapIds"]:
+                if first_result is None and rows and self._gate.selected_id not in {row["mapId"] for row in rows}:
                     self._gate.select(rows[0]["mapId"])
             self._notify("structure-scan-progress", reason="current-ticket-update", streamFrameId=frame_id,
                 streamEpoch=epoch, streamRoundId=round_id, streamCycleId=cycle,
@@ -2368,13 +2369,23 @@ class LiveRuntime:
         if previous_lock:
             self._notify("private-experimental-unlocked", reason="private-contradiction-recovery", **transition)
 
+    @staticmethod
+    def _unresolved_structure_reason(session, ticket):
+        from s1_structure_selection import fourth_floor_discovery
+        if (session and ticket and not ticket.locked_map_id
+                and fourth_floor_discovery(session.catalog.season, ticket.floor, session.catalog.map_ids)):
+            return "s1-fourth-needs-upper-floor"
+        return "s1-structure-candidates-unresolved"
+
     def _s1_structure_pending_receipt(self, action, payload):
-        session = self._s1_structure_session
-        evidence = session.snapshot() if session is not None else {}
-        candidates = evidence.get("currentSupportedMapIds", [])
-        return self._receipt(action, payload, success=bool(candidates),
-            reason="s1-structure-candidates-awaiting-confirmation" if candidates else "s1-structure-candidates-unresolved",
-            posePending=True, identityUnresolved=True, structureEvidence=evidence)
+        with self._lock:
+            session, ticket = self._s1_structure_session, self._s1_structure_ticket
+            evidence = session.snapshot() if session is not None else {}
+            candidates = evidence.get("currentSupportedMapIds", [])
+            reason = ("s1-structure-candidates-awaiting-confirmation" if candidates
+                      else self._unresolved_structure_reason(session, ticket))
+            return self._receipt(action, payload, success=bool(candidates), reason=reason,
+                posePending=True, identityUnresolved=True, structureEvidence=evidence)
 
     def _rank_identity(self, engine, frame, floor, epoch, frame_id, cancelled, *, rediscover=False):
         if self._uses_universal_structure_recognition(engine=engine) and callable(getattr(engine, "qt_s1_structure_scan", None)):

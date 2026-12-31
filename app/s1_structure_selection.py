@@ -422,7 +422,8 @@ class StructureEvidenceSession:
             priorityHintMapIds=list(self.priority_supported(self._floor)),
             priorityHintsOnly=True,
             supportCounts=counts, conflictingSupport=bool(observations and not common),
-            currentSupportedMapIds=list(self._current["supportedMapIds"]) if self._current else [],
+            currentSupportedMapIds=(list(reviewable_ids(self._current, self._ticket.locked_map_id))
+                                    if self._current and self._ticket else []),
             currentScanComplete=bool(self._current and self._current["scanComplete"]),
             currentStatus=self._current["status"] if self._current else "",
             candidateReuse=self._current.get("candidateReuse", "none") if self._current else "none",

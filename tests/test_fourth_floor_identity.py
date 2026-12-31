@@ -55,6 +55,7 @@ def test_partial_and_shared_geometry_cannot_grant_identity(mode, ids, hits, visi
         assert session.commit(report, ticket)
         assert not StructureCandidateScanner.rank_rows(report, engine.pack)
         assert not session.choose_candidate(hits[0], ticket)["success"]
+        assert session.snapshot()["currentSupportedMapIds"] == []
 
     report = engine.qt_s1_structure_scan(np.zeros((36, 64, 3), np.uint8), floor="-4",
         floor_source="current-frame-verified", candidate_order=ids, on_progress=progress)
@@ -62,6 +63,16 @@ def test_partial_and_shared_geometry_cannot_grant_identity(mode, ids, hits, visi
     assert session.commit(report, ticket)
     assert [r["mapId"] for r in StructureCandidateScanner.rank_rows(report, engine.pack)] == visible
     assert list(session.priority_supported("-4")) == visible
+    snapshot = session.snapshot()
+    assert snapshot["currentSupportedMapIds"] == visible
+    assert set(snapshot["supportedOnEveryObservation"]) == set(hits)
+    runtime = LiveRuntime(engine_factories={}, evidence_kind="recorded")
+    runtime._s1_structure_session = session
+    runtime._s1_structure_ticket = ticket
+    receipt = runtime._s1_structure_pending_receipt("map", {})
+    assert receipt["success"] == bool(visible)
+    if not visible:
+        assert receipt["reason"] == "s1-fourth-needs-upper-floor"
     assert [mid for mid in hits if session.choose_candidate(mid, ticket)["success"]] == visible
     assert not report["uniqueIdentityVerified"] and not report["automaticSelectionAuthorized"]
     assert not report["liveAuthorization"]
@@ -130,6 +141,7 @@ def test_retired_ticket_cannot_carry_a_round_lock_into_the_next_round():
     previous = StructureEvidenceSession(catalog, "first")
     ticket = previous.begin_observation("-4", locked_map_id=SHARED)
     assert previous.commit(report, ticket) and previous.choose_candidate(SHARED, ticket)["success"]
+    assert previous.snapshot()["currentSupportedMapIds"] == [SHARED]
     previous.end_round()
     fresh = StructureEvidenceSession(catalog, "next")
     current = fresh.begin_observation("-4")
