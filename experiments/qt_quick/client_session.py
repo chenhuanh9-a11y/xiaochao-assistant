@@ -300,11 +300,11 @@ class SessionService(QObject):
     def dispatch(self, action):
         self.dispatchWithPayload(action, {})
 
-    @Slot(str, "QVariantMap")
+    @Slot(str, "QVariantMap", result=bool)
     def dispatchWithPayload(self, action, payload):
         action = str(action)
         if self._closed:
-            return
+            return False
         available = self._available()
         manual_pick = False
         if self._runtime is not None and action == "confirm_route" and action not in available:
@@ -320,11 +320,11 @@ class SessionService(QObject):
         if self._runtime is None or (action not in available and not manual_pick):
             self._message = f"Unavailable command: {action}. Attach a runtime that supports it."
             self.changed.emit()
-            return
+            return False
         if self._leases:
             self._message = "Resource operation is in progress."
             self.changed.emit()
-            return
+            return False
         pending = self._jobs.get(self._pending)
         if pending and pending[0].action == "set_context" and action != "set_context":
             # A hotkey/terminal command can supersede a context worker without
@@ -339,14 +339,14 @@ class SessionService(QObject):
                     and not (manual_pick and self._state.get("manualMapPickAvailable"))):
                 self._message = f"Unavailable command after context cancellation: {action}."
                 self.changed.emit()
-                return
+                return False
         context = self._context()
         target = (context, deepcopy(dict(payload)))
         existing = self._actions.snapshot(action)
         if (existing is not None and existing.target_state == target
                 and self._actions.accepts_background_result(existing.token)):
             self._actions.begin(action, target_state=target, visual_state="requested")
-            return
+            return True
         pending = self._jobs.get(self._pending)
         # Pull not-yet-started work off the single worker before the running
         # command can finish and execute a command this call is replacing.
@@ -384,6 +384,7 @@ class SessionService(QObject):
         self.changed.emit()
         self.actionRequested.emit(action, deepcopy(data))
         self._pool.start(work)
+        return True
 
     @Slot(object, object, object, object)
     def _complete(self, key, context, value, error):

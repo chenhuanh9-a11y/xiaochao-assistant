@@ -21,6 +21,7 @@ from client_paths import APP_ROOT, WORK_ROOT
 if str(APP_ROOT) not in sys.path:
     sys.path.insert(0, str(APP_ROOT))
 from alignment_core_v2 import AlignmentCoreV2
+from map_display_names import format_map_display_name
 from season_context import normalize_season, context_key, selected_profile, season_entry
 from client_engine import (EngineAdapter, clone_similarity_state, stage_similarity_rank, automatic_identity_candidates, registered_logical_family, ranked_entrance_kind, similarity_evidence_summary, initial_group_display_member, is_registered_identity_group,
                            INITIAL_IDENTITY_BUDGET_SECONDS)
@@ -1306,6 +1307,11 @@ class LiveRuntime:
                              legacyEvents=[dict(event=event, **values) for event, values in events])
             return reopened
 
+    def _map_label(self, mid):
+        pack = getattr(self._engine, "pack", None)
+        item = getattr(pack, "by_id", {}).get(mid)
+        return format_map_display_name(mid, getattr(item, "name", mid), season=self._season, mode=self._mode)
+
     def _identity_fields(self):
         native = self._identity_native
         grouped = is_registered_identity_group(native)
@@ -1320,9 +1326,8 @@ class LiveRuntime:
         if (self._native_s1_final_round_lock and universal_pool and not self._manual_alignment
                 and self._active and not formal_lock and pool is not None
                 and 2 <= len(pool.remaining) <= 3):
-            pack_by_id = getattr(getattr(self._engine, "pack", None), "by_id", {})
             assisted_candidates = [
-                dict(mapId=mid, name=str(getattr(pack_by_id.get(mid), "name", mid)))
+                dict(mapId=mid, name=self._map_label(mid))
                 for mid in pool.remaining
             ]
         assisted_preview_id = (
@@ -1351,7 +1356,7 @@ class LiveRuntime:
             groupMemberIds=list(native.member_ids) if grouped else [],
             groupGeneration=native.generation if grouped else 0,
             currentGroupMemberId=self._map_id,
-            groupMemberRows=[dict(mapId=mid, name=str(getattr(self._engine.pack.by_id.get(mid), "name", mid)))
+            groupMemberRows=[dict(mapId=mid, name=self._map_label(mid))
                 for mid in native.member_ids] if grouped and self._engine is not None else [],
             manualGroupMemberHeld=held, manualGroupMemberId=self._manual_group_choice[3] if held else "",
             groupMemberSelectionPending=self._group_choice_inflight is not None,
@@ -3121,7 +3126,7 @@ class LiveRuntime:
             evidence = scores.get(item.id, {})
             score = evidence.get("score")
             score = float(score) if isinstance(score, (int, float)) and math.isfinite(score) else None
-            rows.append(dict(key=item.id, mapId=item.id, name=str(getattr(item, "name", item.id)),
+            rows.append(dict(key=item.id, mapId=item.id, name=self._map_label(item.id),
                 floor=str(floor), score=score,
                 selectionSeason=self._season,
                 structureSupported=evidence.get("identityEvidence") == "s1-current-structure-proposal",
@@ -3591,6 +3596,11 @@ class LiveRuntime:
                 return self._receipt(action, payload, success=False, reason="unsupported-action")
             manual_map_id = payload.get("mapId")
             if manual_map_id is not None:
+                # Recheck on the worker after queue admission, under the same lock
+                # that protects the gate. Identical IDs can belong to a new pack.
+                if ("manualCatalogToken" in payload and (self._cancelled(cancelled)
+                        or not self.manual_catalog_current(payload["manualCatalogToken"]))):
+                    return self._receipt(action, payload, success=False, stale=True, reason="stale-manual-catalog")
                 # The picker's choice enters through this same confirm branch:
                 # select it exactly as a candidate, then let confirm_route own
                 # identity, floor seeding and the fitting hand-off. Reject
@@ -3887,6 +3897,8 @@ class LiveRuntime:
                     "reselect_map", "map_reselection", "select_candidate", "previous_candidate",
                     "next_candidate", "confirm_route", "select_group_member")]
             return dict(**self._context(), epoch=self._epoch, cycleId=self._cycle, mapId=identity_fields["durableMapId"], floor=self._floor,
+                mapName=self._map_label(identity_fields["durableMapId"]) if identity_fields["durableMapId"] else "",
+                provisionalMapName=self._map_label(self._provisional_display_map_id) if self._provisional_display_map_id else "",
                 generation=self._frame_generation, preferredProfileId=self._profile,
                 effectiveProfileId=metadata.get("effectiveProfileId", ""),
                 displayFallback=metadata.get("fallback", False), fallbackReason=metadata.get("fallbackReason", ""),
@@ -3968,8 +3980,12 @@ class LiveRuntime:
                   "score", "identityHardGatePassed", "strongSuggestion", "reason",
                   "mode", "entryKind", "direction", "inliers", "identityElapsedMs",
                   "identityBudgetExceeded")
-        return [{key: copy.deepcopy(row[key]) for key in fields if key in row}
+        rows = [{key: copy.deepcopy(row[key]) for key in fields if key in row}
                 for row in self._automatic_candidate_rows]
+        for row in rows:
+            if row.get("mapId") and not row.get("groupId"):
+                row["name"] = self._map_label(row["mapId"])
+        return rows
 
     def _fit_reporting_scope(self, map_id=None, floor=None):
         return (self._epoch, self._mode, self._round, self._cycle,
@@ -4317,6 +4333,14 @@ class LiveRuntime:
             # a slower worker is still preparing the replacement pixels.
             self._notify("render-revoked", reason="route-point-numbers-changed")
 
+    def manual_catalog_current(self, token):
+        """The picker may use this check without enumerating maps or touching files."""
+        with self._lock:
+            cache = self._manual_map_thumbnail_cache
+            return bool(token and token == cache.get("token")
+                        and cache.get("pack") is getattr(self._engine, "pack", None)
+                        and cache.get("scope", ())[:4] == (self._season, self._mode, self._profile, self._round))
+
     def manual_map_catalog(self):
         """Read-only picker catalog for the current mode/profile.
 
@@ -4342,13 +4366,15 @@ class LiveRuntime:
             items = list(pack.maps)
             default_entry_floor = str(getattr(pack, "default_entry_floor", "1"))
             native = getattr(engine, "qt_native_context", None)
-            scope = (season, mode, profile, tuple((str(item.id), str(getattr(item, "name", "") or ""),
+            round_id = self._round
+            scope = (season, mode, profile, round_id, tuple((str(item.id), str(getattr(item, "name", "") or ""),
                                            str(getattr(item, "direction", "") or ""))
                                           for item in items))
             cache = self._manual_map_thumbnail_cache
             if cache.get("pack") is not pack or cache.get("scope") != scope:
                 cache.clear()
-                cache.update(pack=pack, scope=scope, rows={})
+                cache.update(pack=pack, scope=scope, rows={}, token=uuid4().hex)
+            token = cache["token"]
             cached_thumbnails = dict(cache["rows"])
         # File checks are worker-side (this method is the picker's catalog
         # provider); the UI only receives URIs. Cache only resolved paths and
@@ -4368,8 +4394,7 @@ class LiveRuntime:
         if resolved:
             with self._lock:
                 cache = self._manual_map_thumbnail_cache
-                if (self._engine is engine and self._season == season and self._mode == mode and self._profile == profile
-                        and cache.get("pack") is pack and cache.get("scope") == scope):
+                if self._engine is engine and self.manual_catalog_current(token):
                     cache["rows"].update(resolved)
         maps = []
         for item in items:
@@ -4387,9 +4412,9 @@ class LiveRuntime:
             maps.append(dict(id=map_id, name=str(getattr(item, "name", "") or ""),
                              direction=str(getattr(item, "direction", "") or ""),
                              thumbnailPath=path, thumbnailStamp=stamp))
-        identity = dict(season=season, mode=mode, profileId=profile,
+        identity = dict(season=season, mode=mode, profileId=profile, roundId=round_id, catalogToken=token,
                         maps=[(row["id"], row["name"], row["direction"]) for row in maps])
-        return dict(season=season, mode=mode, profileId=profile, available=True, identity=identity, maps=maps,
+        return dict(season=season, mode=mode, profileId=profile, roundId=round_id, available=True, identity=identity, maps=maps,
                     defaultEntryFloor=default_entry_floor)
 
     def _reproject_route_display(self, action, payload, cancelled):

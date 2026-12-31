@@ -134,9 +134,9 @@ Window {
             && snapshot.identityPhase !== "MEMBER_VERIFIED" && snapshot.identityPhase !== "MANUAL_MEMBER_CONFIRMED")
     }
     function mapText() {
-        if (privateIdentityRetained) return "本局 " + privateLockedMap
+        if (privateIdentityRetained) return "本局 " + (snapshot.mapId === privateLockedMap && snapshot.mapName ? snapshot.mapName : privateLockedMap)
         if (unconfirmedCandidate)
-            return "候选 " + (snapshot.provisionalMapId || snapshot.mapName || snapshot.mapId || "待核对")
+            return "候选 " + (snapshot.provisionalMapName || snapshot.provisionalMapId || snapshot.mapName || snapshot.mapId || "待核对")
         if (snapshot.identityPhase === "MANUAL_MEMBER_CONFIRMED") {
             var id = snapshot.currentGroupMemberId || snapshot.manualGroupMemberId || snapshot.mapId || ""
             var rows = snapshot.groupMemberRows || []

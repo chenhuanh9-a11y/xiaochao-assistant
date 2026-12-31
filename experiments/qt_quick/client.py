@@ -226,7 +226,7 @@ class QtClient:
         self.manual_map_picker = ManualMapPickerService(
             settings=self.settings, windows=self.windows, input_backend=self.input,
             session=self.session, catalog_provider=self.runtime.manual_map_catalog,
-            commit=self.coordinator.confirmManualMap,
+            commit=self.coordinator.confirmManualMap, catalog_current=self.runtime.manual_catalog_current,
             geometry_provider=self.coordinator.manualMapPickerGeometry, parent=self.coordinator)
         self.coordinator._manual_map_picker = self.manual_map_picker
         self.reference_preview = ReferencePreviewProvider(self.providers, parent=self.coordinator,
