@@ -1312,6 +1312,22 @@ class LiveRuntime:
         item = getattr(pack, "by_id", {}).get(mid)
         return format_map_display_name(mid, getattr(item, "name", mid), season=self._season, mode=self._mode)
 
+    def _assisted_pool_key(self):
+        pool = self._s1_private_pool
+        return f"{pool.pool_id}.{pool.revision}" if pool else ""
+
+    def _assisted_preview(self, pool):
+        for mid in (self._s1_assisted_preview_map_id, self._provisional_display_map_id):
+            if mid and mid in pool.remaining:
+                return mid
+        return ""
+
+    def _assisted_request_current(self, payload, cancelled, ticket):
+        return (not self._cancelled(cancelled)
+                and (ticket is None or ticket == (
+                    self._epoch, self._request_lifetime_generation, self._settings_generation))
+                and ("candidatePool" not in payload or payload["candidatePool"] == self._assisted_pool_key()))
+
     def _identity_fields(self):
         native = self._identity_native
         grouped = is_registered_identity_group(native)
@@ -1330,14 +1346,8 @@ class LiveRuntime:
                 dict(mapId=mid, name=self._map_label(mid))
                 for mid in pool.remaining
             ]
-        assisted_preview_id = (
-            self._s1_assisted_preview_map_id
-            if (self._s1_assisted_preview_map_id and pool is not None
-                and self._s1_assisted_preview_map_id in pool.remaining and not formal_lock)
-            else (provisional_id if (provisional_id and pool is not None
-                                     and provisional_id in pool.remaining and not formal_lock)
-                  else (assisted_candidates[0]["mapId"] if assisted_candidates else ""))
-        )
+        # A reduced pool is not evidence that the player saw its first member.
+        assisted_preview_id = self._assisted_preview(pool) if assisted_candidates else ""
         return dict(identityPhase="MEMBER_VERIFIED" if formal_lock else "CANDIDATE_DISPLAY" if provisional_id else phase, identitySource=self._identity_source,
             candidateFullImage=bool(provisional_id), candidateDisplayOnly=bool(provisional_id),
             identityLocked=bool(self._durable_map_id or formal_lock), durableMapId=self._durable_map_id or formal_lock,
@@ -1347,7 +1357,7 @@ class LiveRuntime:
             usesCandidatePoolLock=bool(universal_pool and not self._manual_alignment),
             supportsSimilarGroups=bool(not universal_pool),
             s1RemainingCandidateCount=1 if formal_lock else len(pool.remaining) if pool is not None else 0,
-            s1AssistedCandidates=assisted_candidates,
+            s1AssistedCandidates=assisted_candidates, s1AssistedPool=self._assisted_pool_key(),
             s1AssistedPreviewMapId=assisted_preview_id,
             s1ManualRoundLocked=bool(formal_lock and self._s1_round_manual_locked),
             provisionalMapId=provisional_id or ((native.provisional_member_id or self._map_id) if grouped else ""),
@@ -1516,6 +1526,7 @@ class LiveRuntime:
             pool = self._s1_private_pool
             if private_enabled and (pool is None or pool.scope != preference_scope):
                 from s1_private_experiment import PrivateRoundPool
+                self._s1_assisted_preview_map_id = ""
                 pool = self._s1_private_pool = PrivateRoundPool(preference_scope, catalog.map_ids,
                     retain_locked_identity=self._native_s1_final_round_lock)
                 if round_map_id:
@@ -2141,6 +2152,7 @@ class LiveRuntime:
         threading.Thread(target=_warm, name=f"s1-prewarm-{floor}", daemon=True).start()
 
     def _clear_private_pool(self):
+        self._s1_assisted_preview_map_id = ""
         self._s1_private_pool = None
         self._s1_private_jobs.discard_pending()
         self._rgba_display_cache = []
@@ -2343,6 +2355,7 @@ class LiveRuntime:
         """
         self._clear_s1_reference()
         self._s1_candidate_preference = self._s1_candidate_pose_hint = None
+        self._s1_assisted_preview_map_id = ""
         self._s1_steady_scales.clear()
         self._remember_proposals = {token: proposal for token, proposal in self._remember_proposals.items()
             if not proposal.get("candidateOnly")}
@@ -3388,11 +3401,8 @@ class LiveRuntime:
             mid = str(payload.get("mapId") or "").strip()
             if not mid or mid not in pool.remaining:
                 return self._receipt(action, payload, success=False, reason="candidate-not-in-remaining-pool")
-            if birth_ticket is None:
-                birth_ticket = (self._epoch, self._request_lifetime_generation, self._settings_generation)
-            if (self._cancelled(cancelled) or birth_ticket != (
-                    self._epoch, self._request_lifetime_generation, self._settings_generation)):
-                return self._receipt(action, payload, success=False, reason="stale-assisted-preview", stale=True)
+            if not self._assisted_request_current(payload, cancelled, birth_ticket):
+                return self._receipt(action, payload, success=False, reason="cancelled-or-stale", stale=True)
             self._s1_assisted_preview_map_id = mid
             self._s1_candidate_preference = (pool.scope, mid)
             if self._gate is not None:
@@ -3402,7 +3412,7 @@ class LiveRuntime:
                 and self._last_observation is not None and self._identity_observation_current()
             )
             if not can_render:
-                self._notify("s1-assisted-preview-changed", reason="assisted-preview-selected", mapId=mid)
+                self._notify("s1-assisted-preview-changed", reason="assisted-preview-selected", candidateMapId=mid)
                 return self._receipt(action, payload, success=True, reason="assisted-preview-selected", mapId=mid)
             observation = dict(self._last_observation)
             old_token = self._render.get("token", "") if self._render else ""
@@ -3412,7 +3422,7 @@ class LiveRuntime:
             self._provisional_display_map_id = ""
             epoch, engine = self._epoch, self._engine
         self._notify("render-revoked", reason="s1-assisted-preview-switch", token=old_token)
-        self._notify("s1-assisted-preview-changed", reason="assisted-preview-selected", mapId=mid)
+        self._notify("s1-assisted-preview-changed", reason="assisted-preview-selected", candidateMapId=mid)
         with self._work:
             return self._solve_observation(action, payload, cancelled, engine, None, epoch,
                 observation["captured"], observation["frame"], observation["floor"], observation["digest"],
@@ -3426,19 +3436,16 @@ class LiveRuntime:
             pool = self._s1_private_pool
             if pool is None or not (2 <= len(pool.remaining) <= 3):
                 return self._receipt(action, payload, success=False, reason="assisted-candidate-pool-unavailable")
+            preview = self._assisted_preview(pool)
             requested = payload.get("mapId")
-            explicit = requested not in (None, "")
-            if explicit:
-                # A click names one remaining lookalike. Substituting another
-                # member would lock the wrong map after the pool moves.
-                mid = str(requested).strip()
-                if not mid or mid not in pool.remaining:
-                    return self._receipt(action, payload, success=False,
-                        reason="candidate-not-in-remaining-pool")
-            else:
-                mid = str(self._s1_assisted_preview_map_id or self._provisional_display_map_id or "").strip()
-                if not mid or mid not in pool.remaining:
-                    mid = pool.remaining[0]
+            # The live button confirms exactly the preview from its press.
+            # An older explicit command may still name one remaining member.
+            mid = preview if requested in (None, "") else str(requested).strip()
+            if (not self._assisted_request_current(payload, cancelled, birth_ticket)
+                    or "candidatePool" in payload and (not requested or mid != preview)):
+                return self._receipt(action, payload, success=False, reason="cancelled-or-stale", stale=True)
+            if not mid or mid not in pool.remaining:
+                return self._receipt(action, payload, success=False, reason="candidate-not-in-remaining-pool")
             self._s1_manual_lock_previous_remaining = tuple(pool.remaining)
             self._s1_round_map_id = mid
             self._s1_round_manual_locked = True
@@ -3476,8 +3483,11 @@ class LiveRuntime:
                 observation["capture_generation"], observation["generation"], observation["frame_id"],
                 observation["cycle_id"], mid)
 
-    def _unlock_s1_candidate(self, action, payload, cancelled):
+    def _unlock_s1_candidate(self, action, payload, cancelled, *, birth_ticket=None):
         with self._lock:
+            if (not self._assisted_request_current(payload, cancelled, birth_ticket)
+                    or "mapId" in payload and payload["mapId"] != self._s1_round_map_id):
+                return self._receipt(action, payload, success=False, reason="cancelled-or-stale", stale=True)
             if not self._active or not self._s1_round_locked_map() or not self._s1_round_manual_locked:
                 return self._receipt(action, payload, success=False, reason="not-manually-locked")
             pool = self._s1_private_pool
@@ -5290,7 +5300,8 @@ class LiveRuntime:
             # not eat a newer end/cancel already waiting for this lock.
             activation_request = (action in ("capture_now", "refresh_map", "recover_map_open",
                     "probe_map_after_drag", "fit_manual_frame", "observe_manual_floor",
-                    "prepare_manual_alignment", "start_round", "observe_candidate_floor")
+                    "prepare_manual_alignment", "start_round", "observe_candidate_floor",
+                    "preview_s1_candidate", "lock_s1_candidate", "unlock_s1_candidate")
                 or s1_candidate_arrival or self._uses_universal_structure_recognition()
                     and action in ("next_candidate", "previous_candidate", "select_candidate")
                 or action == "map" and payload.get("openIntent") is not False
@@ -5342,7 +5353,7 @@ class LiveRuntime:
         if action == "lock_s1_candidate":
             return self._lock_s1_candidate(action, payload, cancelled, birth_ticket=birth_ticket)
         if action == "unlock_s1_candidate":
-            return self._unlock_s1_candidate(action, payload, cancelled)
+            return self._unlock_s1_candidate(action, payload, cancelled, birth_ticket=birth_ticket)
         if action == "observe_candidate_floor":
             return self._probe_s1_candidate_floor(action, payload, cancelled,
                 expected_epoch=capture_request_epoch, request_id=request_id)

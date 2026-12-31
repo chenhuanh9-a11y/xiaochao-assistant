@@ -203,6 +203,22 @@ Window {
         ToolTip.text: hint
         ToolTip.delay: 450
     }
+    component AssistedButton: ControlButton {
+        required property string command
+        required property string candidateId
+        property var heldChoice: null
+        // The list can change while the mouse is down. Confirm the ID shown
+        // on press and let the runtime check the same pool and revision.
+        onPressed: heldChoice = {mapId: candidateId, candidatePool: panel.snapshot.s1AssistedPool}
+        onCanceled: heldChoice = null
+        onClicked: {
+            const choice = heldChoice
+            heldChoice = null
+            if (choice && choice.mapId && choice.mapId === candidateId
+                    && choice.candidatePool === panel.snapshot.s1AssistedPool)
+                session.dispatchWithPayload(command, choice)
+        }
+    }
     component KeyHint: Label {
         color: "#5c677d"; font.family: "Microsoft YaHei UI"; font.pixelSize: 11
         wrapMode: Text.Wrap; horizontalAlignment: Text.AlignHCenter
@@ -366,7 +382,7 @@ Window {
                             if (String(candidates[i].mapId || "") === previewId)
                                 return String(candidates[i].name || candidates[i].mapId || "")
                         }
-                        return candidates.length > 0 ? String(candidates[0].name || candidates[0].mapId || "") : ""
+                        return ""
                     }
                     visible: panel.snapshot.s1FormalRoundLock === true
                              && panel.snapshot.identityLocked !== true
@@ -382,7 +398,7 @@ Window {
                         Layout.fillWidth: true; spacing: 4
                         Repeater {
                             model: s1AssistedLockSection.candidates
-                            delegate: ControlButton {
+                            delegate: AssistedButton {
                                 required property var modelData
                                 objectName: "controlS1AssistedCandidate_" + modelData.mapId
                                 text: String(modelData.name || modelData.mapId)
@@ -390,20 +406,22 @@ Window {
                                 enabled: panel.available("preview_s1_candidate")
                                 Layout.fillWidth: true; implicitWidth: 1; implicitHeight: 30
                                 hint: "切换预览 " + text + "，不会直接锁死"
-                                onClicked: session.dispatchWithPayload("preview_s1_candidate", {mapId: String(modelData.mapId)})
+                                command: "preview_s1_candidate"
+                                candidateId: String(modelData.mapId)
                             }
                         }
                     }
-                    ControlButton {
+                    AssistedButton {
                         objectName: "controlS1AssistedLockButton"
-                        text: s1AssistedLockSection.previewName ? ("锁定 " + s1AssistedLockSection.previewName) : "锁定当前候选"
+                        text: s1AssistedLockSection.previewName ? ("锁定 " + s1AssistedLockSection.previewName) : "请先选择候选"
                         primary: true; Layout.fillWidth: true; implicitHeight: 32
                         enabled: panel.available("lock_s1_candidate") && s1AssistedLockSection.previewId !== ""
                         hint: "确认当前比对无误后，正式锁定本局地图"
-                        onClicked: session.dispatchWithPayload("lock_s1_candidate", {mapId: s1AssistedLockSection.previewId})
+                        command: "lock_s1_candidate"
+                        candidateId: s1AssistedLockSection.previewId
                     }
                 }
-                ControlButton {
+                AssistedButton {
                     objectName: "controlS1AssistedUnlockButton"
                     visible: panel.snapshot.s1ManualRoundLocked === true
                              && !!panel.snapshot.commands && !!panel.snapshot.commands.unlock_s1_candidate
@@ -412,7 +430,8 @@ Window {
                     text: "锁错了？重新选候选"
                     Layout.fillWidth: true; Layout.bottomMargin: visible ? 6 : 0; implicitHeight: 30
                     hint: "取消刚才的手动锁定，回到剩余候选重新比对"
-                    onClicked: session.dispatch("unlock_s1_candidate")
+                    command: "unlock_s1_candidate"
+                    candidateId: String(panel.snapshot.durableMapId || "")
                 }
                 ColumnLayout {
                     id: modules
