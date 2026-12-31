@@ -35,7 +35,7 @@ def fallback_trigger(value):
     result = {}
     if isinstance(value.get("type"), str) and value["type"] in {"OSError", "PermissionError", "RuntimeError", "ValueError", "ClientRegionCaptureError"}:
         result["type"] = value["type"]
-    if isinstance(value.get("reason"), str) and value["reason"] in {"game-client-dc-returned-blank-frame", "client-dc-native-error"}:
+    if isinstance(value.get("reason"), str) and value["reason"] in {"game-client-dc-returned-blank-frame", "game-client-dc-repeated-non-map-frame", "client-dc-native-error"}:
         result["reason"] = value["reason"]
     for key in ("errno", "winerror"):
         if key in value and (value[key] is None or type(value[key]) is int and abs(value[key]) <= 2**31):
@@ -46,6 +46,7 @@ def fallback_trigger(value):
 ERROR_REASONS = {
     "capture-safe-fallback-unsupported": "capture-safe-fallback-unsupported",
     "game-client-dc-returned-blank-frame": "game-client-dc-returned-blank-frame",
+    "game-client-dc-stale-safe-fallback-unavailable": "game-client-dc-stale-safe-fallback-unavailable",
     "game window is minimized; not restored by capture": "game-window-minimized",
     "client size or DPI unavailable": "client-geometry-unavailable",
     "GdiFlush failed before reading ROI pixels": "gdi-flush-failed",

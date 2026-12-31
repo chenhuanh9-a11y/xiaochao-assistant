@@ -5,6 +5,7 @@ import operator
 import sys
 import threading
 import time
+import weakref
 
 from client_paths import APP_ROOT
 APP = APP_ROOT
@@ -29,7 +30,7 @@ class ClientCaptureProvider:
     the full-client intent: each worker capture derives its rectangle from that
     transaction's backend context. Neither binding method takes a frame.
     """
-    def __init__(self, native=None, backend=None, *, full_capture=None):
+    def __init__(self, native=None, backend=None, *, full_capture=None, stale_capture=None):
         # Same callback contract as client_region_capture: (hwnd) -> (BGR,
         # physical client bounds). The owner must exclude ALL its Qt surfaces
         # through its existing owner-thread lane and restore them before return
@@ -39,6 +40,9 @@ class ClientCaptureProvider:
         self._native = native if native is not None else NativeWindowAPI()
         self._backend = backend
         self._full_capture = full_capture
+        # Same owner exclusion contract, but never retry the stale window DC.
+        self._stale_capture = stale_capture
+        self._frozen_generation = None
         self._lock = threading.RLock()
         self._hwnd, self._region = 0, None
         self._full_client = False
@@ -47,6 +51,7 @@ class ClientCaptureProvider:
         self._generation = 0
         self._status, self._message = "disabled", "Client capture is disabled."
         self._last_capture_observation = None
+        self._map_open_trial = None
         self._capture_capability = dict(clientDc="not-probed",
             safeFallback="not-probed" if full_capture is not None else "not-configured",
             fallbackRequired=False)
@@ -142,6 +147,7 @@ class ClientCaptureProvider:
                 return False
             self._enabled = False
             self._generation += 1
+            self._map_open_trial = self._frozen_generation = None
             self._capture_capability.update(clientDc="not-probed", fallbackRequired=False)
             try:
                 if (not self._hwnd or (not self._full_client and self._region is None)
@@ -159,6 +165,7 @@ class ClientCaptureProvider:
         with self._lock:
             self._enabled = False
             self._generation += 1
+            self._map_open_trial = self._frozen_generation = None
             self._status, self._message = "disabled", "Client capture is disabled."
             self._capture_capability.update(clientDc="not-probed", fallbackRequired=False)
 
@@ -175,13 +182,37 @@ class ClientCaptureProvider:
     def capture(self, cancelled=None):
         return self._capture(cancelled, preflight_only=False)
 
-    def _capture(self, cancelled=None, *, preflight_only):
+    def capture_map_open_fallback(self, cancelled=None, *, expected=None):
+        """One ordinary, display-excluding capture trial for a suspected frozen DC."""
+        if not callable(self._stale_capture):
+            raise RuntimeError("game-client-dc-stale-safe-fallback-unavailable")
+        return self._capture(cancelled, preflight_only=False, map_open_trial=True, trial_scope=expected)
+
+    def confirm_map_open_fallback(self, frame, generation, cancelled, deadline_at):
+        """Promote only a still-current trial that the original observer accepted."""
+        if not self.is_current(frame.context, generation) or self._cancelled(cancelled):
+            return False
+        with self._lock:
+            if (self._generation != generation or self._map_open_trial is None
+                    or self._map_open_trial() is not frame or not time.perf_counter() < deadline_at):
+                return False
+            self._map_open_trial = None
+            self._frozen_generation = generation
+            self._capture_capability.update(clientDc="failed", fallbackRequired=True,
+                safeFallback="verified-for-capture")
+            return True
+
+    def _capture(self, cancelled=None, *, preflight_only, map_open_trial=False, trial_scope=None):
         with self._lock:
             if not self._enabled or self._closed:
                 raise CaptureUnavailable("Client capture requires explicit enable")
             hwnd, region, expected = self._hwnd, self._region, self._expected_context
             full_client = self._full_client
             generation = self._generation
+            if map_open_trial and not full_client:
+                raise CaptureUnavailable("Frozen frame trial requires full client capture")
+            if not preflight_only:
+                self._map_open_trial = None
         if self._cancelled(cancelled):
             raise CaptureUnavailable("Capture request cancelled")
         observation_started = time.perf_counter()
@@ -209,6 +240,8 @@ class ClientCaptureProvider:
             trace["phase"] = "client-context"
             from client_region_capture import capture_client_region, client_capture_context
             context = client_capture_context(hwnd, _backend=self._backend)
+            if trial_scope is not None and trial_scope != (context, generation):
+                raise CaptureUnavailable("Capture request was superseded or cancelled")
             trace.update(bounds=list(context.client_screen_bounds), clientSize=list(context.full_client_size), dpi=context.dpi)
             if full_client:
                 # Rectangle and metadata come from this same worker/backend
@@ -225,6 +258,7 @@ class ClientCaptureProvider:
                 return
             trace["phase"] = "acquisition"
             with self._lock:
+                frozen = map_open_trial or generation == self._frozen_generation
                 use_fallback = bool(
                     self._full_capture is not None
                     and self._capture_capability.get("fallbackRequired") is True
@@ -232,9 +266,11 @@ class ClientCaptureProvider:
                     and self._capture_capability.get("safeFallback") == "verified-for-capture"
                 )
             frame = capture_client_region(hwnd, region, expected_context=expected or context,
-                                          full_capture=self._full_capture, _backend=self._backend,
+                                          full_capture=self._stale_capture if frozen else self._full_capture,
+                                          _backend=self._backend,
                                           reject_blank_full_client=full_client,
-                                          prefer_fallback=use_fallback)
+                                          prefer_fallback=use_fallback or frozen,
+                                          frozen_dc=frozen)
             with self._lock:
                 if (generation != self._generation or not self._enabled or self._closed
                         or self._cancelled(cancelled)):
@@ -250,21 +286,26 @@ class ClientCaptureProvider:
                     durationMs=(time.perf_counter() - observation_started) * 1000)
                 self._status, self._message = "ready", "Client frame captured."
                 fallback = frame.acquisition == "full-frame-fallback-crop"
-                self._capture_capability.update(clientDc="failed" if fallback else "captured",
-                    fallbackRequired=fallback)
-                if fallback:
+                if map_open_trial and fallback:
+                    self._map_open_trial = weakref.ref(frame)
                     self._capture_capability["safeFallback"] = "verified-for-capture"
+                else:
+                    self._capture_capability.update(clientDc="failed" if fallback else "captured",
+                        fallbackRequired=fallback)
+                    if fallback:
+                        self._capture_capability["safeFallback"] = "verified-for-capture"
             return frame
         except Exception as error:
             if getattr(error, "code", None) == "capture-safe-fallback-unsupported":
-                capability = dict(error.capture_capability, clientDc="failed", fallbackRequired=True)
+                capability = dict(error.capture_capability, clientDc="captured" if map_open_trial else "failed",
+                    fallbackRequired=not map_open_trial)
                 # capture_client_region invokes fallback while handling the DC
                 # OSError. Keep that original exception chain, but expose only
                 # bounded codes in diagnostics (never its arbitrary message).
                 cause = error.__context__
                 trigger = dict(type=type(cause).__name__[:64],
-                    reason="game-client-dc-returned-blank-frame" if str(cause) ==
-                        "game-client-dc-returned-blank-frame" else "client-dc-native-error",
+                    reason=str(cause) if str(cause) in ("game-client-dc-returned-blank-frame",
+                        "game-client-dc-repeated-non-map-frame") else "client-dc-native-error",
                     **{key: value if type(value := getattr(cause, key, None)) is int else None
                        for key in ("errno", "winerror")})
                 error.capture_capability = capability

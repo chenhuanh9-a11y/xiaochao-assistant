@@ -151,6 +151,9 @@ def operation_problem(receipt, state):
         title, summary = '结构坐标不一致', '当前结构资源坐标未核对通过，请检查图包。'
     elif raw == 'initial-structure-author-unverified':
         title, summary = '显示图位置未核对通过', '显示图与结构的对应关系未验证，请检查当前路线资源。'
+    elif code == 'game-client-dc-stale-safe-fallback-unavailable':
+        title, phase, kind = '游戏画面可能已停住', 'capture', 'error'
+        summary = '连续采集到相同画面，暂时无法安全切换采集方式。请将游戏切换到有边框的窗口模式，保持窗口在前台，再打开地图。'
     elif code == 'capture-safe-fallback-unsupported':
         title, phase, kind = '当前系统不支持安全画面回退', 'capture', 'error'
         summary = ('本次游戏客户区采集失败，当前系统不支持安全的屏幕采集回退；'

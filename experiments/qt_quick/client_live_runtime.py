@@ -21,7 +21,7 @@ from client_paths import APP_ROOT, WORK_ROOT
 if str(APP_ROOT) not in sys.path:
     sys.path.insert(0, str(APP_ROOT))
 from alignment_core_v2 import AlignmentCoreV2
-from season_context import normalize_season, context_key, selected_profile
+from season_context import normalize_season, context_key, selected_profile, season_entry
 from client_engine import (EngineAdapter, clone_similarity_state, stage_similarity_rank, automatic_identity_candidates, registered_logical_family, ranked_entrance_kind, similarity_evidence_summary, initial_group_display_member, is_registered_identity_group,
                            INITIAL_IDENTITY_BUDGET_SECONDS)
 from floor_observation_policy import (MANUAL_FLOOR_HOLD_SECONDS,
@@ -53,7 +53,7 @@ class _Cancellation:
 
 class _PreparationHost:
     """Capture/observation callbacks for the original bounded preparation loop."""
-    def __init__(self, runtime, engine, obsolete, payload=None):
+    def __init__(self, runtime, engine, obsolete, payload=None, fallback_probe=None):
         from map_open_preparation import CAPTURE_READY_PROBE_SECONDS, CAPTURE_VISUAL_DEADLINE_SECONDS
         from client_preparation_diagnostics import PreparationDiagnostics
         self.CAPTURE_READY_PROBE_SECONDS = CAPTURE_READY_PROBE_SECONDS
@@ -63,10 +63,12 @@ class _PreparationHost:
         self.initial_context = None
         self.last_unresolved = None
         self.last_capture = None
+        self.last_stream_snapshot = None
         self.last_observation_diagnostic = None
         self.events = []
         self.diagnostics = PreparationDiagnostics(runtime, self.payload)
         self.stop_reason = None
+        self.fallback_probe = fallback_probe if fallback_probe is not None else {}
     def _log(self, event, **values):
         if event == 'map-ready-full-unavailable':
             # A failed newer capture cannot be presented as a size rejection.
@@ -86,6 +88,39 @@ class _PreparationHost:
             return {}
         return dict(row[2])
 
+    def _track_negative_dc_frame(self, captured, generation, frame, observation):
+        probe = self.fallback_probe
+        if probe.get("attempted"):
+            return
+        # Only the registered legacy and native observers provide the evidence
+        # used here. A missing/unknown observation is not a negative reading.
+        season = season_entry(getattr(self.runtime, "_season", None))
+        if (self.last_capture is None or getattr(captured, "acquisition", None) != "client-dc-roi"
+                or observation.get("detected") is not False or observation.get("mapOpen") is not False
+                or not season or season["resources"].get(self.engine.pack.mode) not in ("legacy-s0", "native-s1")
+                or not callable(getattr(self.runtime._capture, "capture_map_open_fallback", None))):
+            probe.clear()
+            return
+        # Reuse the exact immutable capture's existing digest. A separate view
+        # (including an injected backend with row padding) needs its own hash.
+        from entry_evidence_work import FrameSnapshot
+        source = getattr(captured, "frame_snapshot", None)
+        if self.last_stream_snapshot is not None and self.last_stream_snapshot[0] is captured:
+            source = self.last_stream_snapshot[1]
+        if type(source) is FrameSnapshot and source.pixels is frame:
+            signature = source.frame_key
+        else:
+            view = memoryview(frame)
+            signature = hashlib.sha256(view if view.c_contiguous else view.tobytes()).hexdigest()
+        now = time.perf_counter()
+        if (probe.get("signature") != signature or probe.get("context") != captured.context
+                or probe.get("generation") != generation):
+            probe.update(signature=signature, context=captured.context, generation=generation,
+                firstAt=now, pending=False)
+        elif not probe.get("pending") and now - probe["firstAt"] >= .15:
+            probe["pending"] = True
+            self.diagnostics.emit("observation-result", "client-dc-stale-suspected")
+
     def _map_ready_context(self):
         return self.runtime._epoch
     def _map_ready_current(self, token, context, cancelled):
@@ -104,7 +139,21 @@ class _PreparationHost:
         started = time.perf_counter()
         self.diagnostics.emit("capture-start", "capture-requested", captureGeneration=capture_generation)
         try:
-            captured = self.runtime._capture_frame(cancelled, attempt_id=self.payload.get("_diagnosticAttemptId"))
+            pending = self.fallback_probe.get("pending") and not self.fallback_probe.get("attempted")
+            if pending and (capture_generation != self.fallback_probe.get("generation")
+                    or not self.runtime._capture_is_current(self.fallback_probe.get("context"), capture_generation)):
+                self.fallback_probe.clear()
+                pending = False
+            trial = bool(pending and deadline_at - time.perf_counter() >= .30)
+            if trial:
+                self.initial_context = self.fallback_probe["context"]
+                self.last_unresolved = None
+                self.fallback_probe.update(pending=False, attempted=True)
+                self.diagnostics.emit("capture-start", "client-dc-stale-fallback-trial")
+                captured = self.runtime._capture_frame(cancelled, attempt_id=self.payload.get("_diagnosticAttemptId"),
+                    map_open_fallback=(self.initial_context, capture_generation))
+            else:
+                captured = self.runtime._capture_frame(cancelled, attempt_id=self.payload.get("_diagnosticAttemptId"))
             raw_frame = self.runtime._full_frame(captured)
             if self.runtime._candidate_streaming_requested() and self.runtime._s1_provisional_enabled():
                 from priority_admission import FrameSnapshot
@@ -115,6 +164,8 @@ class _PreparationHost:
             else:
                 frame = raw_frame
         except Exception as error:
+            if not self.fallback_probe.get("attempted"):
+                self.fallback_probe.clear()
             self.diagnostics.capture_errors += 1
             self.diagnostics.last_outcome = "capture-exception"
             self.diagnostics.emit("capture-result", "capture-exception", capture=capture_metadata(error=error),
@@ -125,6 +176,8 @@ class _PreparationHost:
         if self.initial_context is None:
             self.initial_context = captured.context
         if captured.context != self.initial_context or not self._map_ready_current(token, context, cancelled):
+            if not self.fallback_probe.get("attempted"):
+                self.fallback_probe.clear()
             self.diagnostics.last_outcome = "capture-context-changed" if captured.context != self.initial_context else "obsolete"
             self.diagnostics.emit("observation-result", self.diagnostics.last_outcome)
             return None, True
@@ -132,6 +185,8 @@ class _PreparationHost:
         try:
             observation, floor, floor_read = self.runtime._observe(self.engine, frame)
         except Exception as error:
+            if not self.fallback_probe.get("attempted"):
+                self.fallback_probe.clear()
             self.diagnostics.last_outcome = "observation-exception"
             self.diagnostics.emit("observation-result", "observation-exception", exception=exception_metadata(error),
                 elapsedMs=round((time.perf_counter()-observed_at)*1000, 3))
@@ -144,7 +199,7 @@ class _PreparationHost:
             self.last_capture = (captured, capture_generation)
         map_detected = observation.get("detected") is True
         self.last_unresolved = ((captured, observation, floor, capture_generation, floor_read)
-                                if map_detected and floor is None else None)
+                                if not trial and map_detected and floor is None else None)
         # The shared loop supplies the original cadence/deadline. Qt requires a
         # current explicit floor before ending preparation; it never converts a
         # remembered floor into fresh display evidence during the fade.
@@ -152,9 +207,23 @@ class _PreparationHost:
         ready = (observation.get("mapOpen") is True if self.runtime._is_package_season()
                  else verified_map_hotkey_frame(observation, floor_read))
         usable = ready and (floor is not None or s1_manual)
+        if trial:
+            # Never borrow a remembered/manual floor for a trial.
+            usable = usable and map_detected and floor is not None
         before_deadline = time.perf_counter() < deadline_at
         outcome = ("prepared-current-frame" if before_deadline else "ready-after-deadline") if usable else (
             "current-floor-unavailable" if map_detected and floor is None else "map-not-ready")
+        if trial:
+            if usable and before_deadline:
+                if (self.last_capture is None or not self._map_ready_current(token, context, cancelled)
+                        or not self.runtime._capture.confirm_map_open_fallback(
+                            captured, capture_generation, cancelled, deadline_at)):
+                    self.diagnostics.last_outcome = "obsolete"
+                    self.diagnostics.emit("observation-result", "obsolete")
+                    return None, True
+                self.diagnostics.emit("observation-result", "client-dc-stale-fallback-confirmed")
+        else:
+            self._track_negative_dc_frame(captured, capture_generation, frame, observation)
         self.diagnostics.last_outcome = outcome
         self.diagnostics.emit("observation-result", outcome,
             observation=self.diagnostics.observation(observation, floor, floor_read, ready),
@@ -4894,7 +4963,7 @@ class LiveRuntime:
                         self._capture_pending = False
                         self._capture_pending_owner = None
 
-    def _capture_frame(self, cancelled, *, attempt_id=None, preserve_candidate=False):
+    def _capture_frame(self, cancelled, *, attempt_id=None, preserve_candidate=False, map_open_fallback=False):
         _test_evidence("capture-start")
         # A new acquisition never renews the retained material's evidence.
         with self._lock:
@@ -4919,7 +4988,8 @@ class LiveRuntime:
         try:
             sample_generation = self._capture_generation()
             sample_scope = self._failure_capture_scope()
-            captured = self._capture.capture(cancelled)
+            captured = (self._capture.capture_map_open_fallback(cancelled, expected=map_open_fallback) if map_open_fallback
+                        else self._capture.capture(cancelled))
             _test_evidence("capture", captured, sample_generation, sample_scope, attempt_id)
             if self._failure_samples.enabled or self._failure_samples.automatic_enabled:
                 # Diagnostic validation cannot change the acquisition result or
@@ -5618,7 +5688,7 @@ class LiveRuntime:
             self._notify("map-recovery-ended", reason=reason, recoveryId=row["id"],
                 mapAttempt=dict(recoveryId=row["id"], openingId=row.get("openingId"), inputSequence=row.get("inputSequence")))
 
-    def _arm_map_open_recovery(self, cancelled, epoch, payload=None):
+    def _arm_map_open_recovery(self, cancelled, epoch, payload=None, fallback_probe=None):
         with self._lock:
             if self._cancelled(cancelled) or epoch != self._epoch:
                 return False
@@ -5631,7 +5701,8 @@ class LiveRuntime:
                 remaining=MAP_RECOVERY_PROBES, nextAt=now + MAP_RECOVERY_INTERVAL,
                 expiresAt=now + MAP_RECOVERY_SECONDS,
                 openingId=(payload or {}).get("_diagnosticOpeningId"),
-                inputSequence=(payload or {}).get("inputSequence"))
+                inputSequence=(payload or {}).get("inputSequence"),
+                fallbackProbe=fallback_probe if fallback_probe is not None else {})
             row = self._map_recovery
         self._notify("map-recovery-pending", reason="map-preparation-unconfirmed",
             recoveryId=row["id"],
@@ -5662,7 +5733,7 @@ class LiveRuntime:
         self._new_diagnostic_attempt(payload)
         payload["_diagnosticOpeningId"] = row.get("openingId")
         payload["inputSequence"] = row.get("inputSequence")
-        host = _PreparationHost(self, engine, obsolete, payload)
+        host = _PreparationHost(self, engine, obsolete, payload, row.get("fallbackProbe"))
         host.diagnostics.emit("begin", "map-open-recovery", recoveryId=row["id"])
         try:
             # Exactly one fresh probe; no second preparation loop or new input
@@ -6042,7 +6113,7 @@ class LiveRuntime:
                             self._observed_floor = self._floor = ""
                             self._s1_floor_source = "unknown"
                             self._floor_required = True
-                            if not self._arm_map_open_recovery(cancelled, epoch, payload):
+                            if not self._arm_map_open_recovery(cancelled, epoch, payload, preparation.fallback_probe):
                                 return self._receipt(action, payload, success=False, reason="cancelled-or-stale", stale=True)
                             if payload.get("bindingResume") is True and preparation.last_capture is not None:
                                 captured, capture_generation = preparation.last_capture
@@ -6298,7 +6369,7 @@ class LiveRuntime:
                         attempt_id=payload.get("_diagnosticAttemptId"), current=lambda: not obsolete(),
                         diagnostic=dict(self._failure_diagnostic(payload), preparationObservation=diagnostic))
                     preparation.diagnostics.finish("map-open-preparation-deadline")
-                    if not self._arm_map_open_recovery(cancelled, epoch, payload):
+                    if not self._arm_map_open_recovery(cancelled, epoch, payload, preparation.fallback_probe):
                         return self._receipt(action, payload, success=False, reason="cancelled-or-stale", stale=True)
                     if payload.get("bindingResume") is True and preparation.last_capture is not None:
                         captured, capture_generation = preparation.last_capture

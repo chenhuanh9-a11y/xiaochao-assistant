@@ -20,7 +20,7 @@ sys.path.insert(0, str(ROOT / "work" / "vendor"))
 
 import cv2
 import numpy as np
-from map_interface_observation import (BACKDROP, MAP_INTERFACE_MIN_ASPECT, MAP_INTERFACE_MIN_WIDTH, MAP_INTERFACE_NARROW_BACKDROP, MAP_INTERFACE_WIDE_ASPECT, MAP_REGIONS, backdrop_ratio, backdrop_texture, detect_map_interface, detect_selected_floor, map_interface_shape, neutral_ratio, region_pixels)
+from map_interface_observation import (client_frame_is_blank, BACKDROP, MAP_INTERFACE_MIN_ASPECT, MAP_INTERFACE_MIN_WIDTH, MAP_INTERFACE_NARROW_BACKDROP, MAP_INTERFACE_WIDE_ASPECT, MAP_REGIONS, backdrop_ratio, backdrop_texture, detect_map_interface, detect_selected_floor, map_interface_shape, neutral_ratio, region_pixels)
 from PIL import ImageGrab
 
 from client_space_geometry import (
@@ -394,17 +394,6 @@ def capture_client_gdi(hwnd: int) -> tuple[np.ndarray, tuple[int, int, int, int]
             gdi32.DeleteDC(memory_dc)
         if screen_dc:
             user32.ReleaseDC(None, screen_dc)
-
-
-def client_frame_is_blank(frame: np.ndarray) -> bool:
-    """Keep the all-BGR-sample blank test without NumPy's full float64 copy."""
-    mean, deviation = cv2.meanStdDev(frame.reshape(-1, 1))
-    mean, deviation = float(mean[0, 0]), float(deviation[0, 0])
-    # E[x*x]-E[x]**2 can round differently from NumPy at the strict boundary.
-    # Retain the original decision there, including its short-circuit behavior.
-    if abs(mean - 1.0) <= 1e-8 or abs(deviation - 1.0) <= 1e-8:
-        return bool(float(frame.mean()) < 1.0 or float(frame.std()) < 1.0)
-    return mean < 1.0 or deviation < 1.0
 
 
 def capture_client_window_dc(hwnd: int) -> tuple[np.ndarray, tuple[int, int, int, int]]:

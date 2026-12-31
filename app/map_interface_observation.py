@@ -212,3 +212,14 @@ def map_preparation_diagnostic(frame, observation, floor_read, *, mode):
         result.update(shapeReason=shape["reason"], aspectRatio=shape["aspectRatio"],
             floorControlSizeEligible=w >= 1000 and h >= 600)
     return result
+
+
+def client_frame_is_blank(frame: np.ndarray) -> bool:
+    """Keep the all-BGR-sample blank test without NumPy's full float64 copy."""
+    mean, deviation = cv2.meanStdDev(frame.reshape(-1, 1))
+    mean, deviation = float(mean[0, 0]), float(deviation[0, 0])
+    # E[x*x]-E[x]**2 can round differently from NumPy at the strict boundary.
+    # Retain the original decision there, including its short-circuit behavior.
+    if abs(mean - 1.0) <= 1e-8 or abs(deviation - 1.0) <= 1e-8:
+        return bool(float(frame.mean()) < 1.0 or float(frame.std()) < 1.0)
+    return mean < 1.0 or deviation < 1.0

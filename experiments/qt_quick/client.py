@@ -151,7 +151,8 @@ class QtClient:
         from client_capture_exclusion import QtCaptureExclusion
         self.capture_exclusion = QtCaptureExclusion(parent=app,
             is_closing=lambda: self._closed or bool(getattr(getattr(self, "coordinator", None), "closing", False)))
-        self.capture = ClientCaptureProvider(full_capture=self.capture_exclusion.full_capture)
+        self.capture = ClientCaptureProvider(full_capture=self.capture_exclusion.full_capture,
+            stale_capture=self.capture_exclusion.capture_after_freeze)
         self.input = NativeShortcutBackend()
         self.providers = build_imported_engine_factories(self.resource_resolver, self.paths)
         self.providers.set_custom_display(self.custom_display.layer, base_provider=self.custom_display.base_layer)
