@@ -29,7 +29,8 @@ from pathlib import Path
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
-OUTPUT = ROOT / "app" / "s1_map_landmarks.json"
+# Keep the shipped 2.105 bindings for users with the previous structure pack.
+OUTPUT = ROOT / "app" / "s1_map_landmarks_current.json"
 SCHEMA = "xingtu-s1-map-landmarks-v1"
 ANDROID_SCHEMA = "identityv-custom-map-landmarks-v1"
 FLOOR_IDS = {"b1": "-1", "b2": "-2", "b3": "-3"}
