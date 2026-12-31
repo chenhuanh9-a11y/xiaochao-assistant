@@ -161,16 +161,23 @@ class AndroidNativePlanner:
 
     def native_segments(self, lines, index=0):
         output = []
+        # The display transform can stretch axes differently on each floor.
+        # Measure before projecting, using the same fixed span as the editor.
+        edge = max(max(nav["width"], nav["height"]) for nav in self.android.raw.values())
         for line in lines:
-            current, run = None, []
+            current, run, previous, pixels = None, [], None, 0.0
             for fid, cell in line["cells"] + [(None, None)]:
                 if fid != current:
                     if run:
                         output.append(dict(floor=current, color=line["color"], width=line["width"],
-                                           points=run, end=line["end"] + index))
-                    current, run = fid, []
+                                           points=run, end=line["end"] + index,
+                                           sourcePixels=pixels, sourceLongEdge=edge))
+                    current, run, previous, pixels = fid, [], None, 0.0
                 if fid is not None:
                     xy = self.android.floors[fid].points[cell]
+                    if previous is not None:
+                        pixels += math.dist(previous, xy)
+                    previous = xy
                     run.append(self.transform(self.matrix[fid], *xy))
         return output
 

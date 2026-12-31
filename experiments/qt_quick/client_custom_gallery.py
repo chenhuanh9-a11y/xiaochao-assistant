@@ -307,6 +307,8 @@ class CustomGalleryService(QObject):
             if planned is None and not err:
                 try:
                     planned = graph.plan(pts) if len(pts) >= 2 else []
+                    if len(pts) >= 2:
+                        err = getattr(graph, "plan_warning", "")
                     if ink:
                         planned = fourth.display_segments(self.library, mid, ink) + planned
                 except RouteError as error:

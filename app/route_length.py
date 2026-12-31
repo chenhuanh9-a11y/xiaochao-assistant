@@ -74,6 +74,11 @@ def pixels_to_units(
     return px * scale / span
 
 
+def _rounded(value: float, scale: int = 1000) -> float:
+    """Match the positive Math.round values used by the Android editor."""
+    return math.floor(value * scale + 0.5) / scale
+
+
 def format_route_length(units: float, *, unit_label: str = UNIT_LABEL) -> str:
     """Format relative route length for UI display ('0 格' or '42.6 格')."""
     try:
@@ -82,7 +87,7 @@ def format_route_length(units: float, *, unit_label: str = UNIT_LABEL) -> str:
         return f"0 {unit_label}"
     if not math.isfinite(value) or value <= _ZERO_EPS:
         return f"0 {unit_label}"
-    rounded = round(value, 1)
+    rounded = _rounded(value, 10)
     if rounded <= 0.0:
         rounded = 0.1
     return f"{rounded:.1f} {unit_label}"
@@ -91,7 +96,7 @@ def format_route_length(units: float, *, unit_label: str = UNIT_LABEL) -> str:
 def _compact_number(units: float) -> str:
     if not math.isfinite(units) or units <= _ZERO_EPS:
         return "0"
-    rounded = round(float(units), 1)
+    rounded = _rounded(float(units), 10)
     if rounded <= 0.0:
         rounded = 0.1
     return f"{rounded:.1f}"
@@ -323,8 +328,28 @@ def summarize_route_length(
     segment_by_end: dict[int, tuple[Mapping, dict[str, float]]] = {}
     segment_rows: list[dict] = []
 
-    for seg in segments or ():
-        per_floor = segment_floor_pixels(graph, seg)
+    # Only a fully bound route has a single source coordinate system.
+    # Native-only spans, including independent B4 ink, keep the native scale
+    # for the entire route. Never sum pixels from two different canvases.
+    spans = segments or ()
+    source_edge = spans[0].get("sourceLongEdge") if spans else None
+    use_source = bool(source_edge) and all(
+        seg.get("sourceLongEdge") == source_edge and "sourcePixels" in seg for seg in spans
+    )
+    if use_source:
+        reference_long_edge = source_edge
+
+    # A leg can leave and come back to the same floor. Even a landing
+    # consisting of a single cell is evidence of a floor transition.
+    visits: dict[int, set[str]] = {}
+    for seg in spans:
+        end = seg.get("end")
+        if isinstance(end, int) and end >= 0 and "floor" in seg:
+            visits.setdefault(end, set()).add(str(seg["floor"]))
+
+    for seg in spans:
+        per_floor = ({str(seg["floor"]): seg["sourcePixels"]} if use_source
+                     else segment_floor_pixels(graph, seg))
         for fid, dist in per_floor.items():
             if fid not in floor_px:
                 ordered_floors.append(fid)
@@ -344,7 +369,7 @@ def summarize_route_length(
         seg_units = pixels_to_units(seg_px, reference_long_edge, units_per_long_edge=units_per_long_edge)
         prev_pt = points[start_idx] if isinstance(start_idx, int) and 0 <= start_idx < len(points) else None
         curr_pt = points[end_idx] if isinstance(end_idx, int) and 0 <= end_idx < len(points) else None
-        cross_floor = _segment_is_cross_floor(seg, prev_pt, curr_pt)
+        cross_floor = len(visits.get(end_idx, ())) > 1 or _segment_is_cross_floor(seg, prev_pt, curr_pt)
         seg_floor_rows = []
         for fid in ordered_floors:
             fpx = per_floor.get(fid, 0.0)
@@ -353,7 +378,7 @@ def summarize_route_length(
                 seg_floor_rows.append(dict(
                     id=fid,
                     name=labels.get(fid, f"{fid}层"),
-                    units=round(fu, 1) if fu > _ZERO_EPS else 0.0,
+                    units=_rounded(fu) if fu > _ZERO_EPS else 0.0,
                     text=format_route_length(fu),
                 ))
         segment_rows.append(dict(
@@ -361,8 +386,8 @@ def summarize_route_length(
             end=int(end_idx) if isinstance(end_idx, int) else -1,
             fromNumber=(int(start_idx) + 1) if isinstance(start_idx, int) else 0,
             toNumber=(int(end_idx) + 1) if isinstance(end_idx, int) else 0,
-            pixels=round(seg_px, 2),
-            units=round(seg_units, 1) if seg_units > _ZERO_EPS else 0.0,
+            pixels=_rounded(seg_px, 100),
+            units=_rounded(seg_units) if seg_units > _ZERO_EPS else 0.0,
             text=format_route_length(seg_units),
             crossFloor=cross_floor,
             floors=seg_floor_rows,
@@ -392,7 +417,7 @@ def summarize_route_length(
             seg, per_floor = found
             seg_px = sum(per_floor.values())
             seg_units = pixels_to_units(seg_px, reference_long_edge, units_per_long_edge=units_per_long_edge)
-            cross_floor = _segment_is_cross_floor(seg, prev_pt, pt)
+            cross_floor = len(visits.get(idx, ())) > 1 or _segment_is_cross_floor(seg, prev_pt, pt)
             seg_floor_rows = []
             for fid in ordered_floors:
                 fpx = per_floor.get(fid, 0.0)
@@ -401,7 +426,7 @@ def summarize_route_length(
                     seg_floor_rows.append(dict(
                         id=fid,
                         name=labels.get(fid, f"{fid}层"),
-                        units=round(fu, 1) if fu > _ZERO_EPS else 0.0,
+                        units=_rounded(fu) if fu > _ZERO_EPS else 0.0,
                         text=format_route_length(fu),
                     ))
             point_segments.append(dict(
@@ -411,7 +436,7 @@ def summarize_route_length(
                 end=idx,
                 fromNumber=idx,
                 toNumber=idx + 1,
-                units=round(seg_units, 1) if seg_units > _ZERO_EPS else 0.0,
+                units=_rounded(seg_units) if seg_units > _ZERO_EPS else 0.0,
                 text=format_route_length(seg_units),
                 crossFloor=cross_floor,
                 floors=seg_floor_rows,
@@ -444,8 +469,8 @@ def summarize_route_length(
         row = dict(
             id=fid,
             name=labels.get(fid, f"{fid}层"),
-            pixels=round(px, 2),
-            units=round(u, 1) if has_len else 0.0,
+            pixels=_rounded(px, 100),
+            units=_rounded(u) if has_len else 0.0,
             text=format_route_length(u),
             hasLength=has_len,
         )
@@ -475,8 +500,8 @@ def summarize_route_length(
         referenceLongEdge=float(reference_long_edge),
         unitDescription=UNIT_SHORT_DESCRIPTION,
         unitDetailDescription=UNIT_DESCRIPTION,
-        totalPixels=round(total_px, 2),
-        totalUnits=round(total_units, 1) if total_units > _ZERO_EPS else 0.0,
+        totalPixels=_rounded(total_px, 100),
+        totalUnits=_rounded(total_units) if total_units > _ZERO_EPS else 0.0,
         totalText=total_text,
         floors=floor_rows,
         activeFloorCount=active_count,
