@@ -26,10 +26,20 @@ Flow {
         return "目标楼层 " + label
     }
     AppButton {
-        objectName: "homeSelectMap"; text: "选择地图"
-        visible: actions.manualActions
-        enabled: actions.available("reselect_map")
-        onClicked: clientCoordinator.requestManualMapSelection()
+        objectName: "homeSelectMap"
+        // Manual alignment is a separate session in package seasons. Keep
+        // this same button when the worker finishes preparing the catalog.
+        readonly property bool prepare: !actions.manualActions && !!session.snapshot.commands
+            && !!session.snapshot.commands.prepare_manual_alignment
+            && session.snapshot.commands.prepare_manual_alignment.available
+        visible: actions.manualActions || prepare
+        text: prepare ? "准备手动贴合" : "选择地图"
+        enabled: !session.snapshot.contextPending
+            && actions.available(prepare ? "prepare_manual_alignment" : "reselect_map")
+        onClicked: {
+            if (prepare) session.dispatch("prepare_manual_alignment")
+            else if (actions.manualActions) clientCoordinator.requestManualMapSelection()
+        }
     }
     AppButton {
         id: moreButton

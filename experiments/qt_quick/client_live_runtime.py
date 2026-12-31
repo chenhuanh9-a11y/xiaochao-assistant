@@ -551,8 +551,9 @@ class _AlignmentHost:
         # Primary already tried the normal resource and fast paths for this
         # map/floor. Only a non-indexed, unprepared scan can prove that a
         # secondary component with no proposal chains cannot seed a pose.
-        s1_scan = _scan_observation is not None and getattr(self.engine, "qt_season", None) == "s1"
-        no_other_seeds = (s1_scan and initial_reason == "initial-structure-supported-chains-insufficient"
+        s1 = getattr(self.engine, "qt_season", None) == "s1"
+        no_other_seeds = (s1 and _scan_observation is not None
+            and initial_reason == "initial-structure-supported-chains-insufficient"
             and entry_candidate is None and not self.pose_priors
             and not self.settings.get("poseIndexCandidatesEnabled", self.settings.get("difficultGridEnabled", False))
             and getattr(getattr(self.engine, "qt_fast_structure_source", None), "entries", None) == {})
@@ -563,7 +564,7 @@ class _AlignmentHost:
                 diagnostics.append(dict(bounds=list(island[1]), area=island[2]["area"],
                                         success=False, reason=initial_reason))
                 continue
-            if s1_scan and _is_left_hud_gear(frame, island):
+            if s1 and _is_left_hud_gear(frame, island):
                 continue
             context = (_scan_observation[0](island) if _scan_observation is not None else
                        current_geometry(frame, observation_bounds=observation_bounds, visible_override=island))
@@ -3633,16 +3634,15 @@ class LiveRuntime:
                     return self._receipt(action, payload, success=False, reason="invalid-manual-map")
                 self._candidate_edit = True
                 self._gate.select(manual_map_id)
-                if not self._floor and not (self._manual_alignment and self._s1_floor_observer_available()):
-                    self._floor = str(self._manual_floor
-                                      or getattr(pack, "default_entry_floor", "1"))
-                    self._floor_required = False
             if not self._active:
                 return self._receipt(action, payload, success=False, reason="start-round-before-confirming-map")
             if self._map_id and not self._candidate_edit:
                 return self._receipt(action, payload, success=False, reason="identity-locked")
-            if ((not self._floor and not (self._manual_alignment and self._s1_floor_observer_available()))
-                    or not self._gate.confirm()):
+            needs_floor = not self._floor and not (self._manual_alignment and self._s1_floor_observer_available())
+            if needs_floor and manual_map_id is not None:
+                self._floor = str(self._manual_floor or getattr(pack, "default_entry_floor", "1"))
+                self._floor_required = False
+            if (needs_floor and not self._floor) or not self._gate.confirm():
                 return self._receipt(action, payload, success=False, reason="candidate-or-floor-missing")
             selected = self._gate.confirmed_id
             self.invalidate("manual-identity-confirmed")
@@ -6131,10 +6131,20 @@ class LiveRuntime:
                 expected_epoch = self._epoch
             if expected_epoch != self._epoch or self._cancelled(cancelled):
                 return self._receipt(action, payload, success=False, reason="cancelled-or-stale", stale=True)
-            observed_floor = self._s1_floor_observer_available()
-        if observed_floor:
-            return self._capture_s1_observed_floor(action, payload, cancelled, expected_epoch=expected_epoch)
-        return self._capture_operator_alignment(action, payload, cancelled, expected_epoch=expected_epoch)
+            engine = self._engine
+        # The manual floor observer checks its contract on every cancellation
+        # probe. Share the automatic path's read proof for this request only.
+        # _solve_observation still verifies consumed resources before display.
+        make_scope = getattr(engine, "qt_resource_read_scope", None)
+        scope = make_scope(cancelled=cancelled) if callable(make_scope) else nullcontext()
+        with self._work, scope:
+            with self._lock:
+                if expected_epoch != self._epoch or self._engine is not engine or self._cancelled(cancelled):
+                    return self._receipt(action, payload, success=False, reason="cancelled-or-stale", stale=True)
+                observed_floor = self._s1_floor_observer_available(engine)
+            if observed_floor:
+                return self._capture_s1_observed_floor(action, payload, cancelled, expected_epoch=expected_epoch)
+            return self._capture_operator_alignment(action, payload, cancelled, expected_epoch=expected_epoch)
 
     def _capture_s1_observed_floor(self, action, payload, cancelled, *, expected_epoch=None):
         """Manual identity plus a fresh, independent floor observation.

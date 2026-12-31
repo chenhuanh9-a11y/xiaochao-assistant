@@ -130,3 +130,29 @@ def test_partial_plan_keeps_its_order_without_admitting_another_map(monkeypatch,
     assert result["unscannedMapIds"] == ["a", "c"] and result["status"] == "subset-unresolved"
     assert result["expectedMapIds"] == result["unknownMapIds"] == list(ids)
     assert not result["identityHardGatePassed"] and not StructureCandidateScanner.rank_rows(result, pack)
+
+
+@pytest.mark.parametrize("season,gear,expected", [("s1", True, 1), ("s1", False, 2), ("s0", True, 2)])
+def test_manual_and_streaming_check_the_same_s1_hud_icon(monkeypatch, season, gear, expected):
+    frame = np.zeros((100, 180, 3), np.uint8)
+    engine = NS(pack=None, qt_adapters=None, qt_season=season,
+                qt_shared_provider=lambda *a: NS(clean_mask=frame[:, :, 0]))
+    primary = dict(observationBounds=(0, 0, 50, 50))
+    island = (None, (70, 0, 120, 50), dict(area=1200))
+    secondary = dict(observationBounds=island[1])
+    monkeypatch.setattr("client_live_runtime._is_left_hud_gear", lambda f, i: gear)
+    monkeypatch.setattr(nightmare_candidate, "visible_map_components", lambda *a, **k: [island])
+    monkeypatch.setattr(sms, "current_geometry", lambda f, **k: secondary if k.get("visible_override") else primary)
+    monkeypatch.setattr(sms, "observed_corner_chains", lambda *a: [])
+    monkeypatch.setattr(sms, "marker_occluded_corner_proposals", lambda *a: [])
+    for streamed in (False, True):
+        host = _AlignmentHost(engine)
+        calls = []
+        def fit(*args, **kwargs):
+            calls.append(kwargs.get("_context"))
+            return dict(success=False, reason="manual-current-geometry-unavailable")
+        host._fit_observation = fit
+        scan = (lambda i=None: primary if i is None else secondary, lambda: [island])
+        result = host._fit_owned(frame, "m", "-2", None, observation_bounds=(0, 0, 180, 100),
+                                 _scan_observation=scan if streamed else None)
+        assert not result["success"] and len(calls) == expected

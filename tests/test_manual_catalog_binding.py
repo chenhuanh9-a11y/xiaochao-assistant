@@ -155,3 +155,54 @@ def test_known_numbers_do_not_renumber_holes_or_change_other_scenarios():
     assert format_map_display_name("107019", "未来地图", season="s2") == "未来地图"
     assert format_map_display_name("106010", season="s1", mode="nightmare") == "106010"
     assert format_map_display_name("nightmare-layout-104028") == "圣诞树 · 104028"
+
+
+@pytest.mark.parametrize("outcome", ["ok", "operator", "cancel", "other-round", "other-engine", "failure"])
+def test_manual_capture_reuses_only_the_current_operation(outcome, monkeypatch):
+    from contextlib import contextmanager
+    runtime = runtime_for("s1", "nightmare", ["107033"])
+    original = runtime._engine
+    cancel = threading.Event()
+    calls = []
+
+    @contextmanager
+    def read_scope(cancelled):
+        assert cancelled is cancel
+        calls.append("enter")
+        if outcome == "cancel":
+            cancel.set()
+        if outcome == "other-round":
+            runtime._epoch += 1
+        if outcome == "other-engine":
+            runtime._engine = engine("nightmare", ["107033"])
+        try:
+            yield
+        finally:
+            calls.append("exit")
+
+    def observe(current):
+        assert current is original and calls == ["enter"]
+        calls.append("contract")
+        return outcome != "operator"
+
+    def capture(*args, **kwargs):
+        assert calls == ["enter", "contract"]
+        calls.append("capture")
+        if outcome == "failure":
+            raise ValueError("unavailable")
+        return dict(success=True)
+
+    original.qt_resource_read_scope = read_scope
+    monkeypatch.setattr(runtime, "_s1_floor_observer_available", observe)
+    path = "_capture_operator_alignment" if outcome == "operator" else "_capture_s1_observed_floor"
+    monkeypatch.setattr(runtime, path, capture)
+    if outcome == "failure":
+        with pytest.raises(ValueError, match="unavailable"):
+            runtime._capture_manual_alignment("fit_manual_frame", {}, cancel)
+    else:
+        result = runtime._capture_manual_alignment("fit_manual_frame", {}, cancel)
+        if outcome not in ("ok", "operator"):
+            assert result["stale"] and not result["success"] and calls == ["enter", "exit"]
+            return
+        assert result["success"]
+    assert calls == ["enter", "contract", "capture", "exit"]
