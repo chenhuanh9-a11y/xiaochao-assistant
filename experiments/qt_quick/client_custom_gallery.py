@@ -1108,20 +1108,9 @@ class CustomGalleryService(QObject):
             if not path.is_file() or path.stat().st_size > 64 * 1024 * 1024:
                 raise ValueError("请选择不超过 64 MiB 的图集文件")
             if path.suffix.lower() in (".xingtu-gallery", ".zip"):
-                import io, zipfile
                 import route_plaza
-                archive = path.read_bytes()
-                with zipfile.ZipFile(io.BytesIO(archive)) as bundle:
-                    member = bundle.getinfo("map-gallery.json")
-                    if member.file_size > route_plaza.MAX_MANIFEST_BYTES:
-                        raise ValueError("路线清单过大")
-                    header = json.loads(bundle.read(member).decode("utf-8-sig"))
                 scope = SCOPES[self._scope_id]
-                if (header.get("scenario", "lady-of-misfortune"), header.get("mode")) != (scope.scenario, scope.mode):
-                    raise ValueError("请先选择路线包对应的场景与难度")
-                manifest = route_plaza.read_manifest(archive,
-                    dict(mode=scope.mode, package_id=header.get("packageId"), revision=header.get("revision"), manifest_bytes=member.file_size),
-                    dict(work_id=header.get("workId"), scenario=scope.scenario))
+                manifest = route_plaza.read_local_manifest(path.read_bytes(), scope)
                 maps, report = route_plaza.convert_manifest(self.library, manifest)
                 if (not maps or report["droppedPoints"] or report.get("versionMismatchMaps")
                         or report["missingMaps"] != report.get("retiredMaps", 0)):

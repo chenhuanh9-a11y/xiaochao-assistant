@@ -25,6 +25,7 @@ import re
 from urllib import error, request
 from urllib.parse import urlencode, urljoin, urlsplit
 import zipfile
+import zlib
 
 import numpy as np
 
@@ -257,7 +258,8 @@ def fetch_archive(url: str, expected_bytes: int, expected_sha256: str) -> bytes:
     return data
 
 
-def read_manifest(archive: bytes, package: dict, version: dict) -> dict:
+def _archive_manifest(archive: bytes, package: dict) -> dict:
+    """Decode the same single, bounded manifest for files and granted downloads."""
     try:
         with zipfile.ZipFile(io.BytesIO(archive)) as bundle:
             members = bundle.infolist()
@@ -267,16 +269,36 @@ def read_manifest(archive: bytes, package: dict, version: dict) -> dict:
             if size > MAX_MANIFEST_BYTES or size != package.get("manifest_bytes", size):
                 raise AccountError("路线包内容大小不符")
             raw = bundle.read(MANIFEST_NAME)
-    except zipfile.BadZipFile:
-        raise AccountError("路线包已损坏") from None
+    except (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError, OSError):
+        raise AccountError("路线包已损坏或格式不受支持，请重新下载") from None
     try:
         manifest = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
         raise AccountError("路线包内容无法识别") from None
+    if not isinstance(manifest, dict):
+        raise AccountError("路线包内容不符合格式")
+    return manifest
+
+
+def read_local_manifest(archive: bytes, scope) -> dict:
+    """A local file has no download grant. Check the selected context independently."""
+    manifest = _archive_manifest(archive, {})
+    if (manifest.get("scenario", "lady-of-misfortune"), manifest.get("mode")) != (scope.scenario, scope.mode):
+        raise AccountError("请先选择路线包对应的场景与难度")
+    package = dict(package_id=manifest.get("packageId"), revision=manifest.get("revision"))
+    return _verify_manifest(manifest, scope, package, manifest.get("workId"))
+
+
+def read_manifest(archive: bytes, package: dict, version: dict) -> dict:
+    manifest = _archive_manifest(archive, package)
     scope = scope_for(version.get("scenario", "lady-of-misfortune"), package.get("mode", "nightmare"))
+    return _verify_manifest(manifest, scope, package, version.get("work_id"))
+
+
+def _verify_manifest(manifest, scope, package, work_id):
     expected = dict(schemaVersion=scope.schema_version, contentKind=CONTENT_KIND, mode=scope.mode,
-                    packageId=package.get("package_id"), revision=package.get("revision"), workId=version.get("work_id"))
-    if not isinstance(manifest, dict) or any(manifest.get(key) != value for key, value in expected.items()):
+                    packageId=package.get("package_id"), revision=package.get("revision"), workId=work_id)
+    if any(manifest.get(key) != value for key, value in expected.items()):
         raise AccountError("路线包与广场记录不一致")
     if scope.schema_version == 4 and (manifest.get("routeCatalogId"), manifest.get("scenario")) != (scope.id, scope.scenario):
         raise AccountError("路线包场景与下载授权不一致")

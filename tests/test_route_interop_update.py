@@ -78,3 +78,25 @@ def test_initial_download_with_partial_coverage_remains_available(tmp_path, monk
     monkeypatch.setattr(plaza, "prepare_install", lambda *args: ("首版", {"valid": route(30)}, info, report))
     gid, result = plaza.install(None, None, store, None)
     assert store.readonly(gid) and result["missingMaps"] == 1
+
+
+def test_file_import_uses_same_manifest_checks_without_a_grant():
+    raw, package, version = manifest()
+    scope = plaza.scope_for("lady-of-misfortune", "nightmare")
+    assert plaza.read_local_manifest(raw, scope) == plaza.read_manifest(raw, package, version)
+    with pytest.raises(AccountError, match="场景与难度"):
+        plaza.read_local_manifest(raw, plaza.scope_for("phosphorescence", "nightmare"))
+
+
+@pytest.mark.parametrize("raw, message", [(b"truncated", "已损坏"), (None, "不符合格式"),
+                                          (b"[]", "不符合格式"), (b"{", "无法识别")])
+def test_file_import_reports_a_bad_or_partial_file_in_the_ui_language(raw, message):
+    if raw == b"truncated":
+        data = raw
+    else:
+        blob = io.BytesIO()
+        with zipfile.ZipFile(blob, "w") as z:
+            z.writestr("other.json" if raw is None else plaza.MANIFEST_NAME, raw or b"{}")
+        data = blob.getvalue()
+    with pytest.raises(AccountError, match=message):
+        plaza.read_local_manifest(data, plaza.scope_for("lady-of-misfortune", "nightmare"))
