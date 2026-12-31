@@ -414,6 +414,18 @@ class Submission:
         def api(method, path, body=None):
             check_cancelled(cancelled)
             return account.authorized(method, path, body)
+        check_cancelled(cancelled)
+        # Local file exchange also accepts PC-only x/y plans. Community
+        # catalogs require an Android template and lossless grid cells.
+        if self.scope_id in ("legacy-nightmare", "classic-hard", "season-s1-hard", "season-s1-nightmare"):
+            for entry in self.maps or ():
+                plan = entry["routePlan"]
+                if (plan.get("version") != 2 or plan.get("navigationVersion") != 1
+                        or not isinstance(plan.get("segments"), list)
+                        or not isinstance(plan.get("points"), list)
+                        or any(type(p.get("cell")) is not int for p in plan["points"])):
+                    name = entry.get("displayName") or entry.get("mapEntryId", "")
+                    raise AccountError(f"「{name}」含有无法对应安卓地图的路线，未投稿。请保留原图库，更新地图资源或在副本中重新选点")
         progress("正在读取投稿草稿")
         if self.draft is None:
             if self.creation_unknown:

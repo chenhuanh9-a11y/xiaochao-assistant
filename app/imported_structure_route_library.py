@@ -1145,13 +1145,13 @@ class ImportedStructureRouteLibrary:
         for mid, row in (gallery.get("maps") or {}).items():
             if cancelled():
                 raise RouteError("已停止投稿")
-            # Check saved B4 content before the legacy unavailable-map skip.
-            # A missing plane must stop this package, even when other maps are valid.
             if fourth.has_fourth(row):
                 maps.append(fourth.package_entry(self, mid, row))
                 continue
-            if not self.has(mid) or not row.get("points"):
+            if not row.get("points"):
                 continue
+            if not self.has(mid):
+                raise RouteError(f"地图 {str(mid)[:48]} 未安装或已退役，无法完整打包。请导出 JSON 保留原路线")
             plan = self.graph(mid).document(row["points"])
             maps.append(dict(
                 mapEntryId=mid,
