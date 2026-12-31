@@ -482,7 +482,7 @@ class ImportedResourceService(QObject):
                                                  if view.component['type'] == 'display')
             try:
                 summary = save_archive(path, self.resolver.root, expected_archive_sha256=sha, cancelled=cancelled,
-                                       validate_components=validate_components,
+                                       validate_components=validate_components, repair_missing_base_manifest=True,
                                        expected_package_id=expected['packageId'] if expected is not None else None,
                                        expected_archive_bytes=expected['bytes'] if expected is not None else None)
             except Exception as err:
@@ -678,7 +678,6 @@ class ImportedResourceService(QObject):
             (removed if choice.display_ref is None else updates).append(
                 row.old_ref if choice.display_ref is None else choice.display_ref)
         updates, removed = tuple(updates), tuple(removed)
-        cleanup_old = self._automatic_import == 'base'
         def activate(cancelled):
             if hasattr(plan, 'contexts'):
                 from client_imported_activation import activate_contexts
@@ -686,14 +685,12 @@ class ImportedResourceService(QObject):
                 return activate_contexts(self.resolver, self.paths, contexts,
                     display_refs=updates, remove_display_refs=removed,
                     expected_catalog_stamp=plan.catalog_stamp, cancelled=cancelled,
-                    qualifications=self._semantic_qualifications,
-                    cleanup_superseded_bases=cleanup_old)
+                    qualifications=self._semantic_qualifications)
             from client_imported_activation import activate_context
             outcome = activate_context(self.resolver, self.paths, plan.base_ref, plan.controls_ref,
                 season=plan.season, mode=plan.mode, display_refs=updates, remove_display_refs=removed,
                 expected_catalog_stamp=plan.catalog_stamp, cancelled=cancelled,
-                qualifications=self._semantic_qualifications,
-                cleanup_superseded_bases=cleanup_old)
+                qualifications=self._semantic_qualifications)
             return dict(outcome, context=f'{plan.season}:{plan.mode}')
         accepted = self._activate(activate, 'base')
         if accepted:

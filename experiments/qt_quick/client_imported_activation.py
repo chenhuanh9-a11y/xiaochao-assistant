@@ -8,8 +8,6 @@ transaction.
 from contextlib import ExitStack
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-import json
-import os
 from pathlib import Path
 from threading import Event
 import uuid
@@ -321,79 +319,8 @@ def _snapshot_for_root(resolver, root):
     return snapshot
 
 
-def _cleanup_superseded_base_packages(root, snapshot, document, context_keys):
-    import shutil
-    active_pkgs = set()
-    for row in (document.get('contexts') or {}).values():
-        for ref in (row or {}).values():
-            if isinstance(ref, dict) and ref.get('packageId') and ref.get('resourceVersion'):
-                active_pkgs.add((ref['packageId'], ref['resourceVersion']))
-    for ref in (document.get('displays') or ()):
-        if isinstance(ref, dict) and ref.get('packageId') and ref.get('resourceVersion'):
-            active_pkgs.add((ref['packageId'], ref['resourceVersion']))
-    candidates = set()
-    for context_key in context_keys:
-        prev = (snapshot.contexts.get(context_key) or {}).get('recognitionBase')
-        if prev is not None:
-            pair = (prev.package_id, prev.resource_version)
-            if pair not in active_pkgs:
-                candidates.add(pair)
-    removed = []
-    for pkg_id, version in sorted(candidates):
-        target = root / 'packages' / pkg_id / version
-        try:
-            if not target.is_dir() or target.is_symlink():
-                continue
-            manifest_path = target / 'manifest.json'
-            owned_files = []
-            if manifest_path.is_file() and not manifest_path.is_symlink():
-                try:
-                    doc = json.loads(manifest_path.read_text(encoding='utf-8'))
-                    for comp in doc.get('components') or ():
-                        if not isinstance(comp, dict):
-                            continue
-                        for item in comp.get('files') or ():
-                            rel = item.get('path') if isinstance(item, dict) else None
-                            if isinstance(rel, str) and rel and not Path(rel).is_absolute():
-                                owned_files.append(rel)
-                except (OSError, ValueError, TypeError):
-                    continue
-            else:
-                continue
-            target_resolved = target.resolve()
-            for rel in owned_files:
-                fpath = target / rel
-                try:
-                    if fpath.is_symlink():
-                        continue
-                    if fpath.is_file() and fpath.resolve().is_relative_to(target_resolved):
-                        fpath.unlink()
-                except OSError:
-                    pass
-            try:
-                manifest_path.unlink()
-            except OSError:
-                pass
-            # Remove only empty directories bottom-up; preserve any user-added files.
-            for dirpath, _, _ in os.walk(target, topdown=False):
-                dp = Path(dirpath)
-                try:
-                    if dp.is_dir() and not dp.is_symlink() and not any(dp.iterdir()):
-                        dp.rmdir()
-                except OSError:
-                    pass
-            removed.append(f'{pkg_id}/{version}')
-            parent = target.parent
-            if parent.is_dir() and not any(parent.iterdir()):
-                parent.rmdir()
-        except OSError:
-            pass
-    return removed
-
-
 def _activate_contexts_locked(root, snapshot, paths, resolver, contexts, *, display_refs,
-                              cancelled, remove_display_refs=(), qualifications=None,
-                              cleanup_superseded_bases=False):
+                              cancelled, remove_display_refs=(), qualifications=None):
     proposals = contexts
     def operation_current():
         files._check_cancelled(cancelled)
@@ -427,16 +354,14 @@ def _activate_contexts_locked(root, snapshot, paths, resolver, contexts, *, disp
     result = publication.activate_catalog_locked(root, document, expected_catalog_stamp=expected_stamp,
         validate=validate, cancelled=cancelled)
     validate.committed()
-    removed_bases = (
-        _cleanup_superseded_base_packages(root, snapshot, document, context_keys)
-        if cleanup_superseded_bases else []
-    )
-    return dict(result, contexts=list(context_keys), removedSupersededBases=removed_bases)
+    # Activation owns the catalog only. Superseded files remain usable until
+    # the player explicitly removes them through the journaled removal service.
+    return dict(result, contexts=list(context_keys), removedSupersededBases=[])
 
 
 def _activate_locked(root, snapshot, paths, resolver, *, season, mode, display_refs,
                      cancelled, base_ref=None, controls_ref=None, remove_display_refs=(),
-                     qualifications=None, cleanup_superseded_bases=False):
+                     qualifications=None):
     context_key = f'{season}:{mode}'
     current = snapshot.contexts.get(context_key)
     if base_ref is None and controls_ref is None:
@@ -446,7 +371,7 @@ def _activate_locked(root, snapshot, paths, resolver, *, season, mode, display_r
     outcome = _activate_contexts_locked(root, snapshot, paths, resolver,
         ((season, mode, base_ref, controls_ref),), display_refs=display_refs,
         remove_display_refs=remove_display_refs, cancelled=cancelled,
-        qualifications=qualifications, cleanup_superseded_bases=cleanup_superseded_bases)
+        qualifications=qualifications)
     outcome.pop('contexts', None)
     outcome['context'] = context_key
     return outcome
@@ -454,7 +379,7 @@ def _activate_locked(root, snapshot, paths, resolver, *, season, mode, display_r
 
 def activate_contexts(resolver, paths, contexts, *, display_refs=(), remove_display_refs=(),
                       expected_catalog_stamp=_UNSPECIFIED_CATALOG, cancelled=None,
-                      qualifications=None, cleanup_superseded_bases=False):
+                      qualifications=None):
     """Publish all proposed base/control contexts in one catalog transaction.
 
     The caller owns the Session idle lease. Every context is semantically
@@ -471,14 +396,13 @@ def activate_contexts(resolver, paths, contexts, *, display_refs=(), remove_disp
             raise catalog.ResourceCatalogError('resource-catalog-superseded')
         return _activate_contexts_locked(root, snapshot, paths, resolver, contexts,
             display_refs=display_refs, remove_display_refs=remove_display_refs,
-            cancelled=cancelled, qualifications=qualifications,
-            cleanup_superseded_bases=cleanup_superseded_bases)
+            cancelled=cancelled, qualifications=qualifications)
 
 
 def activate_context(resolver, paths, base_ref, controls_ref, *, season='s0', mode='nightmare',
                      display_refs=(), remove_display_refs=(),
                      expected_catalog_stamp=_UNSPECIFIED_CATALOG, cancelled=None,
-                     qualifications=None, cleanup_superseded_bases=False):
+                     qualifications=None):
     """Select B/C and explicitly requested display updates in one transaction.
 
     display_refs is an update subset, not a replacement list. Omitted authors
@@ -502,7 +426,7 @@ def activate_context(resolver, paths, base_ref, controls_ref, *, season='s0', mo
         return _activate_locked(root, snapshot, paths, resolver, season=season, mode=mode,
             base_ref=base_ref, controls_ref=controls_ref, display_refs=display_refs,
             remove_display_refs=remove_display_refs, cancelled=cancelled,
-            qualifications=qualifications, cleanup_superseded_bases=cleanup_superseded_bases)
+            qualifications=qualifications)
 
 
 def activate_display(resolver, paths, display_ref, *, cancelled=None, qualifications=None):

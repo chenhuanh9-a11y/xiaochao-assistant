@@ -686,6 +686,50 @@ def _ensure_directory(root: Path, relative: str) -> Path:
     return current
 
 
+def _restore_missing_base_manifest(root, target, stage, ownership, parsed, cancelled):
+    """Restore only a missing receipt for a complete, identical base.
+
+    Called under the resource write lock after full archive and admission
+    checks. Neither a name match nor a directory alone proves ownership.
+    Publication never replaces a file or moves any existing user content.
+    """
+    if {c['type'] for c in parsed[1]['components']} != {'recognition-base', 'controls-profile'}:
+        return
+    receipt = target / MANIFEST_NAME
+    try:
+        identity = _directory_identity(target)
+        try:
+            receipt.lstat()
+            return
+        except FileNotFoundError:
+            pass
+        with os.scandir(target) as entries:
+            entry = next(entries, None)
+            if entry is None or entry.name != 'data' or next(entries, None) is not None:
+                _reject('version-conflict')
+        components = {c['componentId'] for c in parsed[1]['components']}
+        packages.PackageView._validate_data_tree(target / 'data', components, parsed[4])
+        relative = receipt.relative_to(root).as_posix()
+        staged = stage / relative
+        row, file_id = ownership['files'][relative]
+        if (row['sha256'] != parsed[2] or not package_upgrade._matches(staged, row, list(file_id))
+                or _directory_identity(target) != identity):
+            _reject('version-conflict')
+    except (files.ImportRejected, OSError, ValueError, KeyError) as error:
+        raise files.ImportRejected('resource-archive-version-conflict') from error
+    _check_cancelled(cancelled)
+    try:
+        resource_transaction.rename_no_replace(staged, receipt)
+        del ownership['files'][relative]
+        _directory_sync(target)
+        _directory_sync(staged.parent)
+        if (_directory_identity(target) != identity
+                or not package_upgrade._matches(receipt, row, list(file_id))):
+            _reject('version-conflict')
+    except (files.ImportRejected, OSError, ValueError) as error:
+        raise files.ImportRejected('resource-archive-version-conflict') from error
+
+
 def _existing_version(root: Path, parsed):
     manifest = parsed[1]
     package_id, version = manifest['packageId'], manifest['resourceVersion']
@@ -820,7 +864,7 @@ def _remove_owned_stage(stage: Path, root: Path, ownership) -> bool:
 
 def save_archive(zip_path, resource_root, *, expected_archive_sha256=None, cancelled=None,
                  validate_components=None, expected_package_id=None,
-                 expected_archive_bytes=None) -> ArchiveSummary:
+                 expected_archive_bytes=None, repair_missing_base_manifest=False) -> ArchiveSummary:
     """Validate, stage and atomically save one complete immutable version."""
     _check_cancelled(cancelled)
     try:
@@ -867,6 +911,8 @@ def save_archive(zip_path, resource_root, *, expected_archive_sha256=None, cance
                 # complete existing tree before it is reported as already saved.
                 if target.exists() or target.is_symlink():
                     source.close()
+                    if repair_missing_base_manifest and validate_components is not None:
+                        _restore_missing_base_manifest(root, target, stage, ownership, parsed, cancelled)
                     if _existing_version(root, parsed) is None:
                         _reject('version-conflict')
                     _check_cancelled(cancelled)

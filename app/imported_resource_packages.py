@@ -340,6 +340,13 @@ class PackageView:
         if not stat.S_ISREG(manifest_info.st_mode) or not stat.S_ISDIR(data_info.st_mode):
             _reject('invalid-package-layout')
 
+        PackageView._validate_data_tree(data_root, components, inventory)
+
+    @staticmethod
+    def _validate_data_tree(data_root, components, inventory):
+        files._no_links(data_root)
+        if not stat.S_ISDIR(data_root.lstat().st_mode):
+            _reject('invalid-package-layout')
         declared_component_ids = set(components)
         actual_files = set()
         allowed_directories = set()
