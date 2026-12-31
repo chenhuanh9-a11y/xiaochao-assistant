@@ -50,6 +50,13 @@ def _sharing_note(maps):
     return " ".join(lines)
 
 
+def _outline_floors(library, graph):
+    """Room anchors allow routing even when this map has no room polygons."""
+    if not getattr(library, "has_true_rooms", False):
+        return []
+    return [fid for fid, area in graph.floors.items() if getattr(area, "has_true_rooms", True)]
+
+
 class _Signals(QObject):
     done = Signal(object, object)
 
@@ -544,7 +551,7 @@ class CustomGalleryService(QObject):
         state = dict(galleries=galleries, maps=[], selectedGallery=self._gallery, selectedMap=self._map,
             galleryName=store.name(self._gallery), mapName=self.library.name(self._map),
             theme=store.theme(self._gallery),
-            supportsTrueRooms=bool(getattr(self.library, "has_true_rooms", False)),
+            supportsTrueRooms=False, roomOutlineFloors=[],
             drawnCount=len(drawn), mapCount=len(self._map_metadata),
             selectedFloor=self._floor, floors=[], points=[], lines=[], markers=[], highlights=[], landmarks=[],
             routeLength=empty_route_length(), mapComparisons=[],
@@ -567,6 +574,8 @@ class CustomGalleryService(QObject):
                 floors = [f for f in getattr(self.library, "floor_ids", FLOORS) if f in graph.floors]
                 if self._floor not in floors:
                     self._floor = floors[0]
+                outlines = _outline_floors(self.library, graph)
+                state.update(supportsTrueRooms=bool(outlines), roomOutlineFloors=outlines)
                 asset = self.library.floor(self._map, self._floor)
                 fourth_planner = graph.fourth() if self._floor == "-4" and hasattr(graph, "fourth") else None
                 state["hasMinecartTarget"] = bool(fourth_planner and fourth_planner.cart)
@@ -938,6 +947,8 @@ class CustomGalleryService(QObject):
                 raise ValueError("目标已不存在")
             value = str(color or "").strip().upper()
             if value:
+                if points[index]["floor"] not in _outline_floors(self.library, self.library.graph(self._map)):
+                    raise ValueError("这层地图缺少房间轮廓，无法高亮。")
                 points[index]["highlight"] = value
             else:
                 points[index].pop("highlight", None)

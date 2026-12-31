@@ -11,6 +11,7 @@ Item {
     implicitHeight: 680
     property bool embedded: false
     readonly property var state: customGalleryService.snapshot
+    readonly property string readOnlyLabel: state.source ? "下载的图库只读" : "默认图库只读"
     readonly property bool editing: state.editing || false
     readonly property bool showPointNumbers: settingsService && settingsService.persistedValues.routePointNumbers || false
     property real savedMapsScrollY: 0
@@ -252,7 +253,7 @@ Item {
                 currentIndex: root.selectedIndex(root.state.themes || [], root.state.theme || "original")
                 enabled: !root.state.busy && !root.state.pendingKind && !root.state.readonly
                 ToolTip.visible: hovered; ToolTip.delay: 300
-                ToolTip.text: root.state.readonly ? "默认图库只读，复制后可开启底图描边" : "在原版底图上叠加房间与走道描边（保留全部图标，并同步到游戏浮层）"
+                ToolTip.text: root.state.readonly ? root.readOnlyLabel + "，复制后可开启底图描边" : "在原版底图上叠加房间与走道描边（保留全部图标，并同步到游戏浮层）"
                 onActivated: customGalleryService.setTheme(currentValue)
             }
             Label { visible: root.landmarkScope; text: "地图标注"; color: "#354f75" }
@@ -640,7 +641,14 @@ Item {
                 ColumnLayout {
                     anchors.fill: parent; anchors.margins: 12; spacing: 8
                     Label { text: "目标顺序"; color: "#183a73"; font.pixelSize: 15; font.bold: true }
-                    Label { text: "点房间选择目标，点走廊添加必经点。点段长可高亮对应路段。"; color: "#526785"; font.pixelSize: 11; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                    Label {
+                        objectName: "customPointHelp"
+                        text: root.state.hasFourthDrawing && root.state.selectedFloor === "-4"
+                              ? (root.state.readonly ? "分享的 B4 线条不含目标顺序，复制后可叠加新路线。"
+                                                     : "原有 B4 线条没有目标点。新画的路线会叠加，重合部分也计入总长。")
+                              : "点房间选择目标，点走廊添加必经点。点段长可高亮对应路段。"
+                        color: "#526785"; font.pixelSize: 11; wrapMode: Text.WordWrap; Layout.fillWidth: true
+                    }
                     ListView {
                         id: points
                         objectName: "customPointList"
@@ -699,7 +707,8 @@ Item {
                                     AppButton { variant: "danger"; text: "移除"; implicitWidth: 48; implicitHeight: 28; enabled: !root.state.readonly && !root.state.busy; onClicked: { root.savedPointsScrollY = points.contentY; customGalleryService.removePoint(pointCard.index) } }
                                 }
                                 RowLayout {
-                                    visible: !!root.state.supportsTrueRooms && !root.state.readonly && pointCard.modelData.kind === "room"
+                                    visible: !root.state.readonly && pointCard.modelData.kind === "room"
+                                             && (root.state.roomOutlineFloors || []).indexOf(pointCard.modelData.floor) >= 0
                                     spacing: 4
                                     Label { text: "框色"; color: "#526785"; font.pixelSize: 11 }
                                     Repeater {
@@ -735,12 +744,12 @@ Item {
                         onClicked: customGalleryService.addMinecart()
                     }
                     AppButton { variant: "danger"; text: "清空路线"; Layout.fillWidth: true; enabled: (root.state.points.length>0 || !!root.state.hasFourthDrawing) && !root.state.readonly && !root.state.busy; onClicked: customGalleryService.requestClearRoute() }
-                    Label { visible: root.state.readonly; text: "默认图库只读，复制后即可绘制。"; color: "#526785"; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                    Label { visible: root.state.readonly; text: root.readOnlyLabel + "，复制后即可绘制。"; color: "#526785"; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                     AppButton { visible: root.state.readonly; text: "复制后编辑"; Layout.fillWidth: true; enabled: !root.state.busy && !root.state.dataError; onClicked: root.askName("copy", (root.state.galleryName || "路线") + "副本") }
                 }
             }
         }
-        Label { text: root.state.busy ? "正在保存或规划…" : (root.state.planError || root.state.message || (root.state.readonly ? "默认图库只读，可复制后编辑" : "路线修改后自动保存")); wrapMode: Text.WordWrap; Layout.fillWidth: true; color: root.state.planError ? "#a34837" : "#526785" }
+        Label { text: root.state.busy ? "正在保存或规划…" : (root.state.planError || root.state.message || (root.state.readonly ? root.readOnlyLabel + "，可复制后编辑" : "路线修改后自动保存")); wrapMode: Text.WordWrap; Layout.fillWidth: true; color: root.state.planError ? "#a34837" : "#526785" }
     }
     Dialog {
         id: nameDialog
