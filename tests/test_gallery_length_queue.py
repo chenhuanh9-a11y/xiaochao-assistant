@@ -8,6 +8,7 @@ import time
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtTest import QTest
 
@@ -18,7 +19,8 @@ from client_paths import RuntimePaths
 from custom_maps import GALLERY_SCHEMA
 
 
-def test_queued_card_lengths_do_not_block_use_or_change_a_later_selection(tmp_path, monkeypatch):
+@pytest.mark.parametrize("single_download", [False, True])
+def test_queued_card_lengths_do_not_block_use_or_change_a_later_selection(tmp_path, monkeypatch, single_download):
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     app = QGuiApplication.instance() or QGuiApplication([])
     paths = RuntimePaths(tmp_path, False)
@@ -28,7 +30,11 @@ def test_queued_card_lengths_do_not_block_use_or_change_a_later_selection(tmp_pa
     solves = []
     points = [dict(floor="1", x=x, y=1, kind="via", color="#63CAFF") for x in (1, 21)]
     maps = {key: dict(points=points) for key in ("a", "b", "c")}
-    doc = dict(schema=GALLERY_SCHEMA, galleries=[dict(id="large", name="多张路线", maps=maps)])
+    gallery = dict(id="large", name="多张路线", maps=maps)
+    if single_download:
+        maps = {"a": maps["a"]}
+        gallery.update(name="下载单图", maps=maps, source=dict(workId="work", versionId="version", revision=1))
+    doc = dict(schema=GALLERY_SCHEMA, galleries=[gallery])
     paths.custom_galleries_path.parent.mkdir(parents=True, exist_ok=True)
     paths.custom_galleries_path.write_text(json.dumps(doc), encoding="utf8")
     saved = paths.custom_galleries_path.read_bytes()
@@ -44,7 +50,7 @@ def test_queued_card_lengths_do_not_block_use_or_change_a_later_selection(tmp_pa
                 release.wait(timeout=1)
             return [dict(floor="1", end=1, points=[(1, 1), (21, 1)])]
 
-        return SimpleNamespace(plan=plan, floors={"1": asset},
+        return SimpleNamespace(plan=plan, floors={"1": asset}, floor_lines=lambda *args: [],
                                plan_warning="中断" if mid == "b" else "")
 
     library = SimpleNamespace(
@@ -72,7 +78,7 @@ def test_queued_card_lengths_do_not_block_use_or_change_a_later_selection(tmp_pa
         service.selectGallery("large")
         wait_for(lambda: selected("large"))
         rows = [r for r in service.snapshot["maps"] if r["drawn"]]
-        assert len(rows) == 3 and all(r.get("routeLengthPending") for r in rows)
+        assert len(rows) == len(maps) and all(r.get("routeLengthPending") for r in rows)
         assert all("0 格" not in r["routeLengthText"] for r in rows)
         wait_for(first.is_set)
         assert not service.busy
@@ -89,9 +95,11 @@ def test_queued_card_lengths_do_not_block_use_or_change_a_later_selection(tmp_pa
             row.get("routeLengthPending") for row in service.snapshot["maps"]
         ))
         cards = {r["id"]: r for r in service.snapshot["maps"] if r["drawn"]}
-        assert cards["a"]["routeLengthText"] == cards["c"]["routeLengthText"] == "20.0 格"
-        assert cards["b"]["routeLengthError"]
-        assert [m for m, _ in solves] == ["a", "b", "c"]
+        assert cards["a"]["routeLengthText"] == "20.0 格"
+        if not single_download:
+            assert cards["c"]["routeLengthText"] == "20.0 格"
+            assert cards["b"]["routeLengthError"]
+        assert [m for m, _ in solves] == list(maps)
         assert all(tid != threading.get_ident() for _, tid in solves)
         assert paths.custom_galleries_path.read_bytes() == saved
     finally:

@@ -562,9 +562,10 @@ class CustomGalleryService(QObject):
             libraryMessage=self.library.error, dataError=self._data_error, canUndo=bool(self._past), canRedo=bool(self._future))
 
         current_route_length = None
-        # Multi-map downloads can take minutes to plan. Browsing and using a
-        # gallery need only its committed map list. Opening a map still plans it.
-        defer_cards = len(drawn) > 1
+        # Even a single downloaded map can take seconds to solve on a cold
+        # cache. Browsing and use need only the committed map list. Opening a
+        # map still plans it, and single personal edits keep immediate feedback.
+        defer_cards = len(drawn) > 1 or (bool(drawn) and bool(state["source"]))
         if self._map and (self._editing or not defer_cards):
             try:
                 graph = self.library.graph(self._map)
