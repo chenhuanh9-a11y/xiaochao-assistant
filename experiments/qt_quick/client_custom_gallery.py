@@ -107,6 +107,10 @@ class CustomGalleryService(QObject):
         self._map_metadata = []
         self._map_length_cache = OrderedDict()
         self._map_span_cache = {}
+        self._card_job = None
+        self._card_timer = QTimer(self)
+        self._card_timer.setSingleShot(True)
+        self._card_timer.timeout.connect(self._measure_next_card)
         self._state = dict(galleries=[], maps=[], floors=[], points=[], lines=[], markers=[], highlights=[],
                            routeLength=empty_route_length(), mapComparisons=[],
                            routeLengthUnitDescription=UNIT_SHORT_DESCRIPTION,
@@ -278,7 +282,8 @@ class CustomGalleryService(QObject):
             self._map_span_cache[key] = map_reference_span(self.library, str(map_id), floors=floors)
         return self._map_span_cache[key]
 
-    def _route_length_for_map(self, map_id, points, *, graph=None, segments=None, floors=None, plan_error="", ink=None):
+    def _route_length_for_map(self, map_id, points, *, graph=None, segments=None, floors=None,
+                              plan_error="", ink=None, cached_only=False):
         mid = str(map_id)
         pts = list(points or ())
         floor_labels = getattr(self.library, "floor_labels", FLOOR_LABELS)
@@ -298,6 +303,8 @@ class CustomGalleryService(QObject):
             while len(self._map_length_cache) > 256:
                 self._map_length_cache.popitem(last=False)
             return summary
+        if cached_only:
+            return None
         try:
             if graph is None:
                 graph = self.library.graph(mid)
@@ -324,6 +331,53 @@ class CustomGalleryService(QObject):
         while len(self._map_length_cache) > 256:
             self._map_length_cache.popitem(last=False)
         return summary
+
+    @staticmethod
+    def _card_length(summary):
+        if summary is None:
+            return dict(routeLengthPending=True, routeLengthUnits=0.0, routeLengthText="估算中…",
+                        routeLengthError=False, routeLengthFloorText="", routeLengthTooltip="")
+        return dict(routeLengthPending=False, routeLengthUnits=summary["totalUnits"],
+                    routeLengthText=summary["totalText"], routeLengthError=summary["error"],
+                    routeLengthFloorText=summary["compactFloorText"], routeLengthTooltip=summary["tooltipText"])
+
+    def _queue_card_lengths(self):
+        if (not self._closed and not self._busy and not self._editing and self._card_job is None
+                and any(row.get("routeLengthPending") for row in self._state["maps"])):
+            self._card_timer.start(250)
+
+    @Slot()
+    def _measure_next_card(self):
+        """Keep the gallery usable while the existing worker processes one idle card at a time."""
+        if self._closed or self._busy or self._editing or self._card_job is not None:
+            return
+        state = self._state
+        row = next((r for r in state["maps"] if r.get("routeLengthPending")), None)
+        if row is None:
+            return
+        mid, gid = row["id"], state["selectedGallery"]
+
+        def work():
+            # A foreground selection or refresh may have overtaken this job.
+            if self._closed or self._busy or self._state is not state:
+                return None, None
+            return self._route_length_for_map(mid, self._store.route(gid, mid),
+                                              ink=self._store.fourth_drawing(gid, mid)), None
+
+        def finished(summary, error):
+            self._card_job = None
+            if self._closed:
+                return
+            if not self._busy and self._state is state and (summary is not None or error is not None):
+                if error is not None:
+                    summary = empty_route_length(error=error or "路线规划待调整")
+                row.update(self._card_length(summary))
+                self.changed.emit()
+            self._queue_card_lengths()
+
+        job = self._card_job = _Job(work)
+        job.signals.done.connect(finished, Qt.QueuedConnection)
+        self.pool.start(job, -1)
 
     def _publish_committed(self):
         galleries = {gid: self._store.export(gid, include_source=True) for gid, _name, _ro in self._store.galleries()}
@@ -476,7 +530,10 @@ class CustomGalleryService(QObject):
             libraryMessage=self.library.error, dataError=self._data_error, canUndo=bool(self._past), canRedo=bool(self._future))
 
         current_route_length = None
-        if self._map:
+        # Multi-map downloads can take minutes to plan. Browsing and using a
+        # gallery need only its committed map list. Opening a map still plans it.
+        defer_cards = len(drawn) > 1
+        if self._map and (self._editing or not defer_cards):
             try:
                 graph = self.library.graph(self._map)
             except (OSError, ValueError, KeyError, TypeError) as error:
@@ -526,7 +583,9 @@ class CustomGalleryService(QObject):
                     self._map, points, graph=graph, segments=segments, floors=floors, plan_error=state["planError"], ink=ink
                 )
                 comparisons = []
-                for g in galleries:
+                # These labels exist only in the editor. A newly downloaded
+                # gallery must not plan hidden comparisons on the picker page.
+                for g in galleries if self._editing else ():
                     gid = g["id"]
                     if gid == self._gallery:
                         continue
@@ -567,16 +626,9 @@ class CustomGalleryService(QObject):
                     summary = current_route_length
                 else:
                     summary = self._route_length_for_map(mid, store.route(self._gallery, mid),
-                                                         ink=store.fourth_drawing(self._gallery, mid))
-                maps.append(dict(
-                    row,
-                    drawn=True,
-                    routeLengthUnits=summary["totalUnits"],
-                    routeLengthText=summary["totalText"],
-                    routeLengthError=summary["error"],
-                    routeLengthFloorText=summary["compactFloorText"],
-                    routeLengthTooltip=summary["tooltipText"],
-                ))
+                                                         ink=store.fourth_drawing(self._gallery, mid),
+                                                         cached_only=defer_cards)
+                maps.append(dict(row, drawn=True, **self._card_length(summary)))
             else:
                 maps.append(dict(
                     row,
@@ -710,6 +762,7 @@ class CustomGalleryService(QObject):
                 self.refresh()
             else:
                 self._drain_plaza()
+            self._queue_card_lengths()
         job.signals.done.connect(done, Qt.QueuedConnection)
         self.pool.start(job)
         return True
@@ -768,6 +821,7 @@ class CustomGalleryService(QObject):
         if not self._busy and not self._pending:
             self._editing = False
             self.changed.emit()
+            self._queue_card_lengths()
 
     @Slot(str)
     def selectFloor(self, floor):
@@ -1322,5 +1376,6 @@ class CustomGalleryService(QObject):
 
     def shutdown(self):
         self._closed = True
+        self._card_timer.stop()
         self._plaza_pending = None
         self.pool.waitForDone()
