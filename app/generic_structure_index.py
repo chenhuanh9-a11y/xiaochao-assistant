@@ -70,10 +70,10 @@ def _chain_descriptors(chains, rays):
     return keys
 
 
-def _query_descriptors(frame, context):
+def _query_descriptors(frame, context, *, minimum=1):
     from single_map_structure import observed_corner_chains
     nodes = observed_corner_chains(frame, context)
-    if not nodes:
+    if len(nodes) < minimum:
         return Counter()
     chains = np.asarray([node["points"] for node in nodes], dtype=float)
     rays = np.asarray([node["rays"] for node in nodes], dtype=float)
@@ -123,7 +123,7 @@ class GenericStructureIndex:
         self._floor_loader = floor_loader
         self._attempted_floors = set(self._by_floor)
 
-    def _ensure_floor(self, floor):
+    def _ensure_floor(self, floor, cancelled=None):
         fl = str(floor)
         bucket = self._by_floor.get(fl)
         if bucket is not None or self._floor_loader is None:
@@ -132,8 +132,14 @@ class GenericStructureIndex:
             bucket = self._by_floor.get(fl)
             if bucket is not None or fl in self._attempted_floors:
                 return bucket
+            if cancelled and cancelled():
+                return None
+            maps = (self._floor_loader(fl, cancelled=cancelled) if cancelled is not None
+                    else self._floor_loader(fl))
+            # A cancelled partial index cannot change this or a future scan.
+            if maps is None or (cancelled and cancelled()):
+                return None
             self._attempted_floors.add(fl)
-            maps = self._floor_loader(fl)
             if maps:
                 bucket = _build_floor_bucket(maps)
                 self._by_floor[fl] = bucket
@@ -153,10 +159,12 @@ class GenericStructureIndex:
         return cls(entries)
 
     @staticmethod
-    def _load_floor_descriptors(map_ids, fl, provider, fast_source=None):
-        from fast_structure_alignment import prepare
+    def _load_floor_descriptors(map_ids, fl, provider, fast_source=None, *, cancelled=None):
+        from fast_structure_alignment import chain_geometry
         floor_map = {}
         for mid in map_ids:
+            if cancelled and cancelled():
+                return None
             chains_rays = None
             if fast_source is not None:
                 try:
@@ -174,7 +182,7 @@ class GenericStructureIndex:
                             except Exception:
                                 prepared = None
                         if prepared is None and getattr(ref, "clean_mask", None) is not None:
-                            prepared = prepare(ref.clean_mask)
+                            chains_rays = chain_geometry((np.asarray(ref.clean_mask) > 0).astype(np.uint8))
                         if prepared is not None:
                             chains_rays = (prepared.chains, prepared.rays)
                 except Exception:
@@ -189,8 +197,10 @@ class GenericStructureIndex:
         ids = tuple(map_ids)
         if lazy:
             allowed = {str(f) for f in floors}
-            def load_floor(fl):
-                return cls._load_floor_descriptors(ids, fl, provider, fast_source=fast_source) if fl in allowed else {}
+            def load_floor(fl, *, cancelled=None):
+                if fl not in allowed:
+                    return {}
+                return cls._load_floor_descriptors(ids, fl, provider, fast_source=fast_source, cancelled=cancelled)
             return cls({}, floor_loader=load_floor)
         entries = {}
         for floor in floors:
@@ -203,18 +213,34 @@ class GenericStructureIndex:
     def has_floor(self, floor):
         return self._ensure_floor(floor) is not None
 
-    def score_candidates(self, frame, floor, candidate_ids, *, context=None):
+    def score_candidates(self, frame, floor, candidate_ids, *, context=None, cancelled=None):
         """Score candidate maps in milliseconds using invariant corner constellations."""
-        bucket = self._ensure_floor(floor)
-        if bucket is None or not candidate_ids:
+        if not candidate_ids or (cancelled and cancelled()):
             return {}
-        if context is None:
+        automatic = context is None
+        if automatic:
             from single_map_structure import current_geometry
             context = current_geometry(frame, observation_bounds=(0, 0, frame.shape[1], frame.shape[0]))
         if context is None:
             return {}
         query = _query_descriptors(frame, context)
-        if not query:
+        if not query and automatic:
+            # The largest island may only show fog. A substantial secondary
+            # island may order work but cannot remove a map or verify a pose.
+            from nightmare_candidate import visible_map_components
+            bounds = (0, 0, frame.shape[1], frame.shape[0])
+            for island in visible_map_components(frame, observation_bounds=bounds)[1:4]:
+                if island[2]["area"] < 15000 or (cancelled and cancelled()):
+                    break
+                other = current_geometry(frame, observation_bounds=bounds, visible_override=island)
+                if other is not None:
+                    query = _query_descriptors(frame, other, minimum=6)
+                    if query:
+                        break
+        if not query or (cancelled and cancelled()):
+            return {}
+        bucket = self._ensure_floor(floor, cancelled)
+        if bucket is None:
             return {}
         postings = bucket["postings"]
         idf = bucket["idf"]
@@ -230,12 +256,12 @@ class GenericStructureIndex:
                     scores[mid] += weight * min(qcount, ref_count)
         return scores
 
-    def shortlist(self, frame, floor, candidate_ids, *, context=None):
+    def shortlist(self, frame, floor, candidate_ids, *, context=None, cancelled=None):
         """Return candidate_ids reordered with strongest geometric matches first."""
         ordered = list(candidate_ids)
         if len(ordered) <= 1:
             return tuple(ordered)
-        scores = self.score_candidates(frame, floor, ordered, context=context)
+        scores = self.score_candidates(frame, floor, ordered, context=context, cancelled=cancelled)
         if not scores or max(scores.values(), default=0.0) <= 0.0:
             return tuple(ordered)
         index_pos = {mid: i for i, mid in enumerate(ordered)}

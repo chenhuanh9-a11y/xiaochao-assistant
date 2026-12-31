@@ -233,6 +233,28 @@ class _PreparationHost:
         return None, False
 
 
+def _is_left_hud_gear(frame, island):
+    """Recognize only the isolated 12-tooth HUD icon, never a side strip."""
+    import cv2
+    import numpy as np
+    props = island[2]
+    h, w = frame.shape[:2]
+    size = props.get("width", 0)
+    if not (h > 0 and 0.037*h <= size <= 0.044*h and 0.95*size <= props.get("height", 0) <= 1.18*size):
+        return False
+    # The counter can extend below the gear. Its center is defined by width.
+    cx, cy = props["x"] + size/2, props["y"] + size/2
+    if not (0.058*h <= cx <= 0.066*h and 0.287*h <= cy <= 0.296*h and cx + size/2 < w):
+        return False
+    angles = np.arange(24) * (np.pi / 12)
+    radii = np.array([0.08, 0.33, 0.43])[:, None] * size
+    x = np.rint(cx + radii*np.cos(angles)).astype(int)
+    y = np.rint(cy + radii*np.sin(angles)).astype(int)
+    center, rim, teeth = cv2.cvtColor(frame[y, x], cv2.COLOR_BGR2GRAY).astype(int)
+    return (np.count_nonzero(rim - center >= 16) >= 21
+            and np.count_nonzero(teeth[::2] - teeth[1::2] >= 14) >= 9)
+
+
 class _AlignmentHost:
     """Only explicit resource/pose inputs needed by the unchanged shared solvers."""
     def __init__(self, engine, group=None, settings=None, *, steady=None, pose_priors=None,
@@ -525,12 +547,22 @@ class _AlignmentHost:
         # primary. Evidence belongs to the observation, not the chosen seed.
         marker_peer_evidence = bool(original is not None
             and marker_occluded_corner_proposals(frame, original, []))
+        # Primary already tried the normal resource and fast paths for this
+        # map/floor. Only a non-indexed, unprepared scan can prove that a
+        # secondary component with no proposal chains cannot seed a pose.
+        s1_scan = _scan_observation is not None and getattr(self.engine, "qt_season", None) == "s1"
+        no_other_seeds = (s1_scan and initial_reason == "initial-structure-supported-chains-insufficient"
+            and entry_candidate is None and not self.pose_priors
+            and not self.settings.get("poseIndexCandidatesEnabled", self.settings.get("difficultGridEnabled", False))
+            and getattr(getattr(self.engine, "qt_fast_structure_source", None), "entries", None) == {})
         for island in islands:
             if cancelled and cancelled():
                 return dict(success=False, reason="structure-work-obsolete")
             if original is not None and tuple(island[1]) == tuple(original["observationBounds"]):
                 diagnostics.append(dict(bounds=list(island[1]), area=island[2]["area"],
                                         success=False, reason=initial_reason))
+                continue
+            if s1_scan and _is_left_hud_gear(frame, island):
                 continue
             context = (_scan_observation[0](island) if _scan_observation is not None else
                        current_geometry(frame, observation_bounds=observation_bounds, visible_override=island))
@@ -541,6 +573,10 @@ class _AlignmentHost:
                 evidence_contexts.append(context)
             elif marker_occluded_corner_proposals(frame, context, measured_chains):
                 marker_peer_evidence = True
+            elif no_other_seeds:
+                diagnostics.append(dict(bounds=list(island[1]), area=island[2]["area"],
+                                        success=False, reason=initial_reason))
+                continue
             fit = self._fit_observation(frame, map_id, floor, cancelled, entry_candidate,
                 observation_bounds=observation_bounds, _context=context)
             reason = str(fit.get("reason", ""))
@@ -1743,7 +1779,7 @@ class LiveRuntime:
                                 reason="preferred-material-id-first")
             else:
                 order, ordering = candidate_order(engine, catalog, str(floor), snapshot, prior,
-                    self._recorded_s1_scan_order, self._recorded_s1_priority_index, priority_handles)
+                    self._recorded_s1_scan_order, self._recorded_s1_priority_index, priority_handles, cancelled=obsolete)
             if preferred is not None:
                 order = (preferred,) + tuple(mid for mid in order if mid != preferred)
                 ordering = dict(ordering, reason="preferred-material-id-first")

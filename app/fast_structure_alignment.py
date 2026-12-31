@@ -90,13 +90,19 @@ def _pitch(mask):
 
 def prepare(reference):
     """Resource-generation operation; never called by the online solver."""
-    from single_map_structure import contour_graph
     mask = (np.asarray(reference) > 0).astype(np.uint8)
     edge = cv2.morphologyEx(mask, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8))
     distance = cv2.distanceTransform(1-edge, cv2.DIST_L2, 3)
     # At the smallest admitted scale (.03), a uint8 field clipped to 31.75
     # source pixels would mark even distant walls as <1 screen pixel away.
     quantized = np.rint(np.minimum(distance, 16383.75) * 4).astype(np.uint16)
+    chains, rays = chain_geometry(mask)
+    return PreparedStructure(quantized, chains, rays, _pitch(edge), mask.shape)
+
+
+def chain_geometry(mask):
+    """Build the same descriptors without allocating unused distance fields."""
+    from single_map_structure import contour_graph
     nodes = contour_graph(mask)
     chains, rays = [], []
     for i, node in enumerate(nodes):
@@ -104,8 +110,8 @@ def prepare(reference):
         if all(nodes[j]['valid'] for j in ids):
             chains.append([nodes[j]['point'] for j in ids])
             rays.append(node['rays'])
-    return PreparedStructure(quantized, np.asarray(chains, dtype=np.float32).reshape(-1,3,2),
-                             np.asarray(rays, dtype=np.float32).reshape(-1,2,2), _pitch(edge), mask.shape)
+    return (np.asarray(chains, dtype=np.float32).reshape(-1,3,2),
+            np.asarray(rays, dtype=np.float32).reshape(-1,2,2))
 
 
 def prepared_path_for(reference):
