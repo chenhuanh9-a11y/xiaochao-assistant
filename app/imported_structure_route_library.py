@@ -1191,6 +1191,14 @@ class ImportedStructureRouteLibrary:
         if self.scope.id == "classic-hard":
             source_id, artwork, navigation = CLASSIC_S0[template]
             drawn = plan.get("kind") == "drawn-route" and plan.get("version") == 1
+            if drawn:
+                planner = self.graph(mid)._verified_android_planner()
+                if planner:
+                    if planner.android.template.get("artworkSignature") != artwork:
+                        raise RouteError("困难路线底图版本不匹配")
+                    return "registered-drawing", planner.android.drawn_frames(plan)
+            # Without a verified planner retain the old current-artwork-only
+            # import. Historical transforms never use an unbound native graph.
             if (plan.get("artworkSignature") != artwork
                     or not drawn and (plan.get("kind") != "planned-route"
                                       or plan.get("version") != 2 or signature != navigation)):
@@ -1380,8 +1388,11 @@ class ImportedStructureRouteLibrary:
                                   "当前结构包缺少这张路线底图的坐标绑定")
                 continue
             try:
-                planner = self.graph(mid)._verified_android_planner() if kind == "cell" else None
-                if planner and planner.matches_document(plan):
+                planner = self.graph(mid)._verified_android_planner() if kind in ("cell", "registered-drawing") else None
+                if kind == "registered-drawing":
+                    projected = planner.android.migrate_drawing(plan, floors)
+                    decoded = [planner.to_native(point) for point in projected]
+                elif planner and planner.matches_document(plan):
                     decoded = planner.decode_document(points, default_color)
                 else:
                     decoded = [self._decode_imported_point(mid, point, default_color=default_color,

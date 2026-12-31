@@ -19,7 +19,6 @@ import numpy as np
 from PIL import Image
 
 from custom_maps import DEFAULT_COLOR, RouteError
-from route_plaza_registration import normalized_artwork_point
 from route_scopes import SCOPES, retired_route
 import fourth_floor_routes as fourth
 
@@ -247,23 +246,8 @@ class ScopedRouteLibrary:
             if (plan.get("scenario"), plan.get("difficulty"), plan.get("sourceMapId")) != (
                     self.scope.scenario, self.scope.mode, mid):
                 raise RouteError("路线方案的场景或地图身份不一致")
-            if (self.scope.id == "classic-hard" and plan.get("kind") == "drawn-route"
-                    and plan.get("version") == 1
-                    and plan.get("artworkSignature") == graph.template.get("artworkSignature")):
-                rows = plan.get("points")
-                if not isinstance(rows, list) or not 1 <= len(rows) <= self.max_points:
-                    raise RouteError("路线点格式或数量无效")
-                points = []
-                for row in rows:
-                    if not isinstance(row, dict):
-                        raise RouteError("路线点格式无效")
-                    floor = UI_FLOORS.get(row.get("floor"))
-                    asset = self.floor(mid, floor)
-                    x, y = normalized_artwork_point(row, *asset.image_size)
-                    points.append(dict(floor=floor, x=x, y=y, kind="via", room=None,
-                                       color=row.get("color") or plan.get("lineColor") or DEFAULT_COLOR,
-                                       start=row.get("start") is True))
-                maps[mid] = dict(points=points)
+            if self.scope.id == "classic-hard" and plan.get("kind") == "drawn-route":
+                maps[mid] = dict(points=graph.migrate_drawing(plan, graph.drawn_frames(plan)))
                 continue
             if self.scope.id == "classic-hard" and (plan.get("kind") != "planned-route"
                     or plan.get("version") != 2 or plan.get("artworkSignature") != graph.template.get("artworkSignature")):
@@ -384,6 +368,65 @@ class ScopedRouteGraph:
                 value["start"] = True
             decoded.append(value)
         return decoded
+
+    def drawn_frames(self, plan):
+        """Only catalogued v1 artwork has a known transform into the current graph."""
+        tpl = self.template
+        if (self.library.scope.id != "classic-hard" or plan.get("kind") != "drawn-route"
+                or type(plan.get("version")) is not int or plan["version"] != 1
+                or plan.get("templateId") != tpl["id"] or plan.get("sourceMapId") != self.mid):
+            raise RouteError("旧版困难路线身份不一致")
+        signature = plan.get("artworkSignature")
+        matches = [row for row in (tpl, *tpl.get("artworkHistory", ()))
+                   if signature and row.get("artworkSignature") == signature]
+        if len(matches) != 1:
+            raise RouteError("困难路线底图版本不匹配")
+        origin = {f["id"]: f for f in matches[0]["floors"]}
+        return {f["id"]: (origin[f["id"]], f) for f in tpl["floors"] if f["id"] in origin}
+
+    def migrate_drawing(self, plan, frames):
+        """Match ClassicHardRouteMigration.targets without mutating the source document."""
+        points = plan.get("points")
+        if not isinstance(points, list) or not 1 <= len(points) <= self.library.max_points:
+            raise RouteError("路线点格式或数量无效")
+        taps = []
+        for i, row in enumerate(points):
+            fid = row.get("floor") if isinstance(row, dict) else None
+            if not isinstance(fid, str) or fid not in frames:
+                raise RouteError("旧版路线楼层无效")
+            src, dst = frames[fid]
+            x, y = row.get("x"), row.get("y")
+            if any(type(v) not in (float, int) or not 0 <= v <= 1 for v in (x, y)):
+                raise RouteError("路线绘制坐标超出底图范围")
+            a, b = src.get("matrixImageToNative"), dst.get("matrixImageToNative")
+            if any(not isinstance(m, list) or len(m) != 6 or
+                   any(type(v) not in (float, int) or not math.isfinite(v) for v in m) for m in (a, b)):
+                raise RouteError("路线底图坐标无效")
+            det = b[0] * b[4] - b[1] * b[3]
+            if det <= 0 or a[0] * a[4] - a[1] * a[3] <= 0:
+                raise RouteError("路线底图坐标无效")
+            x, y = x * src["width"], y * src["height"]
+            nx = a[0] * x + a[1] * y + a[2] - b[2]
+            ny = a[3] * x + a[4] * y + a[5] - b[5]
+            taps.append(dict(floor=fid, x=(b[4] * nx - b[1] * ny) / det, y=(-b[3] * nx + b[0] * ny) / det,
+                             start=i == 0 or row.get("start") is True, color=row.get("color") or plan.get("lineColor") or DEFAULT_COLOR))
+        # V1 has taps, not cells. Use the registered Android selector once per
+        # document. Never join across a lost target or infer a new start.
+        result = self._execute("""(function () {
+            var out = [];
+            for (var i = 0; i < taps.length; i++) {
+                var p = taps[i], pt = model.pointAt(floors[p.floor], p.floor, p.x, p.y);
+                if (!pt) return {missing: i + 1};
+                pt.color = p.color;
+                if (p.start) pt.start = true;
+                out.push(pt);
+            }
+            model.plan(floors, model.transitionsForTemplate(template), out);
+            return {points: out};
+        })()""", taps=taps)
+        if "missing" in result:
+            raise RouteError(f"第{result['missing']}个旧版路线点无法定位，请在安卓副本里调整后再分享")
+        return self.decode_points(result["points"])
 
     def pick(self, floor, x, y, *, pixels_per_unit=None):
         fid = JS_FLOORS[floor]
