@@ -693,30 +693,24 @@ class RoutePlazaService(QObject):
         self.changed.emit()
 
     @Slot(str, str, str)
-    @Slot(str, str, str, bool, int)
-    def submitGallery(self, gallery_id, title, description, include_fourth=False, generation=-1):
+    @Slot(str, str, str, int)
+    def submitGallery(self, gallery_id, title, description, generation=None):
         if not self._editor_open or self._busy or self._closing or self._closed:
             return
         if not self.account.username:
             self.openAccount()
-            self._pending_action = ("submit", self._editor_generation, gallery_id, title, description,
-                                    include_fourth, generation)
+            self._pending_action = ("submit", self._editor_generation, gallery_id, title, description, generation)
             return
         try:
             if self._submission is None:
                 route_submission.metadata(title, description)
-                if include_fourth and not any(
-                        row["id"] == gallery_id and row.get("hasFourth") and row.get("generation") == generation
-                        for row in self.galleries.submissionChoices()):
-                    raise ValueError("图库已变化，请重新确认是否附带 B4 路线")
-                self._submission_context = self.galleries.submissionSnapshot(gallery_id)
-                self._submission_fourth = include_fourth
+                self._submission_context = self.galleries.submissionSnapshot(gallery_id, generation)
                 self._submission_owner = self.account.identity_context
                 self._editor_title, self._editor_description = title, description
                 self._submission = route_submission.Submission(gallery_id, None, title, description,
                                                               version=self._editor_version or None, scope_id=self._scope_id)
             elif (self._submission_owner != self.account.identity_context
-                  or gallery_id != self._submission.gallery_id or include_fourth != self._submission_fourth
+                  or gallery_id != self._submission.gallery_id
                   or not self.galleries.submissionContextCurrent(self._submission_context)):
                 raise ValueError("账号、图库或资源已变化，请关闭投稿窗口后重新选择；已有草稿请到「我的投稿」确认")
         except (ValueError, AccountError) as error:
@@ -725,7 +719,6 @@ class RoutePlazaService(QObject):
         owner = self._private_request_owner = self.account.identity_context
         context = self._submission_context
         attempt = self._submission
-        share_fourth = self._submission_fourth
         editor = self._editor_generation
         self._cancel = cancel = threading.Event()
         def cancelled():
@@ -741,12 +734,17 @@ class RoutePlazaService(QObject):
             if attempt.maps is None:
                 library, _resource_generation, gallery = context
                 try:
-                    attempt.maps = route_submission.prepare_maps(library, gallery, cancelled=cancelled,
-                                                                 include_fourth=share_fourth)
+                    prepared = route_submission.prepare_maps(library, gallery, cancelled=cancelled)
                 except route_plaza.RouteError as failure:
                     raise AccountError(str(failure)) from None
                 except (ValueError, KeyError, OSError, TypeError):
                     raise AccountError("投稿导航资源格式或校验不正确，请更新自定义地图资源") from None
+                # A gallery can change on disk while its saved layers are being
+                # planned. Freeze one complete, still-current package for retries.
+                route_submission.check_cancelled(cancelled)
+                if not self.galleries.submissionDiskCurrent(context):
+                    raise AccountError("图库文件已被其他操作修改，请刷新图库后重新选择投稿")
+                attempt.maps = prepared
             return attempt.run(self.account, cancelled=cancelled, progress=progress)
         self._run("submit", work)
         self._note("正在准备投稿…")

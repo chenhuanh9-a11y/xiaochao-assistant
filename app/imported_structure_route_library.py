@@ -1145,13 +1145,12 @@ class ImportedStructureRouteLibrary:
         for mid, row in (gallery.get("maps") or {}).items():
             if cancelled():
                 raise RouteError("已停止投稿")
-            if not self.has(mid):
-                continue
-            if fourth.attachment(row) or (self.scope.id == "season-s1-nightmare" and mid in fourth.FOURTH
-                                           and fourth.has_fourth(row)):
+            # Check saved B4 content before the legacy unavailable-map skip.
+            # A missing plane must stop this package, even when other maps are valid.
+            if fourth.has_fourth(row):
                 maps.append(fourth.package_entry(self, mid, row))
                 continue
-            if not row.get("points"):
+            if not self.has(mid) or not row.get("points"):
                 continue
             plan = self.graph(mid).document(row["points"])
             maps.append(dict(

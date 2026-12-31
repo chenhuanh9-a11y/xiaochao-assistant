@@ -119,28 +119,6 @@ def has_fourth(row):
     return bool(attachment(row)) or any(p.get("floor") == "-4" for p in row.get("points", ()))
 
 
-def publication_rows(rows, include):
-    """Build a copy for this request only. Removed visits must break adjacent upper legs."""
-    output = {}
-    for mid, row in rows.items():
-        if not has_fourth(row):
-            output[mid] = row
-            continue
-        if include and mid in FOURTH:
-            output[mid] = row
-            continue
-        points, interrupted = [], False
-        for p in row.get("points", ()):
-            if p["floor"] == "-4":
-                interrupted = True
-                continue
-            points.append(dict(p, start=True) if interrupted and points else p)
-            interrupted = False
-        if points:
-            output[mid] = dict(points=points)
-    return output
-
-
 def _split_visits(graph, points):
     """Project local grid visits into separate polylines and keep each real B3 landing."""
     spans = graph.plan(points)

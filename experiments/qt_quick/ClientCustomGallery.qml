@@ -729,8 +729,8 @@ Item {
                     AppButton {
                         objectName: "customMinecartTarget"
                         text: "添加矿车目标"
-                        visible: !!root.state.hasMinecartTarget && !root.state.readonly
-                        enabled: !root.state.busy && !root.state.pendingKind
+                        visible: root.showLandmarkMinecarts && !!root.state.hasMinecartTarget && !root.state.readonly
+                        enabled: root.state.points.length > 0 && !root.state.busy && !root.state.pendingKind
                         Layout.fillWidth: true
                         onClicked: customGalleryService.addMinecart()
                     }

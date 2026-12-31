@@ -59,7 +59,7 @@ def manifest(*rows):
     return dict(schemaVersion=4, routeCatalogId=SCOPE.id, mode=SCOPE.mode, scenario=SCOPE.scenario, maps=list(rows))
 
 
-def test_b4_only_file_and_explicit_publication(library, tmp_path):
+def test_b4_only_is_included_in_the_selected_gallery(library, tmp_path):
     entry = sample()
     maps, report = convert_manifest(library, manifest(entry))
     assert report["maps"] == 1 and maps[MID]["points"] == []
@@ -68,12 +68,7 @@ def test_b4_only_file_and_explicit_publication(library, tmp_path):
     assert [x["points"] for x in rows] == entry["b4Drawing"]["strokes"]
     assert all(x["floor"] == "-4" and x["end"] == -1 for x in rows)
     gallery = dict(id="personal", maps=maps)
-    with pytest.raises(AccountError):
-        prepare_maps(library, gallery)
-    with pytest.raises(AccountError):
-        prepare_maps(library, dict(gallery, originWorkId="original"), include_fourth=True)
-    assert prepare_maps(library, gallery, local_file=True) == [entry]
-    assert prepare_maps(library, gallery, include_fourth=True) == [entry]
+    assert prepare_maps(library, gallery) == [entry]
     entry["b4StrokeColors"][0] = "#FFFFFF"
     assert maps[MID]["b4StrokeColors"][0] == "#ff7788"
 
@@ -150,13 +145,140 @@ def test_retired_template_does_not_hide_unknown_or_other_mode(library):
         convert_manifest(library, manifest(sample(), sample()))
 
 
-def test_omitting_lower_floor_breaks_path_without_modifying_gallery():
+def test_mixed_plan_keeps_ink_and_separate_visits_without_modifying_gallery(library):
+    entry = sample()
+    nav, association = S1_CURRENT[MID][0]
     points = [dict(floor=f, x=i, y=i) for i, f in enumerate(("-1", "-4", "-4", "-2"))]
-    rows = {MID: dict(points=points, **fourth.attachment(sample()))}
-    original = deepcopy(rows)
-    assert fourth.publication_rows(rows, False) == {
-        MID: dict(points=[points[0], dict(points[-1], start=True)])}
-    assert fourth.publication_rows(rows, True) == rows == original
+    points[1]["start"] = points[3]["start"] = True
+    row = dict(points=points, **fourth.attachment(entry))
+    gallery = dict(id="personal", maps={MID: row})
+    original = deepcopy(gallery)
+
+    def document(upper):
+        assert upper == [points[0], points[3]]
+        return dict(navigationSignature=nav, floorAssociationSignature=association,
+                    sourceMapId=MID, templateId="season-s1-" + MID, segments=[],
+                    points=[dict(floor="b1"), dict(floor="b2", start=True)])
+
+    graph = SimpleNamespace(fourth=lambda: True, _verified_android_planner=lambda: True,
+                            document=document, plan_warning="",
+                            plan=lambda p: [dict(floor="-4", end=2, points=[[1, 1], [2, 2]], color="#339966")])
+    library.graph = lambda _: graph
+    result, = prepare_maps(library, gallery)
+    assert result["b4Drawing"]["strokes"] == entry["b4Drawing"]["strokes"] + [[[1, 1], [2, 2]]]
+    assert result["b4StrokeColors"] == entry["b4StrokeColors"] + ["#339966"]
+    assert not result["routePlan"]["segments"] and result["routePlan"]["points"][1]["start"]
+    assert gallery == original
+
+
+@pytest.mark.parametrize("failure", ["unregistered", "absent", "wrong-scope", "bad-art",
+                                     "orphan-color", "no-grid", "size", "cancel"])
+def test_incomplete_gallery_is_not_partially_submitted(library, failure, monkeypatch):
+    gallery = dict(id="personal", maps={MID: dict(points=[], **fourth.attachment(sample()))})
+    if failure in ("unregistered", "absent"):
+        mid = "107001" if failure == "unregistered" else "109999"
+        if failure == "unregistered":
+            library._maps[mid] = library._maps[MID]
+        gallery["maps"][mid] = dict(points=[dict(floor="-4", x=1, y=2)])
+    elif failure == "wrong-scope":
+        library.scope = SCOPES["season-s1-hard"]
+    elif failure == "bad-art":
+        library.floor(MID, "-4").image_path.write_bytes(b"changed")
+    elif failure == "orphan-color":
+        del gallery["maps"][MID]["b4Drawing"]
+    elif failure == "no-grid":
+        library.graph = lambda _: SimpleNamespace(fourth=lambda: None)
+        gallery["maps"][MID]["points"] = [dict(floor="-4", x=2, y=2)]
+    elif failure == "size":
+        monkeypatch.setattr(fourth, "LIMIT", 32)
+    before = deepcopy(gallery)
+    with pytest.raises(RouteError, match="已停止" if failure == "cancel" else "B4"):
+        prepare_maps(library, gallery, cancelled=lambda: failure == "cancel")
+    assert gallery == before
+
+
+def test_total_limit_is_for_the_whole_selected_gallery(library, monkeypatch):
+    other = "107023"
+    library._maps[other] = library._maps[MID]
+    monkeypatch.setitem(fourth.FOURTH, other, fourth.FOURTH[MID])
+    rows = {}
+    for mid in (MID, other):
+        drawing = dict(sample()["b4Drawing"], mapId=mid, strokes=[[[24, 12]] * 1000] * 40)
+        rows[mid] = dict(points=[], b4Drawing=drawing)
+        assert len(prepare_maps(library, dict(id="local", maps={mid: rows[mid]}))) == 1
+    with pytest.raises(RouteError, match="512 KiB"):
+        prepare_maps(library, dict(id="local", maps=rows))
+
+
+def test_retry_after_interruption_reuses_the_complete_b4_package(library, monkeypatch):
+    import io
+    import uuid
+    import zipfile
+    import route_submission as submission
+
+    calls, payloads = [], []
+    draft = dict(id=str(uuid.uuid4()), work_id=str(uuid.uuid4()), revision=1, packages=[],
+                 status="draft", content_kind=submission.CONTENT_KIND, scenario=SCOPE.scenario)
+
+    def local_request(method, path, body):
+        calls.append((method, path))
+        if path.endswith("/upload-sessions"):
+            payloads.append(body.copy())
+            if len(payloads) == 1:
+                raise AccountError("本地中断")
+            return dict(body, gallery_version_id=draft["id"], id=str(uuid.uuid4()), status="completed")
+        if path.endswith("/submit"):
+            assert body == {"confirmed": True}
+            return dict(draft, status="pending")
+        return draft
+
+    monkeypatch.setattr(submission, "upload_object", lambda *a, **kw: pytest.fail("unexpected upload"))
+    gallery = dict(id="personal", maps={MID: dict(points=[], **fourth.attachment(sample()))})
+    attempt = submission.Submission(gallery["id"], prepare_maps(library, gallery), "本地测试", "", scope_id=SCOPE.id)
+    account = SimpleNamespace(username="local", authorized=local_request)
+    with pytest.raises(AccountError, match="本地中断"):
+        attempt.run(account)
+    package = attempt.package
+    assert attempt.run(account)["status"] == "pending"
+    assert attempt.package is package and payloads[0] == payloads[1]
+    assert calls.count(("POST", submission.BASE)) == 1
+    with zipfile.ZipFile(io.BytesIO(package.archive)) as archive:
+        assert archive.namelist() == [submission.MANIFEST_NAME]
+        assert json.loads(archive.read(submission.MANIFEST_NAME))["maps"] == [sample()]
+
+
+def test_missing_editor_cannot_silently_publish_just_the_upper_route():
+    from scoped_route_library import ScopedRouteLibrary
+    row = dict(points=[dict(floor="-4", x=1, y=2)])
+    other = dict(points=[], **fourth.attachment(sample()))
+    for data in (row, other):
+        gallery = dict(id="personal", maps={MID: data})
+        with pytest.raises(RouteError, match="B4"):
+            ScopedRouteLibrary.package_maps(SimpleNamespace(scope=SCOPE), gallery)
+        with pytest.raises(AccountError, match="B4"):
+            prepare_maps(SimpleNamespace(scope=SCOPE), gallery)
+
+
+@pytest.mark.parametrize("flags", [{"source": {"workId": "source"}}, {"readonly": True},
+                                   {"originWorkId": "copied"}, {"id": "default"}])
+def test_fourth_saves_never_bypass_gallery_ownership(library, flags):
+    gallery = dict(id="personal", maps={MID: fourth.attachment(sample())})
+    gallery.update(flags)
+    with pytest.raises(AccountError, match="可编辑图库"):
+        prepare_maps(library, gallery)
+
+
+@pytest.mark.parametrize("invalid", ["truncated", "malformed"])
+def test_loading_must_not_drop_saved_visits_in_a_fourth_route(tmp_path, invalid):
+    path = tmp_path / "gallery.json"
+    points = [dict(floor="-1", x=i, y=2) for i in range(128 if invalid == "truncated" else 2)]
+    points.append(dict(floor="-4", x=4, y=2 if invalid == "truncated" else "invalid"))
+    gallery = dict(id="personal", name="本地", maps={MID: dict(points=points)})
+    raw = json.dumps(dict(schema=custom_maps.GALLERY_SCHEMA, routeCatalogId=SCOPE.id, galleries=[gallery])).encode()
+    path.write_bytes(raw)
+    store = GalleryStore(path, scope=SCOPE)
+    assert "B4" in store.load_error
+    assert path.read_bytes() == raw
 
 
 def test_cross_floor_badge_sums_spans_and_ignores_transfer():
@@ -253,14 +375,40 @@ def test_broken_sibling_scope_revokes_snapshot_without_rewriting_file(tmp_path):
     assert path.read_bytes() == b"{"
 
 
-def test_share_checkbox_from_previous_gallery_snapshot_cannot_send_new_ink():
+def test_submission_checks_current_generation_inside_snapshot_for_every_gallery():
+    import threading
+    from client_custom_gallery import CustomGalleryService
+    state = SimpleNamespace(_committed_lock=threading.RLock(), _resource_generation=2, _committed_generation=9,
+                            _committed_library=object(), _closed=False, _busy=False, _pending=False,
+                            _data_error="", _refresh_pending=False, _committed={"personal": dict(id="personal", maps={})},
+                            submissionChoices=lambda: [dict(id="personal", generation=9)])
+    with pytest.raises(ValueError, match="图库已变化"):
+        CustomGalleryService.submissionSnapshot(state, "personal", 8)
+    with pytest.raises(ValueError, match="可编辑"):
+        CustomGalleryService.submissionSnapshot(state, "other", 9)
+    lib, generation, gallery = CustomGalleryService.submissionSnapshot(state, "personal", 9)
+    assert lib is state._committed_library and generation == 2
+    assert gallery == state._committed["personal"] and gallery is not state._committed["personal"]
+
+
+def test_changed_gallery_during_local_packaging_stops_before_draft(monkeypatch):
+    import route_submission
     from client_route_plaza import RoutePlazaService
-    notes = []
+    captured, sent, notes = [], [], []
+    owner = ("local", 1)
+    context = (object(), 3, dict(id="personal", maps={}))
+    current = iter([True, False])
+    gallery = SimpleNamespace(submissionSnapshot=lambda gid, generation: context,
+                              submissionContextCurrent=lambda _: True,
+                              submissionDiskCurrent=lambda _: next(current))
     state = SimpleNamespace(_editor_open=True, _busy=False, _closing=False, _closed=False,
-                            account=SimpleNamespace(username="local"), _submission=None,
-                            galleries=SimpleNamespace(submissionChoices=lambda: [
-                                dict(id="personal", hasFourth=True, generation=9)]),
-                            _note=lambda text, error: notes.append(text))
-    RoutePlazaService.submitGallery(state, "personal", "本地测试", "", True, 8)
-    assert len(notes) == 1 and "重新确认" in notes[0]
-    assert state._submission is None
+                            _submission=None, _editor_generation=2, _editor_version="", _scope_id=SCOPE.id,
+                            _request=(1,), account=SimpleNamespace(username="local", identity_context=owner),
+                            _job=SimpleNamespace(signals=SimpleNamespace(progress=SimpleNamespace(emit=lambda *_: None))),
+                            galleries=gallery, _run=lambda name, job: captured.append(job), _note=lambda *a: notes.append(a))
+    monkeypatch.setattr(route_submission, "prepare_maps", lambda *a, **kw: [sample()])
+    monkeypatch.setattr(route_submission.Submission, "run", lambda *a, **kw: sent.append(True))
+    RoutePlazaService.submitGallery(state, "personal", "本地测试", "", 9)
+    with pytest.raises(AccountError, match="图库"):
+        captured[0]()
+    assert not sent and state._submission.maps is None

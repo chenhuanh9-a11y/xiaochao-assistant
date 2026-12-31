@@ -452,12 +452,8 @@ class CustomGalleryService(QObject):
         for gid, name, ro in store.galleries():
             saved = self._committed.get(gid, {})
             maps = saved.get("maps", {})
-            has_fourth = (self._scope_id == "season-s1-nightmare"
-                          and any(mid in fourth.FOURTH and mid in available and fourth.has_fourth(row)
-                                  for mid, row in maps.items()))
             galleries.append(dict(id=gid, name=name, readonly=ro, source=store.source(gid),
-                                  originWorkId=saved.get("originWorkId"), drawnCount=len(available & maps.keys()),
-                                  hasFourth=has_fourth))
+                                  originWorkId=saved.get("originWorkId"), drawnCount=len(available & maps.keys())))
         if self._gallery not in [g["id"] for g in galleries]:
             self._gallery = galleries[0]["id"]
         drawn = available & store.drawn_maps(self._gallery)
@@ -881,7 +877,7 @@ class CustomGalleryService(QObject):
 
     @Slot()
     def addMinecart(self):
-        if self._floor == "-4" and self._state.get("hasMinecartTarget"):
+        if self._floor == "-4" and self._state.get("hasMinecartTarget") and self._state.get("points"):
             self._add_point(0, 0, 0, minecart=True)
 
     def _add_point(self, image_x, image_y, pixels_per_image_unit, *, minecart=False):
@@ -1120,7 +1116,7 @@ class CustomGalleryService(QObject):
             # downloaded work. This does not authorize publishing a derivative.
             origin = gallery.get("originWorkId")
             personal = dict(gallery, id="local-export", originWorkId=None, source=None, readonly=False)
-            maps = route_submission.prepare_maps(self.library, personal, local_file=True)
+            maps = route_submission.prepare_maps(self.library, personal)
             draft = dict(id=str(uuid.uuid4()), work_id=str(uuid.uuid4()), revision=1,
                          status="draft", content_kind="nightmare-routes", packages=[],
                          scenario=SCOPES[self._scope_id].scenario)
@@ -1233,16 +1229,18 @@ class CustomGalleryService(QObject):
 
     def submissionChoices(self):
         """UI snapshot only; never read the writer's mutable GalleryStore."""
-        return [dict(id=row["id"], name=row["name"], hasFourth=row.get("hasFourth", False),
-                     generation=self._committed_generation) for row in self._state["galleries"]
+        return [dict(id=row["id"], name=row["name"], generation=self._committed_generation)
+                for row in self._state["galleries"]
                 if row["id"] != "default" and not row.get("readonly") and not row.get("source") and not row.get("originWorkId")]
 
-    def submissionSnapshot(self, gallery_id):
+    def submissionSnapshot(self, gallery_id, generation=None):
         if self._closed or self._busy or self._pending or self._refresh_pending or self._data_error:
             raise ValueError("自定义图库正忙或资源已变化，请完成当前操作后重试")
         if not any(row["id"] == gallery_id for row in self.submissionChoices()):
             raise ValueError("请选择自己的可编辑图库")
         with self._committed_lock:
+            if generation is not None and generation != self._committed_generation:
+                raise ValueError("图库已变化，请重新选择后再投稿")
             gallery = deepcopy(self._committed.get(gallery_id))
             library = self._committed_library
         if gallery is None:

@@ -26,17 +26,15 @@ Dialog {
                 var key = JSON.stringify(root.state.submissionChoices || [])
                 if (key !== root.choicesKey) {
                     var previous = gallery.currentValue
-                    if (!root.state.submissionLocked) shareFourth.checked = false
                     root.choicesKey = key
                     root.choices = root.state.submissionChoices || []
                     var index = gallery.indexOfValue(previous)
-                    if (index >= 0) gallery.currentIndex = index
+                    if (index >= 0 || (previous && root.visible)) gallery.currentIndex = index
                 }
             }
             if (root.state.editorOpen && !root.visible) {
                 if (root.generation !== root.state.editorGeneration) {
                     root.generation = root.state.editorGeneration
-                    shareFourth.checked = false
                     titleInput.text = root.state.editorTitle
                     description.text = root.state.editorDescription
                 }
@@ -48,7 +46,7 @@ Dialog {
         clip: true; contentWidth: availableWidth
         ColumnLayout {
             width: parent.width; spacing: 10
-            Label { text: "选择当前场景与难度下的个人图库。审核通过后会在路线广场公开。"; color: "#526785"; Layout.fillWidth: true; wrapMode: Text.WordWrap }
+            Label { text: "所选个人图库中已保存的各层路线会一同提交审核。审核通过后会在路线广场公开。"; color: "#526785"; Layout.fillWidth: true; wrapMode: Text.WordWrap }
             Label { visible: !!root.scope; text: root.scope ? "投稿范围 · " + root.scope.name : ""; color: "#354f75"; Layout.fillWidth: true; wrapMode: Text.WordWrap }
             Label { text: "作品名称（2–48 字）"; color: "#142b4b" }
             TextField { id: titleInput; objectName: "submissionTitle"; Layout.fillWidth: true; selectByMouse: true; maximumLength: 48; enabled: !root.state.busy && !root.state.submissionLocked; Accessible.name: "投稿作品名称" }
@@ -67,15 +65,6 @@ Dialog {
                 model: root.choices; textRole: "name"; valueRole: "id"
                 enabled: !root.state.busy && !root.state.submissionLocked
                 Accessible.name: "选择要投稿的图库"
-                onCurrentValueChanged: if (!root.state.submissionLocked) shareFourth.checked = false
-            }
-            CheckBox {
-                id: shareFourth
-                objectName: "submissionIncludeFourth"
-                readonly property var choice: root.choices[gallery.currentIndex]
-                visible: !!choice && !!choice.hasFourth
-                enabled: !root.state.busy && !root.state.submissionLocked
-                text: "这次投稿一同公开独立 B4 路线"
             }
             Label { visible: gallery.count === 0; text: "还没有个人图库，请到自定义图库复制或新建并保存路线。"; color: "#526785"; Layout.fillWidth: true; wrapMode: Text.WordWrap }
             ProgressBar {
@@ -92,10 +81,16 @@ Dialog {
                 AppButton { objectName: "submissionCancel"; visible: root.state.operation === "submit"; text: "停止投稿"; onClicked: routePlazaService.cancelSubmission() }
                 AppButton {
                     objectName: "submissionSubmit"; text: root.state.submissionLocked ? "重试本次投稿" : "打包并提交审核"
-                    primary: true; enabled: !root.state.busy && gallery.count > 0
-                    onClicked: routePlazaService.submitGallery(gallery.currentValue || "", titleInput.text, description.text,
-                                                               shareFourth.visible && shareFourth.checked,
-                                                               shareFourth.choice ? shareFourth.choice.generation : -1)
+                    primary: true; enabled: !root.state.busy && !!gallery.currentValue
+                    property var pressedChoice: null
+                    onPressed: pressedChoice = root.choices[gallery.currentIndex]
+                    onCanceled: pressedChoice = null
+                    onClicked: {
+                        var selected = pressedChoice || root.choices[gallery.currentIndex]
+                        pressedChoice = null
+                        if (selected && selected.id === gallery.currentValue)
+                            routePlazaService.submitGallery(selected.id, titleInput.text, description.text, selected.generation)
+                    }
                 }
             }
         }

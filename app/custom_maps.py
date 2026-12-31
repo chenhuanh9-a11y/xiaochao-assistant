@@ -759,7 +759,7 @@ def render_game_layer(library: CustomMapLibrary, map_id, floor, points, *, point
 
 
 # Galleries --------------------------------------------------------------------
-def _clean_points(raw, *, floors=FLOORS, max_points=MAX_POINTS) -> list[dict]:
+def _clean_points(raw, *, floors=FLOORS, max_points=MAX_POINTS, has_ink=False) -> list[dict]:
     points = []
     for point in raw if isinstance(raw, list) else ():
         if not isinstance(point, dict) or point.get("floor") not in floors:
@@ -780,6 +780,13 @@ def _clean_points(raw, *, floors=FLOORS, max_points=MAX_POINTS) -> list[dict]:
         if _valid_color(point.get("highlight")):
             clean["highlight"] = point["highlight"].upper()
         points.append(clean)
+    # Do not publish only the surviving part of a saved multi-layer route.
+    # Older upper-only galleries keep their existing tolerant reader.
+    if isinstance(raw, list) and (len(points) != len(raw) or len(raw) > max_points):
+        if has_ink or any(isinstance(p, dict) and str(p.get("floor")).lower() in ("-4", "b4") for p in raw):
+            raise RouteError("含 B4 的路线目标无效或过多，请检查图库")
+    elif has_ink and raw is not None and not isinstance(raw, list):
+        raise RouteError("含 B4 的路线目标格式无效，请检查图库")
     return points[:max_points]
 
 
@@ -802,9 +809,9 @@ def _clean_gallery(raw, *, scope=None) -> dict | None:
         return None
     maps = {}
     for map_id, route in (raw.get("maps") or {}).items() if isinstance(raw.get("maps"), dict) else ():
-        points = _clean_points(route.get("points") if isinstance(route, dict) else None,
-                               **(dict(floors=scope.floors, max_points=512 if scope.id == "classic-hard" else 128) if scope else {}))
         ink = attachment(route) if isinstance(route, dict) else {}
+        points = _clean_points(route.get("points") if isinstance(route, dict) else None, has_ink=bool(ink),
+                               **(dict(floors=scope.floors, max_points=512 if scope.id == "classic-hard" else 128) if scope else {}))
         if ink:
             validate(scope, str(map_id), ink)
         if points or ink:
@@ -1122,12 +1129,12 @@ class GalleryStore:
             gallery = self._find(gallery_id)
             if gallery is None or self.readonly(gallery_id):
                 return False
-            points = _clean_points(points, **(dict(floors=self.scope.floors,
-                max_points=512 if self.scope.id == "classic-hard" else 128) if self.scope else {}))
             from fourth_floor_routes import attachment, validate
             mid = str(map_id)
             old = gallery["maps"].get(mid)
             data = attachment(old or {}) if ink is None else attachment(ink)
+            points = _clean_points(points, has_ink=bool(data), **(dict(floors=self.scope.floors,
+                max_points=512 if self.scope.id == "classic-hard" else 128) if self.scope else {}))
             if data:
                 validate(self.scope, mid, data)
             if points or data:

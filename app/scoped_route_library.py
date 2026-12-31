@@ -213,7 +213,7 @@ class ScopedRouteLibrary:
         for mid, row in gallery.get("maps", {}).items():
             if cancelled():
                 raise RouteError("已停止投稿")
-            if fourth.attachment(row):
+            if fourth.has_fourth(row):
                 raise RouteError("当前编辑资源没有独立 B4 底图，请使用对应结构包或导出 JSON")
             if not row.get("points"):
                 continue
