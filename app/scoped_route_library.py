@@ -320,7 +320,7 @@ class ScopedRouteGraph:
         source += "JSON.stringify(" + expression + ")"
         result = engine.evaluate(source, "qt-route-adapter.js")
         if result.isError():
-            raise RouteError(result.toString())
+            raise RouteError(result.toString().removeprefix("Error: "))
         return json.loads(result.toString())
 
     def encode_points(self, points):

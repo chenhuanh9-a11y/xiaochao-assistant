@@ -543,6 +543,12 @@ class _ImportedStructureGraph:
         return self._plan_native(points)
 
     @property
+    def first_gap(self):
+        """Destination index of the first unconnected leg in this worker's latest plan."""
+        gaps = getattr(self.android_planner, "gaps", ())
+        return gaps[0][0] if gaps else 0
+
+    @property
     def plan_warning(self):
         planner = self.android_planner
         gaps = getattr(planner, "gaps", [])

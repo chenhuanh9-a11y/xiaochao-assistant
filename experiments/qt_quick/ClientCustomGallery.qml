@@ -762,6 +762,21 @@ Item {
                             }
                         }
                     }
+                    AppButton {
+                        objectName: "customSplitGap"
+                        property int gap: root.state.firstGap || 0
+                        visible: root.state.editing && !root.state.readonly && gap > 0
+                        enabled: visible && !root.state.busy
+                        Layout.fillWidth: true
+                        variant: "outline"
+                        text: "从第" + (gap + 1) + "点另起"
+                        ToolTip.visible: hovered
+                        ToolTip.text: "保留所有点，让这两段路线独立。可以撤销。"
+                        onClicked: {
+                            root.savedPointsScrollY = points.contentY
+                            customGalleryService.splitGap(gap)
+                        }
+                    }
                     RowLayout {
                         AppButton { variant: "outline"; text: "撤销"; Layout.fillWidth: true; implicitWidth: 70; enabled: root.state.canUndo && !root.state.busy; onClicked: customGalleryService.undo() }
                         AppButton { variant: "outline"; text: "重做"; Layout.fillWidth: true; implicitWidth: 70; enabled: root.state.canRedo && !root.state.busy; onClicked: customGalleryService.redo() }

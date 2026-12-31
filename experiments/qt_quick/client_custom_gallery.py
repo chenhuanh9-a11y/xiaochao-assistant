@@ -154,7 +154,7 @@ class CustomGalleryService(QObject):
                            routeLength=empty_route_length(), mapComparisons=[],
                            routeLengthUnitDescription=UNIT_SHORT_DESCRIPTION,
                            selectedGallery="default", selectedMap="", selectedFloor="1", readonly=True,
-                           imageUrl="", imageWidth=0, imageHeight=0, planError="", canUndo=False,
+                           imageUrl="", imageWidth=0, imageHeight=0, planError="", firstGap=0, canUndo=False,
                            canRedo=False, available=False, libraryMessage="正在读取自定义图集")
         self._message = ""
         QTimer.singleShot(0, self.refresh)
@@ -569,7 +569,7 @@ class CustomGalleryService(QObject):
             routeLengthUnitDescription=UNIT_SHORT_DESCRIPTION,
             readonly=bool(self._data_error) or store.readonly(self._gallery),
             source=store.source(self._gallery), canDelete=not self._data_error and self._gallery != "default",
-            imageUrl="", imageWidth=0, imageHeight=0, planError="", available=self.library.available,
+            imageUrl="", imageWidth=0, imageHeight=0, planError="", firstGap=0, available=self.library.available,
             libraryMessage=self.library.error, dataError=self._data_error, canUndo=bool(self._past), canRedo=bool(self._future))
 
         current_route_length = None
@@ -598,6 +598,7 @@ class CustomGalleryService(QObject):
                 try:
                     segments = graph.plan(points)
                     state["planError"] = getattr(graph, "plan_warning", "")
+                    state["firstGap"] = getattr(graph, "first_gap", 0)
                     if ink:
                         segments = fourth.display_segments(self.library, self._map, ink) + segments
                 except RouteError as error:
@@ -971,6 +972,26 @@ class CustomGalleryService(QObject):
                 points[index].pop("highlight", None)
             self._edit(points)
         self._run(edit, "房间高亮已保存", galleries_changed=True)
+
+    @Slot(int)
+    def splitGap(self, index):
+        """Only split a reported gap, preserving the authored targets on both sides."""
+        state = self._state
+        if (not self._editing or state["readonly"] or index < 1 or state.get("firstGap") != index
+                or not state.get("planError")):
+            return
+
+        def split():
+            points = self._store.route(self._gallery, self._map)
+            if (self._state is not state or not self._editing or self._gallery != state["selectedGallery"]
+                    or self._map != state["selectedMap"] or points != state["points"]
+                    or index >= len(points) or points[index].get("start")):
+                raise ValueError("路线已变化，请重新确认分段位置")
+            points[index]["start"] = True
+            self._edit(points)
+            self._start = False
+
+        self._run(split, f"已从第{index + 1}点另起一段", galleries_changed=True)
 
     @Slot()
     def toggleNewStart(self):
