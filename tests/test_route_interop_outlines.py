@@ -1,5 +1,9 @@
 from types import SimpleNamespace
+from pathlib import Path
+import sys
 
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "experiments/qt_quick"), str(ROOT / "app")]
 from client_custom_gallery import _outline_floors
 
 

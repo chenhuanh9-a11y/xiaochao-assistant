@@ -10,7 +10,6 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 from PySide6.QtGui import QGuiApplication
-from PySide6.QtTest import QTest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "experiments/qt_quick"), str(ROOT / "app")]
@@ -66,7 +65,7 @@ def test_queued_card_lengths_do_not_block_use_or_change_a_later_selection(tmp_pa
         until = time.monotonic() + 8
         while not condition() and time.monotonic() < until:
             app.processEvents()
-            QTest.qWait(5)
+            time.sleep(0.005)  # Let Python workers run even with a busy event loop.
         assert condition(), service.message
 
     def selected(key):

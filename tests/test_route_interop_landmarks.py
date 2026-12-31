@@ -1,8 +1,12 @@
 """Map markers share an identity with a specific mask; never infer it from a map number."""
 import json
+from pathlib import Path
+import sys
 
 import numpy as np
 
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "experiments/qt_quick"), str(ROOT / "app")]
 import map_landmarks as marks
 from s1_android_route_registration import S1_CURRENT
 

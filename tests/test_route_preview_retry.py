@@ -55,7 +55,9 @@ class _Host(QObject):
 def _wait(check, timeout=6):
     end = time.monotonic() + timeout
     while not check() and time.monotonic() < end:
-        QTest.qWait(20)
+        # Give Python image-provider callbacks a timeslice even on a busy Qt loop.
+        QGuiApplication.processEvents()
+        time.sleep(0.01)
     assert check()
 
 
@@ -101,6 +103,8 @@ ApplicationWindow {
         assert art.property("source").isEmpty()
     finally:
         slow.release.set()
+        if slow.started.is_set():
+            slow.done.wait(timeout=3)
         window.close()
         engine.deleteLater()
         app.processEvents()
