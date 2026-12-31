@@ -52,10 +52,21 @@ def generate(android, commit, output, lock):
         return subprocess.check_output(["git", "-C", str(android), "show",
                                         f"{commit}:mobile/app/src/main/assets/{name}"])
 
+    positioned = json.loads(read("season-maps/s1/catalog.json"))["maps"]
+    templates = json.loads(read("season-route-editor/catalog.json"))["templates"]
+    catalog = {row["id"]: (row["difficulty"], row["name"]) for row in positioned}
+    require(len(catalog) == len(positioned) == len(templates)
+            and catalog == {row["mapId"]: (row["difficulty"], row["name"]) for row in templates},
+            "positioned/editor map labels")
+    require(all(re.fullmatch("[0-9]+", mid) and mode in ("hard", "nightmare")
+                and re.fullmatch(r"(困难|噩梦) [0-9]{2}", label) for mid, (mode, label) in catalog.items()),
+            "fixed labels")
+    extended = {row["id"] for row in positioned if any(f["id"] == "b4" for f in row["floors"])}
     maps = json.loads(read("room-guides.json"))
     carts = json.loads(read("b4-minecarts.json"))
     grids = json.loads(read("season-b4-grid.json"))
-    require(carts["schema"] == "s1-b4-minecarts-v1" and grids.keys() == carts["maps"].keys(), "index")
+    require(carts["schema"] == "s1-b4-minecarts-v1" and extended == grids.keys() == carts["maps"].keys(),
+            "index")
     registrations = {}
     for mid, grid in sorted(grids.items()):
         require(re.fullmatch("[0-9]+", mid) and grid["source"]["registeredMapId"] == mid, mid)
@@ -99,6 +110,7 @@ def generate(android, commit, output, lock):
                               hashlib.sha256(payload).hexdigest())
     lock.write_text('"""Generated fourth-floor bindings. No artwork or routing data."""\n'
                     f'SOURCE_COMMIT = {commit!r}\n'
+                    'SEASON_MAPS = ' + pprint.pformat(catalog, width=100, sort_dicts=True) + '\n'
                     'FOURTH = ' + pprint.pformat(registrations, width=110, sort_dicts=True) + '\n',
                     encoding="utf-8")
 

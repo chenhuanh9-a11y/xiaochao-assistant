@@ -1428,13 +1428,13 @@ class LiveRuntime:
                 if session is not None:
                     session.end_round()
                 session = self._s1_structure_session = StructureEvidenceSession(catalog, str(self._round))
-            ticket = session.begin_observation(str(floor))
-            self._s1_structure_ticket = ticket
-            self._automatic_candidate_rows = []
-            intent_generation = self._group_intent_generation
             locked_map = self._s1_round_locked_map()
             if locked_map and locked_map not in catalog.map_ids:
                 return None, None, "locked-map-resource-unavailable"
+            ticket = session.begin_observation(str(floor), locked_map_id=locked_map)
+            self._s1_structure_ticket = ticket
+            self._automatic_candidate_rows = []
+            intent_generation = self._group_intent_generation
         obsolete = lambda: (self._cancelled(cancelled) or epoch != self._epoch
             or frame_id != self._frame_id or engine is not self._engine
             or intent_generation != self._group_intent_generation)
@@ -1442,7 +1442,7 @@ class LiveRuntime:
             floor_source="current-frame-verified", cancelled=obsolete,
             budget_seconds=self._recorded_s1_scan_budget if self._s1_provisional_enabled() else S1_STRUCTURE_CANDIDATE_BUDGET_SECONDS,
             **({"planned_map_ids": (locked_map,)} if locked_map else {}))
-        rows = StructureCandidateScanner.rank_rows(report, engine.pack)
+        rows = StructureCandidateScanner.rank_rows(report, engine.pack, locked_map_id=locked_map)
         with self._lock:
             if obsolete() or not self._identity_observation_current() or not session.commit(report, ticket):
                 return None, None, "stale-structure-observation"
@@ -1471,6 +1471,7 @@ class LiveRuntime:
         """One captured ticket streams material; finalization never chooses again."""
         from s1_structure_selection import StructureCatalog, StructureEvidenceSession, StructureCandidateScanner
         from s1_stream_priority import candidate_order
+        from s1_structure_selection import fourth_floor_discovery
         catalog = StructureCatalog.from_engine(engine)
         shape = tuple(frame.shape)
         dimensions = tuple(captured.context.full_client_size)
@@ -1529,7 +1530,8 @@ class LiveRuntime:
                 preferred = pool.locked_id or (pool.remaining[0] if len(pool.remaining) == 1 else (assisted_pick or preferred))
                 if preferred not in pool.remaining:
                     preferred = None
-            ticket = session.begin_observation(str(floor))
+            discover_fourth = not round_map_id and fourth_floor_discovery(catalog.season, str(floor), catalog.map_ids)
+            ticket = session.begin_observation(str(floor), locked_map_id=round_map_id)
             self._s1_structure_ticket = ticket
             self._automatic_candidate_rows = []
             owner = object()
@@ -1543,7 +1545,8 @@ class LiveRuntime:
             private_sequence = self._private_observation_sequence
         first_result = None
         attempted = set()
-        last_material_reason = "no-current-supported-candidates"
+        last_material_reason = ("s1-fourth-needs-upper-floor" if discover_fourth else "no-current-supported-candidates")
+        fourth_material = None
         started = time.monotonic()
         private_report = None
         private_material_ms = 0.0
@@ -1596,8 +1599,8 @@ class LiveRuntime:
                     self._revoke_render(reason)  # Last mutation; notification may reenter.
 
         def publish(report):
-            nonlocal first_result, last_material_reason, private_material_ms
-            rows = StructureCandidateScanner.rank_rows(report, engine.pack)
+            nonlocal first_result, last_material_reason, private_material_ms, fourth_material
+            rows = StructureCandidateScanner.rank_rows(report, engine.pack, locked_map_id=round_map_id)
             with self._lock:
                 if private_enabled:
                     if self._s1_private_pool is not pool or pool.recovery_revision != recovery_revision:
@@ -1658,6 +1661,8 @@ class LiveRuntime:
                             and self._render.get("token") == result.get("renderToken")
                             and self._display_current(self._render)):
                         first_result = result
+                        if discover_fourth:
+                            fourth_material = mid
                         if (private_enabled and self._s1_private_pool is pool
                                 and pool.accept_material(mid, coordinate_current=True)):
                             if self._native_s1_final_round_lock:
@@ -1713,7 +1718,7 @@ class LiveRuntime:
                 except (ValueError, TypeError, KeyError, OSError):
                     pass  # A missing/unbound hint leaves the original full fit.
             coord_rec = getattr(engine, "qt_s1_coordinate_recognition", None)
-            if (private_enabled and not pool.locked_id and not recovery_scan
+            if (private_enabled and not pool.locked_id and not recovery_scan and not discover_fourth
                     and len(pool.remaining) > 1 and coord_rec is not None
                     and getattr(coord_rec.observer.filter, "has_warm_pool", None) is not None
                     and coord_rec.observer.filter.has_warm_pool(pool.remaining, str(floor))):
@@ -1907,7 +1912,7 @@ class LiveRuntime:
                     # Queued historical evidence may prune again after a
                     # contradiction. The first fresh recovery observation still
                     # owes one full catalogue pass, regardless of that ledger.
-                    scan_plan, scan_revision = ((tuple(catalog.map_ids) if recovery_scan else tuple(pool.remaining)),
+                    scan_plan, scan_revision = ((tuple(catalog.map_ids) if recovery_scan or discover_fourth else tuple(pool.remaining)),
                         pool.revision) if private_enabled else ((), None)
                     options = dict(planned_map_ids=scan_plan,
                         first_material_committed=(first_material_committed
@@ -1949,7 +1954,7 @@ class LiveRuntime:
             # legacy auto-test evidence experiments retain their own policy.
             # An unconfirmed singleton may still restore competition once on
             # this immutable frame, without acquiring a new public owner.
-            if private_enabled and len(scan_plan) == 1 and first_result is None:
+            if private_enabled and not discover_fourth and len(scan_plan) == 1 and first_result is None:
                 retry_full = False
                 with self._lock:
                     if (current() and self._s1_private_pool is pool and pool.revision == scan_revision
@@ -2061,10 +2066,11 @@ class LiveRuntime:
             # A valid captured frame remains historical evidence after an
             # ordinary close, even if first paint lost the race. No UI authority
             # follows it. Queue ordering is capture admission, not finish time.
-            if private_enabled and not sync_private_done and not (pool.retain_locked_identity and pool.locked_id):
+            if (private_enabled and not sync_private_done and not (pool.retain_locked_identity and pool.locked_id)
+                    and (not discover_fourth or fourth_material is not None)):
                 self._enqueue_private_observation(pool, engine, catalog, captured, frame, str(floor),
                     digest, epoch, frame_id, round_id, cycle, payload, private_sequence,
-                    initial_scale_hint=immediate_scale)
+                    initial_scale_hint=immediate_scale, fourth_material=fourth_material)
 
     @property
     def private_evidence_busy(self):
@@ -2173,7 +2179,7 @@ class LiveRuntime:
 
     def _enqueue_private_observation(self, pool, engine, catalog, captured, frame, floor,
                                      digest, epoch, frame_id, round_id, cycle, payload, sequence,
-                                     *, initial_scale_hint=None):
+                                     *, initial_scale_hint=None, fourth_material=None):
         import numpy as np
         # Immutable source pixels, at most one running plus one latest queued.
         owned_frame = np.frombuffer(frame.tobytes(order="C"), dtype=np.uint8).reshape(frame.shape)
@@ -2206,6 +2212,8 @@ class LiveRuntime:
                         return
                     # Read remaining/revision at START, not queue admission.
                     before, revision = tuple(pool.remaining), pool.revision
+                    if fourth_material is not None and fourth_material not in before:
+                        return
                     scale_hint = None
                     steady_sig = self._steady_signature(captured)
                     for key, entry in self._s1_steady_scales.items():
@@ -2240,6 +2248,10 @@ class LiveRuntime:
                     if (evidence.get("mode"), evidence.get("resourceKey"), evidence.get("floor")) != (
                             catalog.mode, catalog.resource_key, floor):
                         state = "failed"
+                        return
+                    if fourth_material is not None and (evidence.get("coordinateVerified") is not True
+                            or fourth_material in evidence.get("contradictedMapIds", ())
+                            or evidence.get("reason") == "coordinate-or-catalogue-conflict"):
                         return
                     was_locked = pool.locked_id
                     reason = pool.observe(evidence)

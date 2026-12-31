@@ -38,6 +38,7 @@ _OPERATION_MESSAGES = {
     "s1-structure-candidates-awaiting-confirmation": ("地图仍需确认", "已找到结构候选，但尚未唯一确认地图，未生成正式贴合。请继续核对或确认候选。", "identity"),
     "similar-group-pending": ("地图仍需确认", "当前画面对应多个相似地图，尚未唯一确认，未生成正式贴合。请继续探索或选择候选地图。", "identity"),
     "manual-map-selection-pending": ("请选择地图", "当前使用手动选图，尚未选择地图，未开始贴合。请先选择本局地图。", "identity"),
+    "s1-fourth-needs-upper-floor": ("B4 暂不能确认图号", "共用核心房或局部结构可能对应多张图。请先打开 B1、B2 或 B3 确认图号，再切回 B4。", "recognition-alignment"),
     "no-current-supported-candidates": ("当前结构暂未匹配", "当前画面尚未得到通过位置核验的地图候选，本次未生成贴合。请等待地图画面稳定或探索更多结构后重新开图。", "recognition-alignment"),
     "candidate-floor-unavailable": ("暂未读到楼层", "当前楼层高亮暂时无法确认，已撤下贴合。请保持地图打开，等待画面稳定。", "floor"),
     "candidate-map-closed": ("地图已关闭", "地图已关闭，本次楼层观察结束。", "floor"),
