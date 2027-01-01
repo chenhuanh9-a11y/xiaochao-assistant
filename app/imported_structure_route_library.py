@@ -28,7 +28,7 @@ from route_plaza_registration import (
     CLASSIC_S0, LEGACY_S0, S1_DISPLAY_REGISTRATION, S1_ROUTE_SIGNATURES,
     grid_artwork_point, normalized_artwork_point,
 )
-from route_scopes import RouteScope, retired_route, structure_package_import_hint
+from route_scopes import RouteScope, package_map_entry_id, retired_route, structure_package_import_hint
 
 
 _GRID_STEP = 4
@@ -1160,7 +1160,7 @@ class ImportedStructureRouteLibrary:
                 raise RouteError(f"地图 {str(mid)[:48]} 未安装或已退役，无法完整打包。请导出 JSON 保留原路线")
             plan = self.graph(mid).document(row["points"])
             maps.append(dict(
-                mapEntryId=mid,
+                mapEntryId=package_map_entry_id(self.scope, mid, plan),
                 displayName=self.name(mid),
                 defaultFloor=plan["points"][0]["floor"],
                 floors=[],

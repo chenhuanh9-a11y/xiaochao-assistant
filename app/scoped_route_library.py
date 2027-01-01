@@ -19,7 +19,7 @@ import numpy as np
 from PIL import Image
 
 from custom_maps import DEFAULT_COLOR, RouteError
-from route_scopes import SCOPES, retired_route
+from route_scopes import SCOPES, package_map_entry_id, retired_route
 import fourth_floor_routes as fourth
 
 MODEL_FILE = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "android_route_model.js"
@@ -217,7 +217,7 @@ class ScopedRouteLibrary:
             if not row.get("points"):
                 continue
             plan = self.graph(mid).document(row["points"])
-            maps.append(dict(mapEntryId=mid, displayName=self.name(mid),
+            maps.append(dict(mapEntryId=package_map_entry_id(self.scope, mid, plan), displayName=self.name(mid),
                              defaultFloor=plan["points"][0]["floor"], floors=[], routePlan=plan))
         if not 1 <= len(maps) <= self.scope.max_maps:
             raise RouteError("请选择含有已保存路线的图库")
