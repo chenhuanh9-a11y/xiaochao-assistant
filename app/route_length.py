@@ -284,6 +284,19 @@ def empty_route_length(
     )
 
 
+def _fourth_floor_hint(spans, scale):
+    """Keep the PC total on one canvas. The Android gallery card omits B4 ink."""
+    upper = [s for s in spans if str(s.get("floor")) != "-4"]
+    if not upper:
+        return "安卓只预览 B4 画线，不显示这段长度"
+    edge = upper[0].get("sourceLongEdge")
+    if not edge or not all(s.get("sourceLongEdge") == edge and "sourcePixels" in s for s in upper):
+        return "电脑总长含 B4，安卓单独预览 B4 画线"
+    pixels = math.fsum(s["sourcePixels"] for s in upper)
+    units = pixels_to_units(pixels, edge, units_per_long_edge=scale)
+    return f"安卓上层 {format_route_length(units)}，电脑按整图比例计入 B4"
+
+
 def summarize_route_length(
     graph,
     segments: Sequence[Mapping],
@@ -494,11 +507,16 @@ def summarize_route_length(
     else:
         tooltip = f"总长 0 {UNIT_LABEL}\n{UNIT_SHORT_DESCRIPTION}"
 
+    hint = UNIT_SHORT_DESCRIPTION
+    if floor_px.get("-4", 0.0) > _ZERO_EPS:
+        hint = _fourth_floor_hint(spans, units_per_long_edge)
+        tooltip += "\n" + hint
+
     return dict(
         unit=UNIT_LABEL,
         unitsPerLongEdge=float(units_per_long_edge),
         referenceLongEdge=float(reference_long_edge),
-        unitDescription=UNIT_SHORT_DESCRIPTION,
+        unitDescription=hint,
         unitDetailDescription=UNIT_DESCRIPTION,
         totalPixels=_rounded(total_px, 100),
         totalUnits=_rounded(total_units) if total_units > _ZERO_EPS else 0.0,

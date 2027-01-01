@@ -94,3 +94,30 @@ def test_other_saved_gallery_with_gap_is_not_shown_as_shorter():
     )
     assert summary["error"]
     assert not summary["totalUnits"]
+
+
+def test_fourth_floor_shows_upper_reference_without_changing_native_lengths():
+    spans = measured_spans()
+    ink = dict(floor="-4", end=-1, points=[(0, 0), (40, 0)])
+    for combined in ([ink] + spans, spans + [ink]):
+        summary = summarize_route_length(None, combined, ["1", "2", "-4"], {}, 600)
+        assert summary["totalText"] == "12.1 格"
+        assert summary["unitDescription"] == "安卓上层 12.5 格，电脑按整图比例计入 B4"
+        assert summary["unitDescription"] in summary["tooltipText"]
+        assert summary["totalPixels"] == round(np.hypot(6, 12) + 10 + 9 + 40, 2)
+        assert summary["floors"][-1]["text"] == "6.7 格"
+
+
+def test_fourth_floor_preview_and_unregistered_runs_never_claim_a_shared_number():
+    ink = dict(floor="-4", end=-1, points=[(0, 0), (20, 0)])
+    native = dict(floor="1", end=1, points=[(0, 0), (40, 0)])
+    pure = summarize_route_length(None, [ink], ["1", "-4"], {}, 100)
+    assert pure["unitDescription"] == "安卓只预览 B4 画线，不显示这段长度"
+    for run in ([native], [dict(measured_spans()[0], sourceLongEdge=90), *measured_spans()]):
+        summary = summarize_route_length(None, [ink] + run, ["1", "2", "-4"], {}, 600)
+        assert summary["unitDescription"] == "电脑总长含 B4，安卓单独预览 B4 画线"
+    upper = summarize_route_length(None, measured_spans(), ["1", "2", "-4"], {}, 600)
+    assert upper["totalText"] == "12.5 格"
+    assert "B4" not in upper["unitDescription"]
+    gap = summarize_route_length(None, [ink] + measured_spans(), ["1", "2", "-4"], {}, 600, error="断点")
+    assert gap["error"] and "安卓上层" not in gap["unitDescription"]
