@@ -23,9 +23,9 @@ import imported_author_display
 import imported_original_base
 
 
-def package(path, package_id, components, dependency=None):
+def package(path, package_id, components, dependency=None, *, version="v1"):
     manifest = dict(schema="xingtu-resource-package", formatVersion=1, packageId=package_id,
-                    resourceVersion="v1", clientCompatibility=dict(resourceProtocol=1, requiredCapabilities=[]),
+                    resourceVersion=version, clientCompatibility=dict(resourceProtocol=1, requiredCapabilities=[]),
                     components=[], files=[])
     with zipfile.ZipFile(path, "w") as archive:
         for kind, document in components.items():

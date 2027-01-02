@@ -367,8 +367,8 @@ def attach_original_s1_scanner(engine, native, bundle):
                 catalog.map_ids, catalog.floors, engine.qt_shared_provider,
                 fast_source=getattr(bundle, 'fast_structure_source', None), lazy=True)
         return generic_index[0]
-    engine.qt_generic_structure_shortlist = lambda frame, floor, ids, *, context=None: (
-        _ensure_generic_index().shortlist(frame, floor, ids, context=context))
+    engine.qt_generic_structure_shortlist = lambda frame, floor, ids, *, context=None, cancelled=None: (
+        _ensure_generic_index().shortlist(frame, floor, ids, context=context, cancelled=cancelled))
     def structure_scan(frame, *, floor, floor_source="operator-declared", cancelled=None, budget_seconds=None,
                        on_progress=None, candidate_order=None, preferred_map_id=None,
                        preferred_material_committed=None, private_coordinate_report=None, planned_map_ids=None,
@@ -396,7 +396,10 @@ def attach_original_s1_scanner(engine, native, bundle):
             pool = tuple(planned_map_ids) if planned_map_ids is not None else catalog.map_ids
             if len(pool) > 1:
                 try:
-                    effective_order = _ensure_generic_index().shortlist(frame, floor, pool)
+                    ranked = _ensure_generic_index().shortlist(frame, floor, pool, cancelled=cancelled)
+                    # The scanner validates a permutation of the complete catalog
+                    # before applying an independently authorized subset.
+                    effective_order = ranked + tuple(mid for mid in catalog.map_ids if mid not in pool)
                 except Exception:
                     effective_order = candidate_order
         scanner = StructureCandidateScanner(catalog, fit,

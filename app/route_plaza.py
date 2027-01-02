@@ -25,6 +25,7 @@ import re
 from urllib import error, request
 from urllib.parse import urlencode, urljoin, urlsplit
 import zipfile
+import zlib
 
 import numpy as np
 
@@ -70,6 +71,13 @@ class PlazaRoute:
     @property
     def updated_date(self) -> str:
         return self.updated_at[:10]
+
+    def work_revision_delta(self, local) -> int:
+        """Zero also covers incomparable legacy records. Never mix package and work counters."""
+        current = _count(local.get("workRevision"))
+        if not current or not self.revision or local.get("workId") != self.work_id:
+            return 0
+        return self.revision - current
 
     @property
     def scope(self):
@@ -257,7 +265,8 @@ def fetch_archive(url: str, expected_bytes: int, expected_sha256: str) -> bytes:
     return data
 
 
-def read_manifest(archive: bytes, package: dict, version: dict) -> dict:
+def _archive_manifest(archive: bytes, package: dict) -> dict:
+    """Decode the same single, bounded manifest for files and granted downloads."""
     try:
         with zipfile.ZipFile(io.BytesIO(archive)) as bundle:
             members = bundle.infolist()
@@ -267,21 +276,46 @@ def read_manifest(archive: bytes, package: dict, version: dict) -> dict:
             if size > MAX_MANIFEST_BYTES or size != package.get("manifest_bytes", size):
                 raise AccountError("路线包内容大小不符")
             raw = bundle.read(MANIFEST_NAME)
-    except zipfile.BadZipFile:
-        raise AccountError("路线包已损坏") from None
+    except (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError, OSError):
+        raise AccountError("路线包已损坏或格式不受支持，请重新下载") from None
     try:
         manifest = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
         raise AccountError("路线包内容无法识别") from None
+    if not isinstance(manifest, dict):
+        raise AccountError("路线包内容不符合格式")
+    return manifest
+
+
+def read_local_manifest(archive: bytes, scope) -> dict:
+    """A local file has no download grant. Check the selected context independently."""
+    manifest = _archive_manifest(archive, {})
+    if (manifest.get("scenario", "lady-of-misfortune"), manifest.get("mode")) != (scope.scenario, scope.mode):
+        raise AccountError("请先选择路线包对应的场景与难度")
+    package = dict(package_id=manifest.get("packageId"), revision=manifest.get("revision"))
+    return _verify_manifest(manifest, scope, package, manifest.get("workId"))
+
+
+def read_manifest(archive: bytes, package: dict, version: dict) -> dict:
+    manifest = _archive_manifest(archive, package)
     scope = scope_for(version.get("scenario", "lady-of-misfortune"), package.get("mode", "nightmare"))
+    return _verify_manifest(manifest, scope, package, version.get("work_id"))
+
+
+def _verify_manifest(manifest, scope, package, work_id):
     expected = dict(schemaVersion=scope.schema_version, contentKind=CONTENT_KIND, mode=scope.mode,
-                    packageId=package.get("package_id"), revision=package.get("revision"), workId=version.get("work_id"))
-    if not isinstance(manifest, dict) or any(manifest.get(key) != value for key, value in expected.items()):
+                    packageId=package.get("package_id"), revision=package.get("revision"), workId=work_id)
+    if any(manifest.get(key) != value for key, value in expected.items()):
         raise AccountError("路线包与广场记录不一致")
     if scope.schema_version == 4 and (manifest.get("routeCatalogId"), manifest.get("scenario")) != (scope.id, scope.scenario):
         raise AccountError("路线包场景与下载授权不一致")
     if not isinstance(manifest.get("maps"), list) or not 1 <= len(manifest["maps"]) <= scope.max_maps:
         raise AccountError("路线包地图数量异常")
+    # Local file exchange and older receipts can omit the counts. If granted,
+    # compare them to the entire manifest, before filtering retired templates.
+    for field, count in (("map_count", len(manifest["maps"])), ("image_count", manifest.get("imageCount", 0))):
+        if field in package and (type(package[field]) is not int or type(count) is not int or package[field] != count):
+            raise AccountError("路线包的地图或图片数量与下载授权不一致")
     return manifest
 
 
@@ -440,7 +474,10 @@ def prepare_install(account: AccountService, library: CustomMapLibrary, route: P
         raise AccountError(library.error or "自定义地图资源未安装")
     manifest, grant = download(account, route)
     check_cancelled()
-    maps, report = convert_manifest(library, manifest)
+    try:
+        maps, report = convert_manifest(library, manifest)
+    except RouteError:
+        raise AccountError("路线包的地图或绘制数据不匹配，未导入") from None
     check_cancelled()
     if not maps:
         if report.get("versionMismatchMaps"):
@@ -450,11 +487,29 @@ def prepare_install(account: AccountService, library: CustomMapLibrary, route: P
         raise AccountError("这套路线里没有本软件能显示的地图")
     source = dict(workId=route.work_id, versionId=route.version_id, revision=_count(manifest.get("revision")),
                   author=route.author, title=route.title)
+    if route.revision:
+        source["workRevision"] = route.revision
     name = _text(manifest.get("title"), 24) or route.title[:24]
     return name, maps, source, report
+
+
+def check_update(store, source, report):
+    """A partial download must never replace an installed work.
+
+    Only reviewed retirements are expected to be missing. A first install can
+    still include the compatible subset and report what was skipped.
+    """
+    incomplete = (report.get("versionMismatchMaps") or report.get("droppedPoints")
+                  or report.get("missingMaps", 0) > report.get("retiredMaps", 0))
+    if incomplete and source["workId"] in store.plaza_versions():
+        raise AccountError("更新包有地图缺失、版本不符或无效路线点，已保留原版。请检查地图资源后重试")
 
 
 def install(account: AccountService, library: CustomMapLibrary, store, route: PlazaRoute) -> tuple[str, dict]:
     """Download, convert and save as a read-only gallery. Returns (gallery id, report)."""
     name, maps, source, report = prepare_install(account, library, route)
-    return store.install_plaza(name, maps, source), report
+    check_update(store, source, report)
+    try:
+        return store.install_plaza(name, maps, source), report
+    except RouteError as error:
+        raise AccountError(str(error)) from error

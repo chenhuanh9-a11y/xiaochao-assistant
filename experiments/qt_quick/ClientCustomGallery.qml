@@ -11,6 +11,7 @@ Item {
     implicitHeight: 680
     property bool embedded: false
     readonly property var state: customGalleryService.snapshot
+    readonly property string readOnlyLabel: state.source ? "下载的图库只读" : "默认图库只读"
     readonly property bool editing: state.editing || false
     readonly property bool showPointNumbers: settingsService && settingsService.persistedValues.routePointNumbers || false
     property real savedMapsScrollY: 0
@@ -68,25 +69,37 @@ Item {
             var item=items[i], cart=item.kind === "minecart"
             if (cart ? !root.showLandmarkMinecarts : !root.showLandmarkRooms) continue
             if (cart) {
-                var r=Math.max(9, Math.min(14, Math.max(w,h)*.012*scale))/scale
-                var cx=Math.max(r*1.25, Math.min(w-r*1.25, item.x)), cy=Math.max(r, Math.min(h-r*1.4, item.y))
-                ctx.strokeStyle="#263847"; ctx.fillStyle="#ffd36f"; ctx.lineWidth=1.5/scale; ctx.lineJoin="round"
-                ctx.beginPath(); ctx.moveTo(cx-r,cy-r*.4); ctx.lineTo(cx+r,cy-r*.4); ctx.lineTo(cx+r*.72,cy+r*.5); ctx.lineTo(cx-r*.72,cy+r*.5); ctx.closePath(); ctx.fill(); ctx.stroke()
-                ctx.fillStyle="#b7c9d5"
-                ctx.beginPath(); ctx.moveTo(cx-r*.85,cy-r*.45); ctx.lineTo(cx-r*.45,cy-r); ctx.lineTo(cx-r*.05,cy-r*.42); ctx.closePath(); ctx.fill(); ctx.stroke()
-                ctx.beginPath(); ctx.moveTo(cx-r*.15,cy-r*.42); ctx.lineTo(cx+r*.35,cy-r*1.05); ctx.lineTo(cx+r*.83,cy-r*.42); ctx.closePath(); ctx.fill(); ctx.stroke()
-                ctx.fillStyle="#263847"; ctx.beginPath(); ctx.arc(cx-r*.6,cy+r*.8,r*.23,0,Math.PI*2); ctx.fill()
-                ctx.beginPath(); ctx.arc(cx+r*.6,cy+r*.8,r*.23,0,Math.PI*2); ctx.fill()
-                ctx.beginPath(); ctx.moveTo(cx-r*1.15,cy+r*1.1); ctx.lineTo(cx+r*1.15,cy+r*1.1); ctx.stroke()
+                var icon=item.drawIcon !== false, cx=item.x, cy=item.y, r=0
+                if (icon) {
+                    var iconScale=.70
+                    r=Math.max(9, Math.min(14, Math.max(w,h)*.012*scale))*iconScale/scale
+                    ctx.strokeStyle="#263847"; ctx.fillStyle="#ffd36f"; ctx.lineWidth=1.5*iconScale/scale; ctx.lineJoin="round"
+                    ctx.beginPath(); ctx.moveTo(cx-r,cy-r*.4); ctx.lineTo(cx+r,cy-r*.4); ctx.lineTo(cx+r*.72,cy+r*.5); ctx.lineTo(cx-r*.72,cy+r*.5); ctx.closePath(); ctx.fill(); ctx.stroke()
+                    ctx.fillStyle="#b7c9d5"
+                    ctx.beginPath(); ctx.moveTo(cx-r*.85,cy-r*.45); ctx.lineTo(cx-r*.45,cy-r); ctx.lineTo(cx-r*.05,cy-r*.42); ctx.closePath(); ctx.fill(); ctx.stroke()
+                    ctx.beginPath(); ctx.moveTo(cx-r*.15,cy-r*.42); ctx.lineTo(cx+r*.35,cy-r*1.05); ctx.lineTo(cx+r*.83,cy-r*.42); ctx.closePath(); ctx.fill(); ctx.stroke()
+                    ctx.fillStyle="#263847"; ctx.beginPath(); ctx.arc(cx-r*.6,cy+r*.8,r*.23,0,Math.PI*2); ctx.fill()
+                    ctx.beginPath(); ctx.arc(cx+r*.6,cy+r*.8,r*.23,0,Math.PI*2); ctx.fill()
+                    ctx.beginPath(); ctx.moveTo(cx-r*1.15,cy+r*1.1); ctx.lineTo(cx+r*1.15,cy+r*1.1); ctx.stroke()
+                }
                 if (item.caption) {
-                    // 矿车 evacuation point / 中转站 caption under the icon.
-                    ctx.save(); ctx.scale(1/scale, 1/scale)
-                    ctx.font="bold "+screenSize+"px sans-serif"
-                    var cw=ctx.measureText(item.caption).width/2+1
-                    var tx=Math.max(cw+1, Math.min(w*scale-cw-1, cx*scale))
-                    var ty=Math.max(screenSize, Math.min(h*scale-screenSize, (cy+r*1.1)*scale+screenSize*.75))
-                    ctx.lineJoin="round"; ctx.strokeStyle="#203b51"; ctx.lineWidth=1.8
-                    ctx.strokeText(item.caption, tx, ty); ctx.fillStyle="#ffffff"; ctx.fillText(item.caption, tx, ty)
+                    var cartSize=Math.max(10.5, Math.min(15, Math.max(w,h)*.0105*scale))*.80/scale
+                    // Measure at a fixed integer font size, then scale to the fractional screen size.
+                    var unit=cartSize/64, offset=item.captionOffset || [0,0], baseY=cy
+                    ctx.save()
+                    ctx.font="bold 64px sans-serif"
+                    var textWidth=ctx.measureText(item.caption).width*unit
+                    var cw=Math.min(w/2-1, textWidth/2+1/scale), padding=cartSize*.6
+                    if (icon) {
+                        var below=cy+r*1.1+cartSize*.65
+                        baseY=below <= h-padding ? below : cy-r*1.05-cartSize*.55
+                    }
+                    var tx=Math.max(cw+1, Math.min(w-cw-1, cx+offset[0]))
+                    var ty=Math.max(padding, Math.min(h-padding, baseY+offset[1]))
+                    ctx.translate(tx,ty)
+                    ctx.scale(unit*Math.min(1, Math.max(1, cw*2)/Math.max(1,textWidth)),unit)
+                    ctx.lineJoin="round"; ctx.strokeStyle="#203b51"; ctx.lineWidth=1.8*.80/(scale*unit)
+                    ctx.strokeText(item.caption, 0, 0); ctx.fillStyle="#ffffff"; ctx.fillText(item.caption, 0, 0)
                     ctx.restore()
                 }
             } else {
@@ -252,7 +265,7 @@ Item {
                 currentIndex: root.selectedIndex(root.state.themes || [], root.state.theme || "original")
                 enabled: !root.state.busy && !root.state.pendingKind && !root.state.readonly
                 ToolTip.visible: hovered; ToolTip.delay: 300
-                ToolTip.text: root.state.readonly ? "默认图库只读，复制后可开启底图描边" : "在原版底图上叠加房间与走道描边（保留全部图标，并同步到游戏浮层）"
+                ToolTip.text: root.state.readonly ? root.readOnlyLabel + "，复制后可开启底图描边" : "在原版底图上叠加房间与走道描边（保留全部图标，并同步到游戏浮层）"
                 onActivated: customGalleryService.setTheme(currentValue)
             }
             Label { visible: root.landmarkScope; text: "地图标注"; color: "#354f75" }
@@ -528,8 +541,32 @@ Item {
                     id: art
                     objectName: "customMapImage"
                     anchors.fill: parent; anchors.margins: 12
-                    source: root.state.imageUrl || ""
-                    asynchronous: true; cache: true; fillMode: Image.PreserveAspectFit
+                    readonly property string previewUrl: root.editing ? (root.state.imageUrl || "") : ""
+                    property string immediateUrl: ""
+                    property bool detachPending: false
+                    readonly property bool immediate: !!immediateUrl && immediateUrl === previewUrl
+                    source: detachPending ? "" : previewUrl
+                    asynchronous: !immediate; cache: !immediate; fillMode: Image.PreserveAspectFit
+                    // Gallery thumbnails and the editor share Qt's async reader.
+                    // If it stalls, retry this one bounded local preview outside the pending cache.
+                    onPreviewUrlChanged: {
+                        immediateUrl = ""
+                        if (previewRetry.running) previewRetry.restart()
+                    }
+                    Timer {
+                        id: previewRetry
+                        interval: 1500
+                        running: art.status === Image.Loading && !art.immediate
+                                 && art.previewUrl.startsWith("file:") && art.previewUrl.toLowerCase().endsWith(".png")
+                                 && root.state.imageWidth > 0 && root.state.imageHeight > 0
+                                 && root.state.imageWidth * root.state.imageHeight <= 16000000
+                        onTriggered: {
+                            if (art.status !== Image.Loading || !root.editing || art.immediate) return
+                            art.detachPending = true
+                            art.immediateUrl = art.previewUrl
+                            art.detachPending = false
+                        }
+                    }
                     sourceSize.width: 1400
                     onStatusChanged: drawing.requestPaint()
                     onPaintedWidthChanged: drawing.requestPaint()
@@ -597,6 +634,32 @@ Item {
                                     ctx.lineJoin="round"; ctx.lineCap="round"; ctx.stroke()
                                 }
                             }
+                            // Divide only shared edges. The original centerline, outline,
+                            // selected leg, point order and length are left intact.
+                            var shared = root.state.sharedColors || []
+                            for (var ri = 0; ri < shared.length; ++ri) {
+                                var run = shared[ri], vertices = run.vertices
+                                var count = run.colors.length
+                                var span = baseW * run.scale / scale
+                                for (var lane = 0; lane < count; ++lane) {
+                                    var left = span * (lane / count - 0.5)
+                                    var right = span * ((lane + 1) / count - 0.5)
+                                    var p = vertices[0]
+                                    ctx.beginPath()
+                                    ctx.moveTo(p[0] + p[2] * left, p[1] + p[3] * left)
+                                    for (var v = 1; v < vertices.length; ++v) {
+                                        p = vertices[v]
+                                        ctx.lineTo(p[0] + p[2] * left, p[1] + p[3] * left)
+                                    }
+                                    for (var u = vertices.length - 1; u >= 0; --u) {
+                                        p = vertices[u]
+                                        ctx.lineTo(p[0] + p[2] * right, p[1] + p[3] * right)
+                                    }
+                                    ctx.closePath()
+                                    ctx.fillStyle = run.colors[lane]
+                                    ctx.fill()
+                                }
+                            }
                             // Labels sit above route lines and below the numbered markers.
                             root.drawLandmarks(ctx, scale)
                             if (!root.showPointNumbers) return
@@ -630,6 +693,13 @@ Item {
                         }
                     }
                 }
+                Label {
+                    objectName: "customPreviewStatus"
+                    anchors.centerIn: parent; width: parent.width - 40
+                    horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap; color: "#526785"
+                    visible: !!art.previewUrl && (art.status === Image.Loading || art.status === Image.Error)
+                    text: art.status === Image.Error ? "底图加载失败，请刷新地图资源后重试。" : "正在加载底图…"
+                }
                 Label { anchors.centerIn: parent; width: parent.width-40; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap; color: "#526785"; visible: !root.state.imageUrl; text: root.state.libraryMessage || "请选择一张地图" }
             }
                 }
@@ -640,7 +710,14 @@ Item {
                 ColumnLayout {
                     anchors.fill: parent; anchors.margins: 12; spacing: 8
                     Label { text: "目标顺序"; color: "#183a73"; font.pixelSize: 15; font.bold: true }
-                    Label { text: "点房间选择目标，点走廊添加必经点。点段长可高亮对应路段。"; color: "#526785"; font.pixelSize: 11; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                    Label {
+                        objectName: "customPointHelp"
+                        text: root.state.hasFourthDrawing && root.state.selectedFloor === "-4"
+                              ? (root.state.readonly ? "分享的 B4 线条不含目标顺序，复制后可叠加新路线。"
+                                                     : "原有 B4 线条没有目标点。新画的路线会叠加，重合部分也计入总长。")
+                              : "点房间选择目标，点走廊添加必经点。点段长可高亮对应路段。"
+                        color: "#526785"; font.pixelSize: 11; wrapMode: Text.WordWrap; Layout.fillWidth: true
+                    }
                     ListView {
                         id: points
                         objectName: "customPointList"
@@ -699,7 +776,8 @@ Item {
                                     AppButton { variant: "danger"; text: "移除"; implicitWidth: 48; implicitHeight: 28; enabled: !root.state.readonly && !root.state.busy; onClicked: { root.savedPointsScrollY = points.contentY; customGalleryService.removePoint(pointCard.index) } }
                                 }
                                 RowLayout {
-                                    visible: !!root.state.supportsTrueRooms && !root.state.readonly && pointCard.modelData.kind === "room"
+                                    visible: !root.state.readonly && pointCard.modelData.kind === "room"
+                                             && (root.state.roomOutlineFloors || []).indexOf(pointCard.modelData.floor) >= 0
                                     spacing: 4
                                     Label { text: "框色"; color: "#526785"; font.pixelSize: 11 }
                                     Repeater {
@@ -722,17 +800,40 @@ Item {
                             }
                         }
                     }
+                    AppButton {
+                        objectName: "customSplitGap"
+                        property int gap: root.state.firstGap || 0
+                        visible: root.state.editing && !root.state.readonly && gap > 0
+                        enabled: visible && !root.state.busy
+                        Layout.fillWidth: true
+                        variant: "outline"
+                        text: "从第" + (gap + 1) + "点另起"
+                        ToolTip.visible: hovered
+                        ToolTip.text: "保留所有点，让这两段路线独立。可以撤销。"
+                        onClicked: {
+                            root.savedPointsScrollY = points.contentY
+                            customGalleryService.splitGap(gap)
+                        }
+                    }
                     RowLayout {
                         AppButton { variant: "outline"; text: "撤销"; Layout.fillWidth: true; implicitWidth: 70; enabled: root.state.canUndo && !root.state.busy; onClicked: customGalleryService.undo() }
                         AppButton { variant: "outline"; text: "重做"; Layout.fillWidth: true; implicitWidth: 70; enabled: root.state.canRedo && !root.state.busy; onClicked: customGalleryService.redo() }
                     }
-                    AppButton { variant: "danger"; text: "清空路线"; Layout.fillWidth: true; enabled: root.state.points.length>0 && !root.state.readonly && !root.state.busy; onClicked: customGalleryService.requestClearRoute() }
-                    Label { visible: root.state.readonly; text: "默认图库只读，复制后即可绘制。"; color: "#526785"; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                    AppButton {
+                        objectName: "customMinecartTarget"
+                        text: "添加矿车目标"
+                        visible: root.showLandmarkMinecarts && !!root.state.hasMinecartTarget && !root.state.readonly
+                        enabled: root.state.points.length > 0 && !root.state.busy && !root.state.pendingKind
+                        Layout.fillWidth: true
+                        onClicked: customGalleryService.addMinecart()
+                    }
+                    AppButton { variant: "danger"; text: "清空路线"; Layout.fillWidth: true; enabled: (root.state.points.length>0 || !!root.state.hasFourthDrawing) && !root.state.readonly && !root.state.busy; onClicked: customGalleryService.requestClearRoute() }
+                    Label { visible: root.state.readonly; text: root.readOnlyLabel + "，复制后即可绘制。"; color: "#526785"; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                     AppButton { visible: root.state.readonly; text: "复制后编辑"; Layout.fillWidth: true; enabled: !root.state.busy && !root.state.dataError; onClicked: root.askName("copy", (root.state.galleryName || "路线") + "副本") }
                 }
             }
         }
-        Label { text: root.state.busy ? "正在保存或规划…" : (root.state.planError || root.state.message || (root.state.readonly ? "默认图库只读，可复制后编辑" : "路线修改后自动保存")); wrapMode: Text.WordWrap; Layout.fillWidth: true; color: root.state.planError ? "#a34837" : "#526785" }
+        Label { text: root.state.busy ? "正在保存或规划…" : (root.state.planError || root.state.message || (root.state.readonly ? root.readOnlyLabel + "，可复制后编辑" : "路线修改后自动保存")); wrapMode: Text.WordWrap; Layout.fillWidth: true; color: root.state.planError ? "#a34837" : "#526785" }
     }
     Dialog {
         id: nameDialog

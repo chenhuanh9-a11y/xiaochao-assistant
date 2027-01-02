@@ -1300,6 +1300,10 @@ def main(argv=None):
     if (sha256(ROOT / "app/android_route_model.js") != MODEL_SHA256
             or sha256(ROOT / "app/android_route_draft.js") != DRAFT_SHA256):
         raise ValueError("Android planner code does not match its graph inventory")
+    from s1_fourth_registration import FOURTH
+    for *_identity, name, expected in FOURTH.values():
+        if resources.get(name, {}).get("sha256", "").lower() != expected:
+            raise ValueError("Missing or mismatched fourth-floor planner resource: " + name)
     for name, expected, _ in PLANNER_RESOURCES.values():
         if resources.get(name, {}).get("sha256", "").lower() != expected:
             raise ValueError("Missing or mismatched Android planner resource: " + name)

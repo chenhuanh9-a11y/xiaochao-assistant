@@ -45,11 +45,14 @@ def _preview_document(library, saved_maps, report):
 def _render_frame(document, map_id, floor, point_numbers, max_edge):
     library, routes, maps, report = document
     map_id = map_id or maps[0]["id"]
+    from fourth_floor_routes import attachment, display_segments
     points = routes[map_id]["points"]
+    ink = attachment(routes[map_id])
     graph = library.graph(map_id)
     floors = [value for value in getattr(library, "floor_ids", FLOORS) if value in graph.floors]
     if floor not in floors:
-        floor = next((point["floor"] for point in points if point["floor"] in floors), floors[0])
+        default = "-4" if ink and "-4" in floors else floors[0]
+        floor = next((point["floor"] for point in points if point["floor"] in floors), default)
     labels = getattr(library, "floor_labels", FLOOR_LABELS)
     asset = library.floor(map_id, floor)
     image = library.image(map_id, floor).convert("RGBA")
@@ -63,7 +66,10 @@ def _render_frame(document, map_id, floor, point_numbers, max_edge):
 
     error = ""
     try:
-        lines = graph.floor_lines(graph.plan(points), floor)
+        segments = graph.plan(points)
+        if ink and floor == "-4":
+            segments = display_segments(library, map_id, ink) + segments
+        lines = graph.floor_lines(segments, floor)
     except RouteError as failure:
         lines, error = [], str(failure)
     markers = marker_groups(points, floor, per_floor=True) if point_numbers or not lines else []

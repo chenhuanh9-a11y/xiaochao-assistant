@@ -152,7 +152,17 @@ class QtCaptureExclusion(QObject):
         if not self.pendingWrites:
             self._app.removeEventFilter(self)
 
-    def full_capture(self, hwnd):
+    def capture_after_freeze(self, hwnd):
+        # Re-enter the same owner-thread exclusion/restore transaction. The
+        # normal capture_client path first retries the known-stale window DC.
+        try:
+            return self.full_capture(hwnd, skip_window_dc=True)
+        except CaptureFallbackUnsupported:
+            raise
+        except (OSError, RuntimeError) as error:
+            raise RuntimeError("game-client-dc-stale-safe-fallback-unavailable") from error
+
+    def full_capture(self, hwnd, *, skip_window_dc=False):
         if QThread.currentThread() == self.thread():
             raise CaptureExclusionError("Fallback capture must run on the capture worker")
         if not self._lane.acquire(blocking=False):
@@ -171,8 +181,8 @@ class QtCaptureExclusion(QObject):
                 self._check_request(request)
                 capture = self._capture
                 if capture is None:
-                    from identityv_live_mvp import capture_client
-                    capture = capture_client
+                    from identityv_live_mvp import capture_client, capture_client_gdi
+                    capture = capture_client_gdi if skip_window_dc else capture_client
                 result = capture(hwnd)
                 self._check_request(request)
             except Exception as error:

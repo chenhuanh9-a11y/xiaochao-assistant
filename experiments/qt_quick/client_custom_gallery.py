@@ -20,13 +20,63 @@ from client_paths import APP_ROOT, runtime_paths, editor_library_usable, _no_lin
 if str(APP_ROOT) not in sys.path:
     sys.path.insert(0, str(APP_ROOT))
 from route_scopes import SCOPES
+import fourth_floor_routes as fourth
 from scoped_route_library import ScopedRouteLibrary
 from custom_maps import (BASE_THEMES, BASE_THEME_MAP, COLORS, DEFAULT_COLOR, DEFAULT_GALLERY_FILE,
-                         DEFAULT_THEME, FLOORS, FLOOR_LABELS, GALLERY_SCHEMA, HIGHLIGHT_COLORS,
+                         DEFAULT_THEME, FLOORS, FLOOR_LABELS, GALLERY_MAX_BYTES, GALLERY_SCHEMA, HIGHLIGHT_COLORS,
                          LINE_WIDTHS, MAX_POINTS, ROUTE_STYLE, CustomMapLibrary, GalleryStore,
-                         RouteError, insertion_index, marker_groups, recolor_base_image)
+                         RouteError, encode_gallery, insertion_index, marker_groups, recolor_base_image,
+                         shared_color_runs)
 from route_length import (UNIT_SHORT_DESCRIPTION, empty_route_length, map_floor_ids,
                           map_reference_span, summarize_route_length)
+
+
+def _sharing_note(maps):
+    """Explain lossy fields without changing the local gallery or the archive."""
+    has_fourth = has_local_style = False
+    for entry in maps.values():
+        has_fourth |= bool(entry.get("b4Drawing"))
+        for point in entry.get("points", []):
+            has_fourth |= point.get("floor") == "-4"
+            has_local_style |= point.get("width") in ("thin", "thick") or bool(point.get("highlight"))
+            if has_fourth and has_local_style:
+                break
+        if has_fourth and has_local_style:
+            break
+    lines = []
+    if has_fourth:
+        lines.append("B4 会分享彩色线条，矿车目标和完整跨层顺序不会随包保存。")
+    if has_local_style:
+        lines.append("自定义线宽和房间高亮仅保留在本机。")
+    return " ".join(lines)
+
+
+def _shared_opening_floor(gallery, map_id, current, available):
+    """Open a shared map on one of its targets or its published B4 strokes."""
+    if not (gallery.get("source") or gallery.get("originWorkId")):
+        return current
+    row = gallery.get("maps", {}).get(map_id, {})
+    targets = [p["floor"] for p in row.get("points", []) if p.get("floor") in available]
+    if row.get("b4Drawing") and "-4" in available:
+        targets.append("-4")
+    return current if not targets or current in targets else targets[0]
+
+
+def _draft_opening_floor(current, floors, points, segments, graph):
+    """Retain a visible waypoint or pass-through line when reopening a personal draft."""
+    targets = [p["floor"] for p in points if p.get("floor") in floors]
+    if not targets or current in targets:
+        return current
+    if any(graph.floor_lines([leg], current) for leg in segments):
+        return current
+    return targets[0]
+
+
+def _outline_floors(library, graph):
+    """Room anchors allow routing even when this map has no room polygons."""
+    if not getattr(library, "has_true_rooms", False):
+        return []
+    return [fid for fid, area in graph.floors.items() if getattr(area, "has_true_rooms", True)]
 
 
 class _Signals(QObject):
@@ -74,6 +124,8 @@ class CustomGalleryService(QObject):
         self._library_root = self.library.root
         self._committed_lock = threading.RLock()
         self._committed = {}
+        self._sharing_notes = {}
+        self._committed_generation = 0
         self._committed_library = self.library
         self.default_path = Path(default_path)
         self.pool = QThreadPool(self)
@@ -86,6 +138,7 @@ class CustomGalleryService(QObject):
         self._busy = False
         self._refresh_pending = False
         self._resource_generation = 0
+        self._preview_revision = 0
         self._resource_refreshing = False
         self._plaza_pending = None
         self._pending = None
@@ -104,11 +157,15 @@ class CustomGalleryService(QObject):
         self._map_metadata = []
         self._map_length_cache = OrderedDict()
         self._map_span_cache = {}
+        self._card_job = None
+        self._card_timer = QTimer(self)
+        self._card_timer.setSingleShot(True)
+        self._card_timer.timeout.connect(self._measure_next_card)
         self._state = dict(galleries=[], maps=[], floors=[], points=[], lines=[], markers=[], highlights=[],
                            routeLength=empty_route_length(), mapComparisons=[],
                            routeLengthUnitDescription=UNIT_SHORT_DESCRIPTION,
                            selectedGallery="default", selectedMap="", selectedFloor="1", readonly=True,
-                           imageUrl="", imageWidth=0, imageHeight=0, planError="", canUndo=False,
+                           imageUrl="", imageWidth=0, imageHeight=0, planError="", firstGap=0, canUndo=False,
                            canRedo=False, available=False, libraryMessage="正在读取自定义图集")
         self._message = ""
         QTimer.singleShot(0, self.refresh)
@@ -151,13 +208,14 @@ class CustomGalleryService(QObject):
         previous_route = None
         if self._store is not None and self._gallery and self._map:
             try:
-                previous_route = (self._gallery, self._map, self._store.route(self._gallery, self._map))
+                previous_route = (self._gallery, self._map, self._store.route(self._gallery, self._map),
+                                  self._store.fourth_drawing(self._gallery, self._map))
             except (OSError, ValueError, KeyError, TypeError):
                 previous_route = None
         self._data_error = ""
         try:
             if self.path.exists():
-                if self.path.is_symlink() or self.path.stat().st_size > 4 * 1024 * 1024:
+                if self.path.is_symlink() or self.path.stat().st_size > GALLERY_MAX_BYTES:
                     raise ValueError("图库文件不可读取")
                 data = json.loads(self.path.read_text(encoding="utf-8-sig"))
                 if not isinstance(data, dict) or data.get("schema") != GALLERY_SCHEMA or not isinstance(data.get("galleries"), list):
@@ -171,23 +229,22 @@ class CustomGalleryService(QObject):
             scope=SCOPES[self._scope_id] if self._scope_id != "legacy-nightmare" else None,
             legacy_path=(self.paths.settings_path.with_name("custom-routes.json") if self.paths.production
                          else self.sandbox / "qt-no-implicit-legacy-import.json"))
+        self._data_error = self._data_error or self._store.load_error
         self.library = self._build_library_for_scope(self._scope_id, self._library_root)
         self._cache_map_metadata()
         self._digest = None if self._data_error else _file_digest(self.path)
         self._publish_committed()
         if previous_route is not None and previous_digest != self._digest:
-            gid, mid, old_points = previous_route
+            gid, mid, old_points, old_ink = previous_route
             try:
                 new_points = self._store.route(gid, mid)
             except (OSError, ValueError, KeyError, TypeError):
                 new_points = None
-            if new_points != old_points:
+            if new_points != old_points or old_ink != self._store.fourth_drawing(gid, mid):
                 # The undo stack still names the pre-reload route. Applying it
                 # would overwrite the route that was just read from disk.
                 self._past, self._future = [], []
                 self._route_reloaded = True
-        if self._scope_id == "legacy-nightmare":
-            self._restore_scoped_snapshots()
 
     def _build_library_for_scope(self, scope_id, root):
         primary = (CustomMapLibrary(root) if scope_id == "legacy-nightmare"
@@ -201,33 +258,49 @@ class CustomGalleryService(QObject):
         return imported if imported.available or imported.version else primary
 
     def _restore_scoped_snapshots(self):
-        """Restore saved game selections without requiring an editor-page visit."""
+        """Rebuild inactive scopes, discarding stale entries even if a reload fails."""
+        from custom_maps import _clean_gallery
         root = self.paths.resource_root / "assets/android-route-editor"
         if not root.exists():
             from client_paths import RESOURCE_ROOT
             root = RESOURCE_ROOT / "assets/android-route-editor"
-        for scope in SCOPES.values():
-            if scope.id == "legacy-nightmare":
+        restored = {}
+        for scope in tuple(SCOPES.values()):
+            if scope.id == self._scope_id:
                 continue
-            path = self.paths.settings_path.parent / "route-galleries" / scope.id / "galleries.json"
+            legacy = scope.id == "legacy-nightmare"
+            path = (self.paths.custom_galleries_path if legacy else
+                    self.paths.settings_path.parent / "route-galleries" / scope.id / "galleries.json")
             try:
                 _no_links(path)
+                digest = None
+                rows = {"default": dict(id="default", name="默认路线", maps={})}
+                if legacy and self.default_path.is_file():
+                    default = _clean_gallery(json.loads(self.default_path.read_bytes()))
+                    if default:
+                        rows["default"] = dict(default, id="default")
                 if path.exists():
-                    if path.stat().st_size > 4 * 1024 * 1024:
+                    if path.stat().st_size > GALLERY_MAX_BYTES:
                         continue
-                    raw = json.loads(path.read_text("utf-8-sig"))
-                    if raw.get("schema") != GALLERY_SCHEMA or raw.get("routeCatalogId") != scope.id:
+                    payload = path.read_bytes()
+                    raw = json.loads(payload.decode("utf-8-sig"))
+                    if (raw.get("schema") != GALLERY_SCHEMA or not isinstance(raw.get("galleries"), list)
+                            or raw.get("routeCatalogId") != (None if legacy else scope.id)):
                         continue
-                library = self._build_library_for_scope(scope.id, root)
-                store = GalleryStore(path, path.parent / "no-bundled-default.json", scope=scope)
-                if store.load_error:
-                    continue
-                rows = {gid: store.export(gid, include_source=True) for gid, _name, _ro in store.galleries()}
-                with self._committed_lock:
-                    self._scope_snapshots[scope.id] = dict(library=library, galleries=rows,
-                        digest=_file_digest(path), path=path, revision=store.revision, error="")
+                    digest = hashlib.sha256(payload).hexdigest()
+                    for item in raw["galleries"]:
+                        row = _clean_gallery(item, scope=None if legacy else scope)
+                        if row and row["id"] != "default":
+                            rows[row["id"]] = row
+                library = self._build_library_for_scope(scope.id, self._legacy_library_root if legacy else root)
+                restored[scope.id] = dict(library=library, galleries=rows, digest=digest, path=path,
+                                          revision=0, error="")
             except (OSError, ValueError, TypeError, AttributeError):
                 continue
+        with self._committed_lock:
+            if self._scope_id in self._scope_snapshots:
+                restored[self._scope_id] = self._scope_snapshots[self._scope_id]
+            self._scope_snapshots = restored
 
     def _cache_map_metadata(self):
         """Verify thumbnails once per library refresh, never per route write."""
@@ -259,16 +332,18 @@ class CustomGalleryService(QObject):
             self._map_span_cache[key] = map_reference_span(self.library, str(map_id), floors=floors)
         return self._map_span_cache[key]
 
-    def _route_length_for_map(self, map_id, points, *, graph=None, segments=None, floors=None, plan_error=""):
+    def _route_length_for_map(self, map_id, points, *, graph=None, segments=None, floors=None,
+                              plan_error="", ink=None, cached_only=False):
         mid = str(map_id)
         pts = list(points or ())
         floor_labels = getattr(self.library, "floor_labels", FLOOR_LABELS)
         sig = json.dumps(pts, sort_keys=True, separators=(",", ":"))
-        cache_key = (id(self.library), mid, sig)
+        ink_hash = hashlib.sha256(json.dumps(ink, sort_keys=True).encode()).digest() if ink else None
+        cache_key = (id(self.library), mid, sig, ink_hash)
         if not plan_error and segments is None and cache_key in self._map_length_cache:
             self._map_length_cache.move_to_end(cache_key)
             return self._map_length_cache[cache_key]
-        if len(pts) < 2 and not plan_error and graph is None:
+        if len(pts) < 2 and not ink and not plan_error and graph is None:
             floor_list = list(floors or ())
             ref_span = self._map_reference_span(mid, floors=floor_list) if floor_list else 0.0
             summary = summarize_route_length(
@@ -278,6 +353,8 @@ class CustomGalleryService(QObject):
             while len(self._map_length_cache) > 256:
                 self._map_length_cache.popitem(last=False)
             return summary
+        if cached_only:
+            return None
         try:
             if graph is None:
                 graph = self.library.graph(mid)
@@ -287,6 +364,10 @@ class CustomGalleryService(QObject):
             if planned is None and not err:
                 try:
                     planned = graph.plan(pts) if len(pts) >= 2 else []
+                    if len(pts) >= 2:
+                        err = getattr(graph, "plan_warning", "")
+                    if ink:
+                        planned = fourth.display_segments(self.library, mid, ink) + planned
                 except RouteError as error:
                     planned = []
                     err = str(error)
@@ -301,10 +382,65 @@ class CustomGalleryService(QObject):
             self._map_length_cache.popitem(last=False)
         return summary
 
+    @staticmethod
+    def _card_length(summary):
+        if summary is None:
+            return dict(routeLengthPending=True, routeLengthUnits=0.0, routeLengthText="估算中…",
+                        routeLengthError=False, routeLengthFloorText="", routeLengthTooltip="")
+        return dict(routeLengthPending=False, routeLengthUnits=summary["totalUnits"],
+                    routeLengthText=summary["totalText"], routeLengthError=summary["error"],
+                    routeLengthFloorText=summary["compactFloorText"], routeLengthTooltip=summary["tooltipText"])
+
+    def _queue_card_lengths(self):
+        if (not self._closed and not self._busy and not self._editing and self._card_job is None
+                and any(row.get("routeLengthPending") for row in self._state["maps"])):
+            self._card_timer.start(250)
+
+    @Slot()
+    def _measure_next_card(self):
+        """Keep the gallery usable while the existing worker processes one idle card at a time."""
+        if self._closed or self._busy or self._editing or self._card_job is not None:
+            return
+        state = self._state
+        row = next((r for r in state["maps"] if r.get("routeLengthPending")), None)
+        if row is None:
+            return
+        mid, gid = row["id"], state["selectedGallery"]
+
+        def work():
+            # A foreground selection or refresh may have overtaken this job.
+            if self._closed or self._busy or self._state is not state:
+                return None, None
+            return self._route_length_for_map(mid, self._store.route(gid, mid),
+                                              ink=self._store.fourth_drawing(gid, mid)), None
+
+        def finished(summary, error):
+            self._card_job = None
+            if self._closed:
+                return
+            if not self._busy and self._state is state and (summary is not None or error is not None):
+                if error is not None:
+                    summary = empty_route_length(error=error or "路线规划待调整")
+                row.update(self._card_length(summary))
+                self.changed.emit()
+            self._queue_card_lengths()
+
+        job = self._card_job = _Job(work)
+        job.signals.done.connect(finished, Qt.QueuedConnection)
+        self.pool.start(job, -1)
+
     def _publish_committed(self):
         galleries = {gid: self._store.export(gid, include_source=True) for gid, _name, _ro in self._store.galleries()}
+        notes = {gid: _sharing_note(gallery.get("maps", {})) for gid, gallery in galleries.items()
+                 if gid != "default" and not gallery.get("source") and not gallery.get("originWorkId")}
         with self._committed_lock:
+            def downloads(rows):
+                return {gid: row for gid, row in rows.items() if row.get("source")}
+            if downloads(self._committed) != downloads(galleries):
+                self._preview_revision += 1
             self._committed = galleries
+            self._sharing_notes = notes
+            self._committed_generation += 1
             self._committed_library = self.library
             self._committed_digest = self._digest
             self._committed_revision = self._store.revision
@@ -321,13 +457,14 @@ class CustomGalleryService(QObject):
         scope_id, gid = self.splitGalleryId(gallery_id)
         with self._committed_lock:
             saved = self._scope_snapshots.get(scope_id)
-            if saved is None or saved["error"]:
+            if self._closed or self._resource_refreshing or saved is None or saved["error"]:
                 return None
             row = saved["galleries"].get(gid)
             if row is None:
                 return None
+            route = row.get("maps", {}).get(str(map_id), {})
             result = dict(galleryId=str(gallery_id), galleryName=row["name"],
-                points=deepcopy(row.get("maps", {}).get(str(map_id), {}).get("points", [])),
+                points=deepcopy(route.get("points", [])), fourthDrawing=deepcopy(fourth.attachment(route)),
                 theme=row.get("theme", DEFAULT_THEME),
                 library=saved["library"], revision=saved["revision"], diskDigest=saved["digest"],
                 scopeId=scope_id)
@@ -417,32 +554,41 @@ class CustomGalleryService(QObject):
             self._load()
             raise
 
-    def _state_for_selection(self):
+    def _state_for_selection(self, *, opening_card=False):
         store = self._store
-        galleries = [dict(id=gid, name=name, readonly=ro, source=store.source(gid),
-                         originWorkId=store.export(gid).get("originWorkId"), drawnCount=len(store.drawn_maps(gid)))
-                     for gid, name, ro in store.galleries()]
+        available = {row["id"] for row in self._map_metadata}
+        galleries = []
+        for gid, name, ro in store.galleries():
+            saved = self._committed.get(gid, {})
+            maps = saved.get("maps", {})
+            galleries.append(dict(id=gid, name=name, readonly=ro, source=store.source(gid),
+                                  sharingNote=self._sharing_notes.get(gid, ""),
+                                  originWorkId=saved.get("originWorkId"), drawnCount=len(available & maps.keys())))
         if self._gallery not in [g["id"] for g in galleries]:
             self._gallery = galleries[0]["id"]
-        drawn = set(store.drawn_maps(self._gallery))
+        drawn = available & store.drawn_maps(self._gallery)
         map_ids = [row["id"] for row in self._map_metadata]
         if self._map not in map_ids:
             self._map = map_ids[0] if map_ids else ""
         state = dict(galleries=galleries, maps=[], selectedGallery=self._gallery, selectedMap=self._map,
             galleryName=store.name(self._gallery), mapName=self.library.name(self._map),
             theme=store.theme(self._gallery),
-            supportsTrueRooms=bool(getattr(self.library, "has_true_rooms", False)),
+            supportsTrueRooms=False, roomOutlineFloors=[],
             drawnCount=len(drawn), mapCount=len(self._map_metadata),
             selectedFloor=self._floor, floors=[], points=[], lines=[], markers=[], highlights=[], landmarks=[],
             routeLength=empty_route_length(), mapComparisons=[],
             routeLengthUnitDescription=UNIT_SHORT_DESCRIPTION,
             readonly=bool(self._data_error) or store.readonly(self._gallery),
             source=store.source(self._gallery), canDelete=not self._data_error and self._gallery != "default",
-            imageUrl="", imageWidth=0, imageHeight=0, planError="", available=self.library.available,
+            imageUrl="", imageWidth=0, imageHeight=0, planError="", firstGap=0, available=self.library.available,
             libraryMessage=self.library.error, dataError=self._data_error, canUndo=bool(self._past), canRedo=bool(self._future))
 
         current_route_length = None
-        if self._map:
+        # Even a single downloaded map can take seconds to solve on a cold
+        # cache. Browsing and use need only the committed map list. Opening a
+        # map still plans it, and single personal edits keep immediate feedback.
+        defer_cards = len(drawn) > 1 or (bool(drawn) and bool(state["source"]))
+        if self._map and (self._editing or not defer_cards):
             try:
                 graph = self.library.graph(self._map)
             except (OSError, ValueError, KeyError, TypeError) as error:
@@ -451,14 +597,28 @@ class CustomGalleryService(QObject):
                 floors = [f for f in getattr(self.library, "floor_ids", FLOORS) if f in graph.floors]
                 if self._floor not in floors:
                     self._floor = floors[0]
-                asset = self.library.floor(self._map, self._floor)
+                outlines = _outline_floors(self.library, graph)
+                state.update(supportsTrueRooms=bool(outlines), roomOutlineFloors=outlines)
                 points = store.route(self._gallery, self._map)
+                ink = store.fourth_drawing(self._gallery, self._map)
+                state["hasFourthDrawing"] = bool(ink)
                 segments = []
                 try:
                     segments = graph.plan(points)
                     state["planError"] = getattr(graph, "plan_warning", "")
+                    state["firstGap"] = getattr(graph, "first_gap", 0)
+                    if ink:
+                        segments = fourth.display_segments(self.library, self._map, ink) + segments
                 except RouteError as error:
                     state["planError"] = str(error)
+                # The existing plan is enough to distinguish an empty floor from one
+                # that carries a connecting leg but no target. Never replan just to open.
+                if (opening_card and not ink and not state["readonly"] and not state["source"]
+                        and not self._committed.get(self._gallery, {}).get("originWorkId")):
+                    self._floor = _draft_opening_floor(self._floor, floors, points, segments, graph)
+                asset = self.library.floor(self._map, self._floor)
+                fourth_planner = graph.fourth() if self._floor == "-4" and hasattr(graph, "fourth") else None
+                state["hasMinecartTarget"] = bool(fourth_planner and fourth_planner.cart)
                 inverse = asset.to_image
                 def xy(point):
                     x, y, z = inverse @ [point[0], point[1], 1]
@@ -483,17 +643,20 @@ class CustomGalleryService(QObject):
                 markers = [dict(**xy((x, y)), label=label) for x, y, label in marker_groups(points, self._floor, per_floor=True)]
                 preview_path = self._themed_preview_path(asset, graph, self._floor, state["theme"])
                 current_route_length = self._route_length_for_map(
-                    self._map, points, graph=graph, segments=segments, floors=floors, plan_error=state["planError"]
+                    self._map, points, graph=graph, segments=segments, floors=floors, plan_error=state["planError"], ink=ink
                 )
                 comparisons = []
-                for g in galleries:
+                # These labels exist only in the editor. A newly downloaded
+                # gallery must not plan hidden comparisons on the picker page.
+                for g in galleries if self._editing else ():
                     gid = g["id"]
                     if gid == self._gallery:
                         continue
                     other_points = store.route(gid, self._map)
-                    if not other_points:
+                    other_ink = store.fourth_drawing(gid, self._map)
+                    if not other_points and not other_ink:
                         continue
-                    other_len = self._route_length_for_map(self._map, other_points, graph=graph, floors=floors)
+                    other_len = self._route_length_for_map(self._map, other_points, graph=graph, floors=floors, ink=other_ink)
                     comparisons.append(dict(
                         galleryId=gid,
                         galleryName=g["name"],
@@ -510,6 +673,10 @@ class CustomGalleryService(QObject):
                     imageHeight=int(asset.image_size[1]),
                     points=points,
                     lines=lines,
+                    sharedColors=shared_color_runs([
+                        ([(p["x"], p["y"]) for p in line["points"]], line["color"], line["widthScale"])
+                        for line in lines
+                    ]),
                     markers=markers,
                     highlights=highlights,
                     landmarks=self._landmarks(self._map, self._floor),
@@ -525,16 +692,10 @@ class CustomGalleryService(QObject):
                 if mid == self._map and current_route_length is not None:
                     summary = current_route_length
                 else:
-                    summary = self._route_length_for_map(mid, store.route(self._gallery, mid))
-                maps.append(dict(
-                    row,
-                    drawn=True,
-                    routeLengthUnits=summary["totalUnits"],
-                    routeLengthText=summary["totalText"],
-                    routeLengthError=summary["error"],
-                    routeLengthFloorText=summary["compactFloorText"],
-                    routeLengthTooltip=summary["tooltipText"],
-                ))
+                    summary = self._route_length_for_map(mid, store.route(self._gallery, mid),
+                                                         ink=store.fourth_drawing(self._gallery, mid),
+                                                         cached_only=defer_cards)
+                maps.append(dict(row, drawn=True, **self._card_length(summary)))
             else:
                 maps.append(dict(
                     row,
@@ -617,7 +778,8 @@ class CustomGalleryService(QObject):
         except (OSError, ValueError, KeyError, TypeError):
             return []
 
-    def _run(self, function, message="", *, galleries_changed=False, on_done=None):
+    def _run(self, function, message="", *, galleries_changed=False, on_done=None, initialize=True,
+             opening_card=False):
         if self._closed or self._busy or self._pending:
             return False
         self._busy = True
@@ -627,7 +789,7 @@ class CustomGalleryService(QObject):
             self._route_reloaded = False
             error = None
             try:
-                if self._store is None:
+                if initialize and self._store is None:
                     self._load()
                 function()
             except Exception as exc:
@@ -635,7 +797,7 @@ class CustomGalleryService(QObject):
             state = None
             if self._store is not None:
                 try:
-                    state = self._state_for_selection()
+                    state = self._state_for_selection(opening_card=opening_card and error is None)
                 except Exception as exc:
                     if error is None:
                         error = exc
@@ -668,6 +830,7 @@ class CustomGalleryService(QObject):
                 self.refresh()
             else:
                 self._drain_plaza()
+            self._queue_card_lengths()
         job.signals.done.connect(done, Qt.QueuedConnection)
         self.pool.start(job)
         return True
@@ -677,7 +840,7 @@ class CustomGalleryService(QObject):
         # Revoke prepared downloads immediately, even if a writer delays reload.
         self._resource_generation += 1
         self._resource_refreshing = True
-        if self._busy:
+        if self._busy or self._pending:
             self._refresh_pending = True
             self.changed.emit()
             return
@@ -690,11 +853,15 @@ class CustomGalleryService(QObject):
                 self._library_root = self.library.root
                 self._legacy_library_root = self.library.root
             self._load()
+            self._restore_scoped_snapshots()
         def refreshed(_error):
+            if _error:
+                with self._committed_lock:
+                    self._scope_snapshots.clear()
             self._resource_refreshing = self._refresh_pending
             self.changed.emit()
 
-        if not self._run(reload, on_done=refreshed):
+        if not self._run(reload, on_done=refreshed, initialize=False):
             refreshed(None)
 
     @Slot(str)
@@ -712,16 +879,22 @@ class CustomGalleryService(QObject):
         def select():
             if not self.library.has(mid):
                 raise ValueError("地图资源不可用")
+            # Only a map-card/choice action may switch away from a stale
+            # empty floor. Explicit floor changes and refreshes stay untouched.
+            available = (self.library.map_floors(mid) if hasattr(self.library, "map_floors")
+                         else getattr(self.library, "floor_ids", FLOORS))
+            self._floor = _shared_opening_floor(self._committed.get(self._gallery, {}), mid, self._floor, available)
             self._map = mid
             self._editing = True
             self._past, self._future = [], []
-        self._run(select)
+        self._run(select, opening_card=not self._editing)
 
     @Slot()
     def browseGalleries(self):
         if not self._busy and not self._pending:
             self._editing = False
             self.changed.emit()
+            self._queue_card_lengths()
 
     @Slot(str)
     def selectFloor(self, floor):
@@ -756,18 +929,20 @@ class CustomGalleryService(QObject):
         self.changed.emit()
         self.confirmationRequested.emit("删除图集", "删除后，该图集的所有路线都会移除。")
 
-    def _remember(self, points):
-        self._past.append(dict(gallery=self._gallery, map=self._map, points=points))
+    def _remember(self, points, ink):
+        self._past.append(dict(gallery=self._gallery, map=self._map, points=points, ink=ink))
         del self._past[:-128]
         self._future = []
 
-    def _edit(self, points, *, history=True):
+    def _edit(self, points, *, history=True, ink=None):
         if self._store.readonly(self._gallery) or not self._map:
             raise ValueError("默认图集只读，请先创建副本")
         previous = self._store.route(self._gallery, self._map)
-        self._write(lambda: self._store.set_route(self._gallery, self._map, points))
+        # Save a large immutable drawing in history only when this edit actually replaces it.
+        previous_ink = self._store.fourth_drawing(self._gallery, self._map) if ink is not None else None
+        self._write(lambda: self._store.set_route(self._gallery, self._map, points, ink=ink))
         if history:
-            self._remember(previous)
+            self._remember(previous, previous_ink)
 
     @staticmethod
     def _same_target(left, right):
@@ -811,11 +986,33 @@ class CustomGalleryService(QObject):
                 raise ValueError("目标已不存在")
             value = str(color or "").strip().upper()
             if value:
+                if points[index]["floor"] not in _outline_floors(self.library, self.library.graph(self._map)):
+                    raise ValueError("这层地图缺少房间轮廓，无法高亮。")
                 points[index]["highlight"] = value
             else:
                 points[index].pop("highlight", None)
             self._edit(points)
         self._run(edit, "房间高亮已保存", galleries_changed=True)
+
+    @Slot(int)
+    def splitGap(self, index):
+        """Only split a reported gap, preserving the authored targets on both sides."""
+        state = self._state
+        if (not self._editing or state["readonly"] or index < 1 or state.get("firstGap") != index
+                or not state.get("planError")):
+            return
+
+        def split():
+            points = self._store.route(self._gallery, self._map)
+            if (self._state is not state or not self._editing or self._gallery != state["selectedGallery"]
+                    or self._map != state["selectedMap"] or points != state["points"]
+                    or index >= len(points) or points[index].get("start")):
+                raise ValueError("路线已变化，请重新确认分段位置")
+            points[index]["start"] = True
+            self._edit(points)
+            self._start = False
+
+        self._run(split, f"已从第{index + 1}点另起一段", galleries_changed=True)
 
     @Slot()
     def toggleNewStart(self):
@@ -827,15 +1024,37 @@ class CustomGalleryService(QObject):
     @Slot(float, float)
     @Slot(float, float, float)
     def addPoint(self, image_x, image_y, pixels_per_image_unit=0):
+        self._add_point(image_x, image_y, pixels_per_image_unit)
+
+    @Slot()
+    def addMinecart(self):
+        if self._floor == "-4" and self._state.get("hasMinecartTarget") and self._state.get("points"):
+            self._add_point(0, 0, 0, minecart=True)
+
+    def _add_point(self, image_x, image_y, pixels_per_image_unit, *, minecart=False):
         def edit():
             points = self._store.route(self._gallery, self._map)
             if len(points) >= getattr(self.library, "max_points", MAX_POINTS):
                 raise ValueError(f"一张地图最多 {getattr(self.library, 'max_points', MAX_POINTS)} 个目标")
             asset = self.library.floor(self._map, self._floor)
-            u, v, z = asset.to_native @ [image_x, image_y, 1]
             graph = self.library.graph(self._map)
             android_editing = getattr(graph, "uses_android_editing", lambda floor: False)(self._floor)
-            if android_editing:
+            x, y = image_x, image_y
+            if not minecart and self._floor == "-4" and android_editing and graph.fourth():
+                # room-guide.js rounds taps to image pixels before testing the grid.
+                # Fractions at a door can otherwise select the neighboring corridor.
+                width, height = asset.image_size
+                if not (0 <= x <= width and 0 <= y <= height):
+                    raise RouteError("B4 目标超出地图")
+                x = min(width - 1, math.floor(x + 0.5))
+                y = min(height - 1, math.floor(y + 0.5))
+            u, v, z = asset.to_native @ [x, y, 1]
+            if minecart:
+                planner = graph.fourth() if self._floor == "-4" else None
+                if not planner or not planner.cart:
+                    raise RouteError("当前楼层没有可用的矿车位置")
+                target = planner.pick(*planner.cart["target"], room=planner.cart["room"])
+            elif android_editing:
                 scale = pixels_per_image_unit / math.sqrt(abs(float(np.linalg.det(asset.to_native)))) if pixels_per_image_unit else None
                 target = graph.pick(self._floor, float(u / z), float(v / z), pixels_per_native_unit=scale)
             else:
@@ -923,9 +1142,10 @@ class CustomGalleryService(QObject):
             self._status = empty_message
             return
         current = self._store.route(self._gallery, self._map)
-        self._edit(entry["points"], history=False)
+        ink = self._store.fourth_drawing(self._gallery, self._map) if entry.get("ink") is not None else None
+        self._edit(entry["points"], history=False, ink=entry.get("ink"))
         stack.pop()
-        other.append(dict(gallery=self._gallery, map=self._map, points=current))
+        other.append(dict(gallery=self._gallery, map=self._map, points=current, ink=ink))
         del other[:-128]
 
     @Slot()
@@ -940,11 +1160,12 @@ class CustomGalleryService(QObject):
 
     @Slot()
     def requestClearRoute(self):
-        if self._busy or self._pending or self._state.get("readonly") or not self._state.get("points"):
+        if (self._busy or self._pending or self._state.get("readonly")
+                or not (self._state.get("points") or self._state.get("hasFourthDrawing"))):
             return
         self._pending = dict(kind="clear", gallery=self._gallery, map=self._map, digest=self._digest)
         self.changed.emit()
-        self.confirmationRequested.emit("清空路线", "清空当前地图的所有楼层目标？此操作可以撤销。")
+        self.confirmationRequested.emit("清空路线", "清空当前地图所有楼层的路线和目标？此操作可以撤销。")
 
     @Slot(str)
     def importGallery(self, value):
@@ -954,31 +1175,22 @@ class CustomGalleryService(QObject):
             if not path.is_file() or path.stat().st_size > 64 * 1024 * 1024:
                 raise ValueError("请选择不超过 64 MiB 的图集文件")
             if path.suffix.lower() in (".xingtu-gallery", ".zip"):
-                import io, zipfile
                 import route_plaza
-                archive = path.read_bytes()
-                with zipfile.ZipFile(io.BytesIO(archive)) as bundle:
-                    member = bundle.getinfo("map-gallery.json")
-                    if member.file_size > route_plaza.MAX_MANIFEST_BYTES:
-                        raise ValueError("路线清单过大")
-                    header = json.loads(bundle.read(member).decode("utf-8-sig"))
                 scope = SCOPES[self._scope_id]
-                if (header.get("scenario", "lady-of-misfortune"), header.get("mode")) != (scope.scenario, scope.mode):
-                    raise ValueError("请先选择路线包对应的场景与难度")
-                manifest = route_plaza.read_manifest(archive,
-                    dict(mode=scope.mode, package_id=header.get("packageId"), revision=header.get("revision"), manifest_bytes=member.file_size),
-                    dict(work_id=header.get("workId"), scenario=scope.scenario))
+                manifest = route_plaza.read_local_manifest(path.read_bytes(), scope)
                 maps, report = route_plaza.convert_manifest(self.library, manifest)
-                if not maps or report["droppedPoints"] or report["missingMaps"]:
+                if (not maps or report["droppedPoints"] or report.get("versionMismatchMaps")
+                        or report["missingMaps"] != report.get("retiredMaps", 0)):
                     raise ValueError("路线包与地图资料不完整兼容，未导入")
                 payload = dict(schema=GALLERY_SCHEMA, name=manifest.get("title", "导入路线"), maps=maps,
                                originWorkId=manifest.get("sourceWorkId") or manifest.get("workId"))
                 if scope.id != "legacy-nightmare":
                     payload.update(routeCatalogId=scope.id, scenario=scope.scenario, mode=scope.mode)
             else:
-                if path.stat().st_size > 4 * 1024 * 1024:
+                if path.stat().st_size > GALLERY_MAX_BYTES:
                     raise ValueError("图集 JSON 不能超过 4 MiB")
                 payload = json.loads(path.read_text(encoding="utf-8-sig"))
+                fourth.check_local_gallery(self.library, payload)
             self._gallery = self._write(lambda: self._store.import_gallery(payload))
             self._past, self._future = [], []
         self._run(load, "图集已导入", galleries_changed=True)
@@ -1060,7 +1272,7 @@ class CustomGalleryService(QObject):
             data = route_submission.build_package(draft, gid, maps, gallery["name"], "星辰",
                                                    scope_id=self._scope_id, source_work_id=origin).archive
         else:
-            data = json.dumps(gallery, ensure_ascii=False, indent=1).encode("utf-8")
+            data = encode_gallery(gallery)
         row = dict(path=path.name, bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
         temporary = None
         identity = None
@@ -1103,6 +1315,10 @@ class CustomGalleryService(QObject):
     @Slot(bool)
     def confirmOperation(self, accepted):
         pending, self._pending = self._pending, None
+        if self._refresh_pending and not self._busy:
+            self._refresh_pending = False
+            self.refresh()
+            return
         self.changed.emit()
         if not accepted or pending is None:
             return
@@ -1122,7 +1338,7 @@ class CustomGalleryService(QObject):
                     self._gallery = "default"
                     self._past, self._future = [], []
                 elif pending["kind"] == "clear" and pending["map"] == self._map:
-                    self._edit([])
+                    self._edit([], ink={})
         self._run(confirm, "操作已完成", galleries_changed=pending["kind"] != "export")
 
     def setUseHandler(self, callback):
@@ -1140,6 +1356,7 @@ class CustomGalleryService(QObject):
         """Capture resource identity and the exact downloaded revision without changing editor selection."""
         with self._committed_lock:
             saved = self._scope_snapshots.get(scope_id, {})
+            generation = self.plazaPreviewGeneration()
             exact = next((row for row in saved.get("galleries", {}).values()
                           if row.get("source", {}).get("workId") == work_id
                           and row["source"].get("versionId") == version_id), None)
@@ -1151,25 +1368,29 @@ class CustomGalleryService(QObject):
             if not root.exists():
                 from client_paths import RESOURCE_ROOT
                 root = RESOURCE_ROOT / "assets/android-route-editor"
-        return root, self._resource_generation, maps
+        return root, generation, maps
 
     def plazaPreviewCurrent(self, resource_generation):
         return resource_generation is not None and resource_generation == self.plazaPreviewGeneration()
 
     def plazaPreviewGeneration(self):
-        return None if self._closed or self._resource_refreshing else self._resource_generation
+        return None if self._closed or self._resource_refreshing else (self._resource_generation, self._preview_revision)
 
     def submissionChoices(self):
         """UI snapshot only; never read the writer's mutable GalleryStore."""
-        return [dict(id=row["id"], name=row["name"]) for row in self._state["galleries"]
+        return [dict(id=row["id"], name=row["name"], generation=self._committed_generation,
+                     sharingNote=row.get("sharingNote", ""))
+                for row in self._state["galleries"]
                 if row["id"] != "default" and not row.get("readonly") and not row.get("source") and not row.get("originWorkId")]
 
-    def submissionSnapshot(self, gallery_id):
+    def submissionSnapshot(self, gallery_id, generation=None):
         if self._closed or self._busy or self._pending or self._refresh_pending or self._data_error:
             raise ValueError("自定义图库正忙或资源已变化，请完成当前操作后重试")
         if not any(row["id"] == gallery_id for row in self.submissionChoices()):
             raise ValueError("请选择自己的可编辑图库")
         with self._committed_lock:
+            if generation is not None and generation != self._committed_generation:
+                raise ValueError("图库已变化，请重新选择后再投稿")
             gallery = deepcopy(self._committed.get(gallery_id))
             library = self._committed_library
         if gallery is None:
@@ -1197,7 +1418,7 @@ class CustomGalleryService(QObject):
 
     def plazaContextCurrent(self, context):
         library, generation = context
-        return (not self._closed and not self._refresh_pending
+        return (not self._closed and not self._resource_refreshing and not self._refresh_pending
                 and generation == self._resource_generation and library is self.library)
 
     def installPlaza(self, prepared, context, cancelled, done):
@@ -1219,7 +1440,9 @@ class CustomGalleryService(QObject):
         def install():
             if cancelled() or not self.plazaContextCurrent(context):
                 raise AccountError("已取消下载，未导入路线")
+            from route_plaza import check_update
             name, maps, source, report = prepared
+            check_update(self._store, source, report)
             gid = self._write(lambda: self._store.install_plaza(name, maps, source))
             result.update(gallery=gid, report=report)
         self._run(install, "路线已下载，可在自定义图库中选用", galleries_changed=True,
@@ -1249,5 +1472,6 @@ class CustomGalleryService(QObject):
 
     def shutdown(self):
         self._closed = True
+        self._card_timer.stop()
         self._plaza_pending = None
         self.pool.waitForDone()

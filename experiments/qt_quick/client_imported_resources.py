@@ -20,9 +20,9 @@ _ACTIVATION_CONTEXTS = {
     ('s0', 'difficult'): dict(label='启用 S0 困难', objectSuffix='-s0-difficult',
         notice='可扫描结构候选，地图需手动确认。', activatedMessage='S0 困难基础结构与楼层控件已启用。'),
     ('s1', 'difficult'): dict(label='启用 S1 困难数据', objectSuffix='-s1-difficult',
-        notice='自动楼层识别尚未验证，启用后仍不可用。', activatedMessage='S1 困难基础数据已启用。'),
+        notice='楼层识别取决于所选资源和当前游戏画面。', activatedMessage='S1 困难基础数据已启用。'),
     ('s1', 'nightmare'): dict(label='启用 S1 噩梦数据', objectSuffix='-s1-nightmare',
-        notice='自动楼层识别尚未验证，启用后仍不可用。', activatedMessage='S1 噩梦基础数据已启用。'),
+        notice='楼层识别取决于所选资源和当前游戏画面。', activatedMessage='S1 噩梦基础数据已启用。'),
 }
 
 
@@ -482,7 +482,7 @@ class ImportedResourceService(QObject):
                                                  if view.component['type'] == 'display')
             try:
                 summary = save_archive(path, self.resolver.root, expected_archive_sha256=sha, cancelled=cancelled,
-                                       validate_components=validate_components,
+                                       validate_components=validate_components, repair_missing_base_manifest=True,
                                        expected_package_id=expected['packageId'] if expected is not None else None,
                                        expected_archive_bytes=expected['bytes'] if expected is not None else None)
             except Exception as err:
@@ -678,7 +678,6 @@ class ImportedResourceService(QObject):
             (removed if choice.display_ref is None else updates).append(
                 row.old_ref if choice.display_ref is None else choice.display_ref)
         updates, removed = tuple(updates), tuple(removed)
-        cleanup_old = self._automatic_import == 'base'
         def activate(cancelled):
             if hasattr(plan, 'contexts'):
                 from client_imported_activation import activate_contexts
@@ -686,14 +685,12 @@ class ImportedResourceService(QObject):
                 return activate_contexts(self.resolver, self.paths, contexts,
                     display_refs=updates, remove_display_refs=removed,
                     expected_catalog_stamp=plan.catalog_stamp, cancelled=cancelled,
-                    qualifications=self._semantic_qualifications,
-                    cleanup_superseded_bases=cleanup_old)
+                    qualifications=self._semantic_qualifications)
             from client_imported_activation import activate_context
             outcome = activate_context(self.resolver, self.paths, plan.base_ref, plan.controls_ref,
                 season=plan.season, mode=plan.mode, display_refs=updates, remove_display_refs=removed,
                 expected_catalog_stamp=plan.catalog_stamp, cancelled=cancelled,
-                qualifications=self._semantic_qualifications,
-                cleanup_superseded_bases=cleanup_old)
+                qualifications=self._semantic_qualifications)
             return dict(outcome, context=f'{plan.season}:{plan.mode}')
         accepted = self._activate(activate, 'base')
         if accepted:
@@ -1110,8 +1107,6 @@ class ImportedResourceService(QObject):
                     self._message = '此版本已重新校验，正在重新准备显示资源。'
                 if display:
                     self._message += ' 配准由作者提供，尚未复核。'
-                elif any(item[0] == 's1' for item in contexts):
-                    self._message += ' 自动楼层识别尚未验证，暂不可用。'
                 if not display and ('s0', 'difficult') in contexts:
                     self._message += ' ' + _ACTIVATION_CONTEXTS[('s0', 'difficult')]['notice']
                 if inventory is None and self._batch is None:

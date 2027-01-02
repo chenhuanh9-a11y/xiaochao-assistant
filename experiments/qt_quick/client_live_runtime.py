@@ -21,7 +21,8 @@ from client_paths import APP_ROOT, WORK_ROOT
 if str(APP_ROOT) not in sys.path:
     sys.path.insert(0, str(APP_ROOT))
 from alignment_core_v2 import AlignmentCoreV2
-from season_context import normalize_season, context_key, selected_profile
+from map_display_names import format_map_display_name
+from season_context import normalize_season, context_key, selected_profile, season_entry
 from client_engine import (EngineAdapter, clone_similarity_state, stage_similarity_rank, automatic_identity_candidates, registered_logical_family, ranked_entrance_kind, similarity_evidence_summary, initial_group_display_member, is_registered_identity_group,
                            INITIAL_IDENTITY_BUDGET_SECONDS)
 from floor_observation_policy import (MANUAL_FLOOR_HOLD_SECONDS,
@@ -53,7 +54,7 @@ class _Cancellation:
 
 class _PreparationHost:
     """Capture/observation callbacks for the original bounded preparation loop."""
-    def __init__(self, runtime, engine, obsolete, payload=None):
+    def __init__(self, runtime, engine, obsolete, payload=None, fallback_probe=None):
         from map_open_preparation import CAPTURE_READY_PROBE_SECONDS, CAPTURE_VISUAL_DEADLINE_SECONDS
         from client_preparation_diagnostics import PreparationDiagnostics
         self.CAPTURE_READY_PROBE_SECONDS = CAPTURE_READY_PROBE_SECONDS
@@ -63,10 +64,12 @@ class _PreparationHost:
         self.initial_context = None
         self.last_unresolved = None
         self.last_capture = None
+        self.last_stream_snapshot = None
         self.last_observation_diagnostic = None
         self.events = []
         self.diagnostics = PreparationDiagnostics(runtime, self.payload)
         self.stop_reason = None
+        self.fallback_probe = fallback_probe if fallback_probe is not None else {}
     def _log(self, event, **values):
         if event == 'map-ready-full-unavailable':
             # A failed newer capture cannot be presented as a size rejection.
@@ -86,6 +89,39 @@ class _PreparationHost:
             return {}
         return dict(row[2])
 
+    def _track_negative_dc_frame(self, captured, generation, frame, observation):
+        probe = self.fallback_probe
+        if probe.get("attempted"):
+            return
+        # Only the registered legacy and native observers provide the evidence
+        # used here. A missing/unknown observation is not a negative reading.
+        season = season_entry(getattr(self.runtime, "_season", None))
+        if (self.last_capture is None or getattr(captured, "acquisition", None) != "client-dc-roi"
+                or observation.get("detected") is not False or observation.get("mapOpen") is not False
+                or not season or season["resources"].get(self.engine.pack.mode) not in ("legacy-s0", "native-s1")
+                or not callable(getattr(self.runtime._capture, "capture_map_open_fallback", None))):
+            probe.clear()
+            return
+        # Reuse the exact immutable capture's existing digest. A separate view
+        # (including an injected backend with row padding) needs its own hash.
+        from entry_evidence_work import FrameSnapshot
+        source = getattr(captured, "frame_snapshot", None)
+        if self.last_stream_snapshot is not None and self.last_stream_snapshot[0] is captured:
+            source = self.last_stream_snapshot[1]
+        if type(source) is FrameSnapshot and source.pixels is frame:
+            signature = source.frame_key
+        else:
+            view = memoryview(frame)
+            signature = hashlib.sha256(view if view.c_contiguous else view.tobytes()).hexdigest()
+        now = time.perf_counter()
+        if (probe.get("signature") != signature or probe.get("context") != captured.context
+                or probe.get("generation") != generation):
+            probe.update(signature=signature, context=captured.context, generation=generation,
+                firstAt=now, pending=False)
+        elif not probe.get("pending") and now - probe["firstAt"] >= .15:
+            probe["pending"] = True
+            self.diagnostics.emit("observation-result", "client-dc-stale-suspected")
+
     def _map_ready_context(self):
         return self.runtime._epoch
     def _map_ready_current(self, token, context, cancelled):
@@ -104,7 +140,21 @@ class _PreparationHost:
         started = time.perf_counter()
         self.diagnostics.emit("capture-start", "capture-requested", captureGeneration=capture_generation)
         try:
-            captured = self.runtime._capture_frame(cancelled, attempt_id=self.payload.get("_diagnosticAttemptId"))
+            pending = self.fallback_probe.get("pending") and not self.fallback_probe.get("attempted")
+            if pending and (capture_generation != self.fallback_probe.get("generation")
+                    or not self.runtime._capture_is_current(self.fallback_probe.get("context"), capture_generation)):
+                self.fallback_probe.clear()
+                pending = False
+            trial = bool(pending and deadline_at - time.perf_counter() >= .30)
+            if trial:
+                self.initial_context = self.fallback_probe["context"]
+                self.last_unresolved = None
+                self.fallback_probe.update(pending=False, attempted=True)
+                self.diagnostics.emit("capture-start", "client-dc-stale-fallback-trial")
+                captured = self.runtime._capture_frame(cancelled, attempt_id=self.payload.get("_diagnosticAttemptId"),
+                    map_open_fallback=(self.initial_context, capture_generation))
+            else:
+                captured = self.runtime._capture_frame(cancelled, attempt_id=self.payload.get("_diagnosticAttemptId"))
             raw_frame = self.runtime._full_frame(captured)
             if self.runtime._candidate_streaming_requested() and self.runtime._s1_provisional_enabled():
                 from priority_admission import FrameSnapshot
@@ -115,6 +165,8 @@ class _PreparationHost:
             else:
                 frame = raw_frame
         except Exception as error:
+            if not self.fallback_probe.get("attempted"):
+                self.fallback_probe.clear()
             self.diagnostics.capture_errors += 1
             self.diagnostics.last_outcome = "capture-exception"
             self.diagnostics.emit("capture-result", "capture-exception", capture=capture_metadata(error=error),
@@ -125,6 +177,8 @@ class _PreparationHost:
         if self.initial_context is None:
             self.initial_context = captured.context
         if captured.context != self.initial_context or not self._map_ready_current(token, context, cancelled):
+            if not self.fallback_probe.get("attempted"):
+                self.fallback_probe.clear()
             self.diagnostics.last_outcome = "capture-context-changed" if captured.context != self.initial_context else "obsolete"
             self.diagnostics.emit("observation-result", self.diagnostics.last_outcome)
             return None, True
@@ -132,6 +186,8 @@ class _PreparationHost:
         try:
             observation, floor, floor_read = self.runtime._observe(self.engine, frame)
         except Exception as error:
+            if not self.fallback_probe.get("attempted"):
+                self.fallback_probe.clear()
             self.diagnostics.last_outcome = "observation-exception"
             self.diagnostics.emit("observation-result", "observation-exception", exception=exception_metadata(error),
                 elapsedMs=round((time.perf_counter()-observed_at)*1000, 3))
@@ -144,7 +200,7 @@ class _PreparationHost:
             self.last_capture = (captured, capture_generation)
         map_detected = observation.get("detected") is True
         self.last_unresolved = ((captured, observation, floor, capture_generation, floor_read)
-                                if map_detected and floor is None else None)
+                                if not trial and map_detected and floor is None else None)
         # The shared loop supplies the original cadence/deadline. Qt requires a
         # current explicit floor before ending preparation; it never converts a
         # remembered floor into fresh display evidence during the fade.
@@ -152,9 +208,23 @@ class _PreparationHost:
         ready = (observation.get("mapOpen") is True if self.runtime._is_package_season()
                  else verified_map_hotkey_frame(observation, floor_read))
         usable = ready and (floor is not None or s1_manual)
+        if trial:
+            # Never borrow a remembered/manual floor for a trial.
+            usable = usable and map_detected and floor is not None
         before_deadline = time.perf_counter() < deadline_at
         outcome = ("prepared-current-frame" if before_deadline else "ready-after-deadline") if usable else (
             "current-floor-unavailable" if map_detected and floor is None else "map-not-ready")
+        if trial:
+            if usable and before_deadline:
+                if (self.last_capture is None or not self._map_ready_current(token, context, cancelled)
+                        or not self.runtime._capture.confirm_map_open_fallback(
+                            captured, capture_generation, cancelled, deadline_at)):
+                    self.diagnostics.last_outcome = "obsolete"
+                    self.diagnostics.emit("observation-result", "obsolete")
+                    return None, True
+                self.diagnostics.emit("observation-result", "client-dc-stale-fallback-confirmed")
+        else:
+            self._track_negative_dc_frame(captured, capture_generation, frame, observation)
         self.diagnostics.last_outcome = outcome
         self.diagnostics.emit("observation-result", outcome,
             observation=self.diagnostics.observation(observation, floor, floor_read, ready),
@@ -162,6 +232,28 @@ class _PreparationHost:
         if usable and before_deadline:
             return (captured, observation, floor, capture_generation, floor_read), False
         return None, False
+
+
+def _is_left_hud_gear(frame, island):
+    """Recognize only the isolated 12-tooth HUD icon, never a side strip."""
+    import cv2
+    import numpy as np
+    props = island[2]
+    h, w = frame.shape[:2]
+    size = props.get("width", 0)
+    if not (h > 0 and 0.037*h <= size <= 0.044*h and 0.95*size <= props.get("height", 0) <= 1.18*size):
+        return False
+    # The counter can extend below the gear. Its center is defined by width.
+    cx, cy = props["x"] + size/2, props["y"] + size/2
+    if not (0.058*h <= cx <= 0.066*h and 0.287*h <= cy <= 0.296*h and cx + size/2 < w):
+        return False
+    angles = np.arange(24) * (np.pi / 12)
+    radii = np.array([0.08, 0.33, 0.43])[:, None] * size
+    x = np.rint(cx + radii*np.cos(angles)).astype(int)
+    y = np.rint(cy + radii*np.sin(angles)).astype(int)
+    center, rim, teeth = cv2.cvtColor(frame[y, x], cv2.COLOR_BGR2GRAY).astype(int)
+    return (np.count_nonzero(rim - center >= 16) >= 21
+            and np.count_nonzero(teeth[::2] - teeth[1::2] >= 14) >= 9)
 
 
 class _AlignmentHost:
@@ -456,12 +548,23 @@ class _AlignmentHost:
         # primary. Evidence belongs to the observation, not the chosen seed.
         marker_peer_evidence = bool(original is not None
             and marker_occluded_corner_proposals(frame, original, []))
+        # Primary already tried the normal resource and fast paths for this
+        # map/floor. Only a non-indexed, unprepared scan can prove that a
+        # secondary component with no proposal chains cannot seed a pose.
+        s1 = getattr(self.engine, "qt_season", None) == "s1"
+        no_other_seeds = (s1 and _scan_observation is not None
+            and initial_reason == "initial-structure-supported-chains-insufficient"
+            and entry_candidate is None and not self.pose_priors
+            and not self.settings.get("poseIndexCandidatesEnabled", self.settings.get("difficultGridEnabled", False))
+            and getattr(getattr(self.engine, "qt_fast_structure_source", None), "entries", None) == {})
         for island in islands:
             if cancelled and cancelled():
                 return dict(success=False, reason="structure-work-obsolete")
             if original is not None and tuple(island[1]) == tuple(original["observationBounds"]):
                 diagnostics.append(dict(bounds=list(island[1]), area=island[2]["area"],
                                         success=False, reason=initial_reason))
+                continue
+            if s1 and _is_left_hud_gear(frame, island):
                 continue
             context = (_scan_observation[0](island) if _scan_observation is not None else
                        current_geometry(frame, observation_bounds=observation_bounds, visible_override=island))
@@ -472,6 +575,10 @@ class _AlignmentHost:
                 evidence_contexts.append(context)
             elif marker_occluded_corner_proposals(frame, context, measured_chains):
                 marker_peer_evidence = True
+            elif no_other_seeds:
+                diagnostics.append(dict(bounds=list(island[1]), area=island[2]["area"],
+                                        success=False, reason=initial_reason))
+                continue
             fit = self._fit_observation(frame, map_id, floor, cancelled, entry_candidate,
                 observation_bounds=observation_bounds, _context=context)
             reason = str(fit.get("reason", ""))
@@ -1201,6 +1308,27 @@ class LiveRuntime:
                              legacyEvents=[dict(event=event, **values) for event, values in events])
             return reopened
 
+    def _map_label(self, mid):
+        pack = getattr(self._engine, "pack", None)
+        item = getattr(pack, "by_id", {}).get(mid)
+        return format_map_display_name(mid, getattr(item, "name", mid), season=self._season, mode=self._mode)
+
+    def _assisted_pool_key(self):
+        pool = self._s1_private_pool
+        return f"{pool.pool_id}.{pool.revision}" if pool else ""
+
+    def _assisted_preview(self, pool):
+        for mid in (self._s1_assisted_preview_map_id, self._provisional_display_map_id):
+            if mid and mid in pool.remaining:
+                return mid
+        return ""
+
+    def _assisted_request_current(self, payload, cancelled, ticket):
+        return (not self._cancelled(cancelled)
+                and (ticket is None or ticket == (
+                    self._epoch, self._request_lifetime_generation, self._settings_generation))
+                and ("candidatePool" not in payload or payload["candidatePool"] == self._assisted_pool_key()))
+
     def _identity_fields(self):
         native = self._identity_native
         grouped = is_registered_identity_group(native)
@@ -1215,19 +1343,12 @@ class LiveRuntime:
         if (self._native_s1_final_round_lock and universal_pool and not self._manual_alignment
                 and self._active and not formal_lock and pool is not None
                 and 2 <= len(pool.remaining) <= 3):
-            pack_by_id = getattr(getattr(self._engine, "pack", None), "by_id", {})
             assisted_candidates = [
-                dict(mapId=mid, name=str(getattr(pack_by_id.get(mid), "name", mid)))
+                dict(mapId=mid, name=self._map_label(mid))
                 for mid in pool.remaining
             ]
-        assisted_preview_id = (
-            self._s1_assisted_preview_map_id
-            if (self._s1_assisted_preview_map_id and pool is not None
-                and self._s1_assisted_preview_map_id in pool.remaining and not formal_lock)
-            else (provisional_id if (provisional_id and pool is not None
-                                     and provisional_id in pool.remaining and not formal_lock)
-                  else (assisted_candidates[0]["mapId"] if assisted_candidates else ""))
-        )
+        # A reduced pool is not evidence that the player saw its first member.
+        assisted_preview_id = self._assisted_preview(pool) if assisted_candidates else ""
         return dict(identityPhase="MEMBER_VERIFIED" if formal_lock else "CANDIDATE_DISPLAY" if provisional_id else phase, identitySource=self._identity_source,
             candidateFullImage=bool(provisional_id), candidateDisplayOnly=bool(provisional_id),
             identityLocked=bool(self._durable_map_id or formal_lock), durableMapId=self._durable_map_id or formal_lock,
@@ -1237,7 +1358,7 @@ class LiveRuntime:
             usesCandidatePoolLock=bool(universal_pool and not self._manual_alignment),
             supportsSimilarGroups=bool(not universal_pool),
             s1RemainingCandidateCount=1 if formal_lock else len(pool.remaining) if pool is not None else 0,
-            s1AssistedCandidates=assisted_candidates,
+            s1AssistedCandidates=assisted_candidates, s1AssistedPool=self._assisted_pool_key(),
             s1AssistedPreviewMapId=assisted_preview_id,
             s1ManualRoundLocked=bool(formal_lock and self._s1_round_manual_locked),
             provisionalMapId=provisional_id or ((native.provisional_member_id or self._map_id) if grouped else ""),
@@ -1246,7 +1367,7 @@ class LiveRuntime:
             groupMemberIds=list(native.member_ids) if grouped else [],
             groupGeneration=native.generation if grouped else 0,
             currentGroupMemberId=self._map_id,
-            groupMemberRows=[dict(mapId=mid, name=str(getattr(self._engine.pack.by_id.get(mid), "name", mid)))
+            groupMemberRows=[dict(mapId=mid, name=self._map_label(mid))
                 for mid in native.member_ids] if grouped and self._engine is not None else [],
             manualGroupMemberHeld=held, manualGroupMemberId=self._manual_group_choice[3] if held else "",
             groupMemberSelectionPending=self._group_choice_inflight is not None,
@@ -1323,13 +1444,13 @@ class LiveRuntime:
                 if session is not None:
                     session.end_round()
                 session = self._s1_structure_session = StructureEvidenceSession(catalog, str(self._round))
-            ticket = session.begin_observation(str(floor))
-            self._s1_structure_ticket = ticket
-            self._automatic_candidate_rows = []
-            intent_generation = self._group_intent_generation
             locked_map = self._s1_round_locked_map()
             if locked_map and locked_map not in catalog.map_ids:
                 return None, None, "locked-map-resource-unavailable"
+            ticket = session.begin_observation(str(floor), locked_map_id=locked_map)
+            self._s1_structure_ticket = ticket
+            self._automatic_candidate_rows = []
+            intent_generation = self._group_intent_generation
         obsolete = lambda: (self._cancelled(cancelled) or epoch != self._epoch
             or frame_id != self._frame_id or engine is not self._engine
             or intent_generation != self._group_intent_generation)
@@ -1337,7 +1458,7 @@ class LiveRuntime:
             floor_source="current-frame-verified", cancelled=obsolete,
             budget_seconds=self._recorded_s1_scan_budget if self._s1_provisional_enabled() else S1_STRUCTURE_CANDIDATE_BUDGET_SECONDS,
             **({"planned_map_ids": (locked_map,)} if locked_map else {}))
-        rows = StructureCandidateScanner.rank_rows(report, engine.pack)
+        rows = StructureCandidateScanner.rank_rows(report, engine.pack, locked_map_id=locked_map)
         with self._lock:
             if obsolete() or not self._identity_observation_current() or not session.commit(report, ticket):
                 return None, None, "stale-structure-observation"
@@ -1346,14 +1467,15 @@ class LiveRuntime:
             self._automatic_candidate_rows = [dict(row, key=row["mapId"], identityKind="candidate") for row in rows]
             self._update_candidates(rows, floor)
             # Cursor only. It does not confirm or authorize a map/pose.
-            if rows and self._gate.selected_id not in report["supportedMapIds"]:
+            if rows and self._gate.selected_id not in {row["mapId"] for row in rows}:
                 self._gate.select(rows[0]["mapId"])
         self._recognition_diagnostic("identity-rank", "s1-current-structure-proposals",
             inputs=dict(floor=floor, frameId=frame_id, budgetSeconds=S1_STRUCTURE_CANDIDATE_BUDGET_SECONDS),
             structureEvidence={key:value for key,value in report.items() if key != "poses"})
-        self._notify("structure-candidates", reason=("s1-current-candidate-display" if self._s1_provisional_enabled()
-            else "s1-structure-candidates-awaiting-confirmation"),
-            supportedMapIds=report["supportedMapIds"], scanComplete=report["scanComplete"], identityVerified=False)
+        reason = ("s1-current-candidate-display" if self._s1_provisional_enabled()
+                  else "s1-structure-candidates-awaiting-confirmation")
+        self._notify("structure-candidates", reason=reason if rows else self._unresolved_structure_reason(session, ticket),
+            supportedMapIds=[row["mapId"] for row in rows], scanComplete=report["scanComplete"], identityVerified=False)
         if self._s1_provisional_enabled() and rows:
             # A fresh observation always starts at its current highest-ranked
             # supported hypothesis, never at a remembered display map.
@@ -1366,6 +1488,7 @@ class LiveRuntime:
         """One captured ticket streams material; finalization never chooses again."""
         from s1_structure_selection import StructureCatalog, StructureEvidenceSession, StructureCandidateScanner
         from s1_stream_priority import candidate_order
+        from s1_structure_selection import fourth_floor_discovery
         catalog = StructureCatalog.from_engine(engine)
         shape = tuple(frame.shape)
         dimensions = tuple(captured.context.full_client_size)
@@ -1404,6 +1527,7 @@ class LiveRuntime:
             pool = self._s1_private_pool
             if private_enabled and (pool is None or pool.scope != preference_scope):
                 from s1_private_experiment import PrivateRoundPool
+                self._s1_assisted_preview_map_id = ""
                 pool = self._s1_private_pool = PrivateRoundPool(preference_scope, catalog.map_ids,
                     retain_locked_identity=self._native_s1_final_round_lock)
                 if round_map_id:
@@ -1424,7 +1548,8 @@ class LiveRuntime:
                 preferred = pool.locked_id or (pool.remaining[0] if len(pool.remaining) == 1 else (assisted_pick or preferred))
                 if preferred not in pool.remaining:
                     preferred = None
-            ticket = session.begin_observation(str(floor))
+            discover_fourth = not round_map_id and fourth_floor_discovery(catalog.season, str(floor), catalog.map_ids)
+            ticket = session.begin_observation(str(floor), locked_map_id=round_map_id)
             self._s1_structure_ticket = ticket
             self._automatic_candidate_rows = []
             owner = object()
@@ -1438,7 +1563,8 @@ class LiveRuntime:
             private_sequence = self._private_observation_sequence
         first_result = None
         attempted = set()
-        last_material_reason = "no-current-supported-candidates"
+        last_material_reason = ("s1-fourth-needs-upper-floor" if discover_fourth else "no-current-supported-candidates")
+        fourth_material = None
         started = time.monotonic()
         private_report = None
         private_material_ms = 0.0
@@ -1491,8 +1617,8 @@ class LiveRuntime:
                     self._revoke_render(reason)  # Last mutation; notification may reenter.
 
         def publish(report):
-            nonlocal first_result, last_material_reason, private_material_ms
-            rows = StructureCandidateScanner.rank_rows(report, engine.pack)
+            nonlocal first_result, last_material_reason, private_material_ms, fourth_material
+            rows = StructureCandidateScanner.rank_rows(report, engine.pack, locked_map_id=round_map_id)
             with self._lock:
                 if private_enabled:
                     if self._s1_private_pool is not pool or pool.recovery_revision != recovery_revision:
@@ -1513,7 +1639,7 @@ class LiveRuntime:
                 self._automatic_candidate_rows = [dict(row, key=row["mapId"], identityKind="candidate") for row in rows]
                 self._update_candidates(rows, floor)
                 # A list update must not change an already materialized choice.
-                if first_result is None and rows and self._gate.selected_id not in report["supportedMapIds"]:
+                if first_result is None and rows and self._gate.selected_id not in {row["mapId"] for row in rows}:
                     self._gate.select(rows[0]["mapId"])
             self._notify("structure-scan-progress", reason="current-ticket-update", streamFrameId=frame_id,
                 streamEpoch=epoch, streamRoundId=round_id, streamCycleId=cycle,
@@ -1553,6 +1679,8 @@ class LiveRuntime:
                             and self._render.get("token") == result.get("renderToken")
                             and self._display_current(self._render)):
                         first_result = result
+                        if discover_fourth:
+                            fourth_material = mid
                         if (private_enabled and self._s1_private_pool is pool
                                 and pool.accept_material(mid, coordinate_current=True)):
                             if self._native_s1_final_round_lock:
@@ -1608,7 +1736,7 @@ class LiveRuntime:
                 except (ValueError, TypeError, KeyError, OSError):
                     pass  # A missing/unbound hint leaves the original full fit.
             coord_rec = getattr(engine, "qt_s1_coordinate_recognition", None)
-            if (private_enabled and not pool.locked_id and not recovery_scan
+            if (private_enabled and not pool.locked_id and not recovery_scan and not discover_fourth
                     and len(pool.remaining) > 1 and coord_rec is not None
                     and getattr(coord_rec.observer.filter, "has_warm_pool", None) is not None
                     and coord_rec.observer.filter.has_warm_pool(pool.remaining, str(floor))):
@@ -1674,7 +1802,7 @@ class LiveRuntime:
                                 reason="preferred-material-id-first")
             else:
                 order, ordering = candidate_order(engine, catalog, str(floor), snapshot, prior,
-                    self._recorded_s1_scan_order, self._recorded_s1_priority_index, priority_handles)
+                    self._recorded_s1_scan_order, self._recorded_s1_priority_index, priority_handles, cancelled=obsolete)
             if preferred is not None:
                 order = (preferred,) + tuple(mid for mid in order if mid != preferred)
                 ordering = dict(ordering, reason="preferred-material-id-first")
@@ -1802,7 +1930,7 @@ class LiveRuntime:
                     # Queued historical evidence may prune again after a
                     # contradiction. The first fresh recovery observation still
                     # owes one full catalogue pass, regardless of that ledger.
-                    scan_plan, scan_revision = ((tuple(catalog.map_ids) if recovery_scan else tuple(pool.remaining)),
+                    scan_plan, scan_revision = ((tuple(catalog.map_ids) if recovery_scan or discover_fourth else tuple(pool.remaining)),
                         pool.revision) if private_enabled else ((), None)
                     options = dict(planned_map_ids=scan_plan,
                         first_material_committed=(first_material_committed
@@ -1844,7 +1972,7 @@ class LiveRuntime:
             # legacy auto-test evidence experiments retain their own policy.
             # An unconfirmed singleton may still restore competition once on
             # this immutable frame, without acquiring a new public owner.
-            if private_enabled and len(scan_plan) == 1 and first_result is None:
+            if private_enabled and not discover_fourth and len(scan_plan) == 1 and first_result is None:
                 retry_full = False
                 with self._lock:
                     if (current() and self._s1_private_pool is pool and pool.revision == scan_revision
@@ -1956,10 +2084,11 @@ class LiveRuntime:
             # A valid captured frame remains historical evidence after an
             # ordinary close, even if first paint lost the race. No UI authority
             # follows it. Queue ordering is capture admission, not finish time.
-            if private_enabled and not sync_private_done and not (pool.retain_locked_identity and pool.locked_id):
+            if (private_enabled and not sync_private_done and not (pool.retain_locked_identity and pool.locked_id)
+                    and (not discover_fourth or fourth_material is not None)):
                 self._enqueue_private_observation(pool, engine, catalog, captured, frame, str(floor),
                     digest, epoch, frame_id, round_id, cycle, payload, private_sequence,
-                    initial_scale_hint=immediate_scale)
+                    initial_scale_hint=immediate_scale, fourth_material=fourth_material)
 
     @property
     def private_evidence_busy(self):
@@ -2024,6 +2153,7 @@ class LiveRuntime:
         threading.Thread(target=_warm, name=f"s1-prewarm-{floor}", daemon=True).start()
 
     def _clear_private_pool(self):
+        self._s1_assisted_preview_map_id = ""
         self._s1_private_pool = None
         self._s1_private_jobs.discard_pending()
         self._rgba_display_cache = []
@@ -2068,7 +2198,7 @@ class LiveRuntime:
 
     def _enqueue_private_observation(self, pool, engine, catalog, captured, frame, floor,
                                      digest, epoch, frame_id, round_id, cycle, payload, sequence,
-                                     *, initial_scale_hint=None):
+                                     *, initial_scale_hint=None, fourth_material=None):
         import numpy as np
         # Immutable source pixels, at most one running plus one latest queued.
         owned_frame = np.frombuffer(frame.tobytes(order="C"), dtype=np.uint8).reshape(frame.shape)
@@ -2101,6 +2231,8 @@ class LiveRuntime:
                         return
                     # Read remaining/revision at START, not queue admission.
                     before, revision = tuple(pool.remaining), pool.revision
+                    if fourth_material is not None and fourth_material not in before:
+                        return
                     scale_hint = None
                     steady_sig = self._steady_signature(captured)
                     for key, entry in self._s1_steady_scales.items():
@@ -2135,6 +2267,10 @@ class LiveRuntime:
                     if (evidence.get("mode"), evidence.get("resourceKey"), evidence.get("floor")) != (
                             catalog.mode, catalog.resource_key, floor):
                         state = "failed"
+                        return
+                    if fourth_material is not None and (evidence.get("coordinateVerified") is not True
+                            or fourth_material in evidence.get("contradictedMapIds", ())
+                            or evidence.get("reason") == "coordinate-or-catalogue-conflict"):
                         return
                     was_locked = pool.locked_id
                     reason = pool.observe(evidence)
@@ -2220,6 +2356,7 @@ class LiveRuntime:
         """
         self._clear_s1_reference()
         self._s1_candidate_preference = self._s1_candidate_pose_hint = None
+        self._s1_assisted_preview_map_id = ""
         self._s1_steady_scales.clear()
         self._remember_proposals = {token: proposal for token, proposal in self._remember_proposals.items()
             if not proposal.get("candidateOnly")}
@@ -2246,13 +2383,23 @@ class LiveRuntime:
         if previous_lock:
             self._notify("private-experimental-unlocked", reason="private-contradiction-recovery", **transition)
 
+    @staticmethod
+    def _unresolved_structure_reason(session, ticket):
+        from s1_structure_selection import fourth_floor_discovery
+        if (session and ticket and not ticket.locked_map_id
+                and fourth_floor_discovery(session.catalog.season, ticket.floor, session.catalog.map_ids)):
+            return "s1-fourth-needs-upper-floor"
+        return "s1-structure-candidates-unresolved"
+
     def _s1_structure_pending_receipt(self, action, payload):
-        session = self._s1_structure_session
-        evidence = session.snapshot() if session is not None else {}
-        candidates = evidence.get("currentSupportedMapIds", [])
-        return self._receipt(action, payload, success=bool(candidates),
-            reason="s1-structure-candidates-awaiting-confirmation" if candidates else "s1-structure-candidates-unresolved",
-            posePending=True, identityUnresolved=True, structureEvidence=evidence)
+        with self._lock:
+            session, ticket = self._s1_structure_session, self._s1_structure_ticket
+            evidence = session.snapshot() if session is not None else {}
+            candidates = evidence.get("currentSupportedMapIds", [])
+            reason = ("s1-structure-candidates-awaiting-confirmation" if candidates
+                      else self._unresolved_structure_reason(session, ticket))
+            return self._receipt(action, payload, success=bool(candidates), reason=reason,
+                posePending=True, identityUnresolved=True, structureEvidence=evidence)
 
     def _rank_identity(self, engine, frame, floor, epoch, frame_id, cancelled, *, rediscover=False):
         if self._uses_universal_structure_recognition(engine=engine) and callable(getattr(engine, "qt_s1_structure_scan", None)):
@@ -3004,7 +3151,7 @@ class LiveRuntime:
             evidence = scores.get(item.id, {})
             score = evidence.get("score")
             score = float(score) if isinstance(score, (int, float)) and math.isfinite(score) else None
-            rows.append(dict(key=item.id, mapId=item.id, name=str(getattr(item, "name", item.id)),
+            rows.append(dict(key=item.id, mapId=item.id, name=self._map_label(item.id),
                 floor=str(floor), score=score,
                 selectionSeason=self._season,
                 structureSupported=evidence.get("identityEvidence") == "s1-current-structure-proposal",
@@ -3255,11 +3402,8 @@ class LiveRuntime:
             mid = str(payload.get("mapId") or "").strip()
             if not mid or mid not in pool.remaining:
                 return self._receipt(action, payload, success=False, reason="candidate-not-in-remaining-pool")
-            if birth_ticket is None:
-                birth_ticket = (self._epoch, self._request_lifetime_generation, self._settings_generation)
-            if (self._cancelled(cancelled) or birth_ticket != (
-                    self._epoch, self._request_lifetime_generation, self._settings_generation)):
-                return self._receipt(action, payload, success=False, reason="stale-assisted-preview", stale=True)
+            if not self._assisted_request_current(payload, cancelled, birth_ticket):
+                return self._receipt(action, payload, success=False, reason="cancelled-or-stale", stale=True)
             self._s1_assisted_preview_map_id = mid
             self._s1_candidate_preference = (pool.scope, mid)
             if self._gate is not None:
@@ -3269,7 +3413,7 @@ class LiveRuntime:
                 and self._last_observation is not None and self._identity_observation_current()
             )
             if not can_render:
-                self._notify("s1-assisted-preview-changed", reason="assisted-preview-selected", mapId=mid)
+                self._notify("s1-assisted-preview-changed", reason="assisted-preview-selected", candidateMapId=mid)
                 return self._receipt(action, payload, success=True, reason="assisted-preview-selected", mapId=mid)
             observation = dict(self._last_observation)
             old_token = self._render.get("token", "") if self._render else ""
@@ -3279,7 +3423,7 @@ class LiveRuntime:
             self._provisional_display_map_id = ""
             epoch, engine = self._epoch, self._engine
         self._notify("render-revoked", reason="s1-assisted-preview-switch", token=old_token)
-        self._notify("s1-assisted-preview-changed", reason="assisted-preview-selected", mapId=mid)
+        self._notify("s1-assisted-preview-changed", reason="assisted-preview-selected", candidateMapId=mid)
         with self._work:
             return self._solve_observation(action, payload, cancelled, engine, None, epoch,
                 observation["captured"], observation["frame"], observation["floor"], observation["digest"],
@@ -3293,19 +3437,16 @@ class LiveRuntime:
             pool = self._s1_private_pool
             if pool is None or not (2 <= len(pool.remaining) <= 3):
                 return self._receipt(action, payload, success=False, reason="assisted-candidate-pool-unavailable")
+            preview = self._assisted_preview(pool)
             requested = payload.get("mapId")
-            explicit = requested not in (None, "")
-            if explicit:
-                # A click names one remaining lookalike. Substituting another
-                # member would lock the wrong map after the pool moves.
-                mid = str(requested).strip()
-                if not mid or mid not in pool.remaining:
-                    return self._receipt(action, payload, success=False,
-                        reason="candidate-not-in-remaining-pool")
-            else:
-                mid = str(self._s1_assisted_preview_map_id or self._provisional_display_map_id or "").strip()
-                if not mid or mid not in pool.remaining:
-                    mid = pool.remaining[0]
+            # The live button confirms exactly the preview from its press.
+            # An older explicit command may still name one remaining member.
+            mid = preview if requested in (None, "") else str(requested).strip()
+            if (not self._assisted_request_current(payload, cancelled, birth_ticket)
+                    or "candidatePool" in payload and (not requested or mid != preview)):
+                return self._receipt(action, payload, success=False, reason="cancelled-or-stale", stale=True)
+            if not mid or mid not in pool.remaining:
+                return self._receipt(action, payload, success=False, reason="candidate-not-in-remaining-pool")
             self._s1_manual_lock_previous_remaining = tuple(pool.remaining)
             self._s1_round_map_id = mid
             self._s1_round_manual_locked = True
@@ -3343,8 +3484,11 @@ class LiveRuntime:
                 observation["capture_generation"], observation["generation"], observation["frame_id"],
                 observation["cycle_id"], mid)
 
-    def _unlock_s1_candidate(self, action, payload, cancelled):
+    def _unlock_s1_candidate(self, action, payload, cancelled, *, birth_ticket=None):
         with self._lock:
+            if (not self._assisted_request_current(payload, cancelled, birth_ticket)
+                    or "mapId" in payload and payload["mapId"] != self._s1_round_map_id):
+                return self._receipt(action, payload, success=False, reason="cancelled-or-stale", stale=True)
             if not self._active or not self._s1_round_locked_map() or not self._s1_round_manual_locked:
                 return self._receipt(action, payload, success=False, reason="not-manually-locked")
             pool = self._s1_private_pool
@@ -3474,6 +3618,11 @@ class LiveRuntime:
                 return self._receipt(action, payload, success=False, reason="unsupported-action")
             manual_map_id = payload.get("mapId")
             if manual_map_id is not None:
+                # Recheck on the worker after queue admission, under the same lock
+                # that protects the gate. Identical IDs can belong to a new pack.
+                if ("manualCatalogToken" in payload and (self._cancelled(cancelled)
+                        or not self.manual_catalog_current(payload["manualCatalogToken"]))):
+                    return self._receipt(action, payload, success=False, stale=True, reason="stale-manual-catalog")
                 # The picker's choice enters through this same confirm branch:
                 # select it exactly as a candidate, then let confirm_route own
                 # identity, floor seeding and the fitting hand-off. Reject
@@ -3485,16 +3634,15 @@ class LiveRuntime:
                     return self._receipt(action, payload, success=False, reason="invalid-manual-map")
                 self._candidate_edit = True
                 self._gate.select(manual_map_id)
-                if not self._floor and not (self._manual_alignment and self._s1_floor_observer_available()):
-                    self._floor = str(self._manual_floor
-                                      or getattr(pack, "default_entry_floor", "1"))
-                    self._floor_required = False
             if not self._active:
                 return self._receipt(action, payload, success=False, reason="start-round-before-confirming-map")
             if self._map_id and not self._candidate_edit:
                 return self._receipt(action, payload, success=False, reason="identity-locked")
-            if ((not self._floor and not (self._manual_alignment and self._s1_floor_observer_available()))
-                    or not self._gate.confirm()):
+            needs_floor = not self._floor and not (self._manual_alignment and self._s1_floor_observer_available())
+            if needs_floor and manual_map_id is not None:
+                self._floor = str(self._manual_floor or getattr(pack, "default_entry_floor", "1"))
+                self._floor_required = False
+            if (needs_floor and not self._floor) or not self._gate.confirm():
                 return self._receipt(action, payload, success=False, reason="candidate-or-floor-missing")
             selected = self._gate.confirmed_id
             self.invalidate("manual-identity-confirmed")
@@ -3770,6 +3918,8 @@ class LiveRuntime:
                     "reselect_map", "map_reselection", "select_candidate", "previous_candidate",
                     "next_candidate", "confirm_route", "select_group_member")]
             return dict(**self._context(), epoch=self._epoch, cycleId=self._cycle, mapId=identity_fields["durableMapId"], floor=self._floor,
+                mapName=self._map_label(identity_fields["durableMapId"]) if identity_fields["durableMapId"] else "",
+                provisionalMapName=self._map_label(self._provisional_display_map_id) if self._provisional_display_map_id else "",
                 generation=self._frame_generation, preferredProfileId=self._profile,
                 effectiveProfileId=metadata.get("effectiveProfileId", ""),
                 displayFallback=metadata.get("fallback", False), fallbackReason=metadata.get("fallbackReason", ""),
@@ -3851,8 +4001,12 @@ class LiveRuntime:
                   "score", "identityHardGatePassed", "strongSuggestion", "reason",
                   "mode", "entryKind", "direction", "inliers", "identityElapsedMs",
                   "identityBudgetExceeded")
-        return [{key: copy.deepcopy(row[key]) for key in fields if key in row}
+        rows = [{key: copy.deepcopy(row[key]) for key in fields if key in row}
                 for row in self._automatic_candidate_rows]
+        for row in rows:
+            if row.get("mapId") and not row.get("groupId"):
+                row["name"] = self._map_label(row["mapId"])
+        return rows
 
     def _fit_reporting_scope(self, map_id=None, floor=None):
         return (self._epoch, self._mode, self._round, self._cycle,
@@ -4200,6 +4354,14 @@ class LiveRuntime:
             # a slower worker is still preparing the replacement pixels.
             self._notify("render-revoked", reason="route-point-numbers-changed")
 
+    def manual_catalog_current(self, token):
+        """The picker may use this check without enumerating maps or touching files."""
+        with self._lock:
+            cache = self._manual_map_thumbnail_cache
+            return bool(token and token == cache.get("token")
+                        and cache.get("pack") is getattr(self._engine, "pack", None)
+                        and cache.get("scope", ())[:4] == (self._season, self._mode, self._profile, self._round))
+
     def manual_map_catalog(self):
         """Read-only picker catalog for the current mode/profile.
 
@@ -4225,13 +4387,15 @@ class LiveRuntime:
             items = list(pack.maps)
             default_entry_floor = str(getattr(pack, "default_entry_floor", "1"))
             native = getattr(engine, "qt_native_context", None)
-            scope = (season, mode, profile, tuple((str(item.id), str(getattr(item, "name", "") or ""),
+            round_id = self._round
+            scope = (season, mode, profile, round_id, tuple((str(item.id), str(getattr(item, "name", "") or ""),
                                            str(getattr(item, "direction", "") or ""))
                                           for item in items))
             cache = self._manual_map_thumbnail_cache
             if cache.get("pack") is not pack or cache.get("scope") != scope:
                 cache.clear()
-                cache.update(pack=pack, scope=scope, rows={})
+                cache.update(pack=pack, scope=scope, rows={}, token=uuid4().hex)
+            token = cache["token"]
             cached_thumbnails = dict(cache["rows"])
         # File checks are worker-side (this method is the picker's catalog
         # provider); the UI only receives URIs. Cache only resolved paths and
@@ -4251,8 +4415,7 @@ class LiveRuntime:
         if resolved:
             with self._lock:
                 cache = self._manual_map_thumbnail_cache
-                if (self._engine is engine and self._season == season and self._mode == mode and self._profile == profile
-                        and cache.get("pack") is pack and cache.get("scope") == scope):
+                if self._engine is engine and self.manual_catalog_current(token):
                     cache["rows"].update(resolved)
         maps = []
         for item in items:
@@ -4270,9 +4433,9 @@ class LiveRuntime:
             maps.append(dict(id=map_id, name=str(getattr(item, "name", "") or ""),
                              direction=str(getattr(item, "direction", "") or ""),
                              thumbnailPath=path, thumbnailStamp=stamp))
-        identity = dict(season=season, mode=mode, profileId=profile,
+        identity = dict(season=season, mode=mode, profileId=profile, roundId=round_id, catalogToken=token,
                         maps=[(row["id"], row["name"], row["direction"]) for row in maps])
-        return dict(season=season, mode=mode, profileId=profile, available=True, identity=identity, maps=maps,
+        return dict(season=season, mode=mode, profileId=profile, roundId=round_id, available=True, identity=identity, maps=maps,
                     defaultEntryFloor=default_entry_floor)
 
     def _reproject_route_display(self, action, payload, cancelled):
@@ -4894,7 +5057,7 @@ class LiveRuntime:
                         self._capture_pending = False
                         self._capture_pending_owner = None
 
-    def _capture_frame(self, cancelled, *, attempt_id=None, preserve_candidate=False):
+    def _capture_frame(self, cancelled, *, attempt_id=None, preserve_candidate=False, map_open_fallback=False):
         _test_evidence("capture-start")
         # A new acquisition never renews the retained material's evidence.
         with self._lock:
@@ -4919,7 +5082,8 @@ class LiveRuntime:
         try:
             sample_generation = self._capture_generation()
             sample_scope = self._failure_capture_scope()
-            captured = self._capture.capture(cancelled)
+            captured = (self._capture.capture_map_open_fallback(cancelled, expected=map_open_fallback) if map_open_fallback
+                        else self._capture.capture(cancelled))
             _test_evidence("capture", captured, sample_generation, sample_scope, attempt_id)
             if self._failure_samples.enabled or self._failure_samples.automatic_enabled:
                 # Diagnostic validation cannot change the acquisition result or
@@ -5136,7 +5300,8 @@ class LiveRuntime:
             # not eat a newer end/cancel already waiting for this lock.
             activation_request = (action in ("capture_now", "refresh_map", "recover_map_open",
                     "probe_map_after_drag", "fit_manual_frame", "observe_manual_floor",
-                    "prepare_manual_alignment", "start_round", "observe_candidate_floor")
+                    "prepare_manual_alignment", "start_round", "observe_candidate_floor",
+                    "preview_s1_candidate", "lock_s1_candidate", "unlock_s1_candidate")
                 or s1_candidate_arrival or self._uses_universal_structure_recognition()
                     and action in ("next_candidate", "previous_candidate", "select_candidate")
                 or action == "map" and payload.get("openIntent") is not False
@@ -5188,7 +5353,7 @@ class LiveRuntime:
         if action == "lock_s1_candidate":
             return self._lock_s1_candidate(action, payload, cancelled, birth_ticket=birth_ticket)
         if action == "unlock_s1_candidate":
-            return self._unlock_s1_candidate(action, payload, cancelled)
+            return self._unlock_s1_candidate(action, payload, cancelled, birth_ticket=birth_ticket)
         if action == "observe_candidate_floor":
             return self._probe_s1_candidate_floor(action, payload, cancelled,
                 expected_epoch=capture_request_epoch, request_id=request_id)
@@ -5618,7 +5783,7 @@ class LiveRuntime:
             self._notify("map-recovery-ended", reason=reason, recoveryId=row["id"],
                 mapAttempt=dict(recoveryId=row["id"], openingId=row.get("openingId"), inputSequence=row.get("inputSequence")))
 
-    def _arm_map_open_recovery(self, cancelled, epoch, payload=None):
+    def _arm_map_open_recovery(self, cancelled, epoch, payload=None, fallback_probe=None):
         with self._lock:
             if self._cancelled(cancelled) or epoch != self._epoch:
                 return False
@@ -5631,7 +5796,8 @@ class LiveRuntime:
                 remaining=MAP_RECOVERY_PROBES, nextAt=now + MAP_RECOVERY_INTERVAL,
                 expiresAt=now + MAP_RECOVERY_SECONDS,
                 openingId=(payload or {}).get("_diagnosticOpeningId"),
-                inputSequence=(payload or {}).get("inputSequence"))
+                inputSequence=(payload or {}).get("inputSequence"),
+                fallbackProbe=fallback_probe if fallback_probe is not None else {})
             row = self._map_recovery
         self._notify("map-recovery-pending", reason="map-preparation-unconfirmed",
             recoveryId=row["id"],
@@ -5662,7 +5828,7 @@ class LiveRuntime:
         self._new_diagnostic_attempt(payload)
         payload["_diagnosticOpeningId"] = row.get("openingId")
         payload["inputSequence"] = row.get("inputSequence")
-        host = _PreparationHost(self, engine, obsolete, payload)
+        host = _PreparationHost(self, engine, obsolete, payload, row.get("fallbackProbe"))
         host.diagnostics.emit("begin", "map-open-recovery", recoveryId=row["id"])
         try:
             # Exactly one fresh probe; no second preparation loop or new input
@@ -5965,10 +6131,20 @@ class LiveRuntime:
                 expected_epoch = self._epoch
             if expected_epoch != self._epoch or self._cancelled(cancelled):
                 return self._receipt(action, payload, success=False, reason="cancelled-or-stale", stale=True)
-            observed_floor = self._s1_floor_observer_available()
-        if observed_floor:
-            return self._capture_s1_observed_floor(action, payload, cancelled, expected_epoch=expected_epoch)
-        return self._capture_operator_alignment(action, payload, cancelled, expected_epoch=expected_epoch)
+            engine = self._engine
+        # The manual floor observer checks its contract on every cancellation
+        # probe. Share the automatic path's read proof for this request only.
+        # _solve_observation still verifies consumed resources before display.
+        make_scope = getattr(engine, "qt_resource_read_scope", None)
+        scope = make_scope(cancelled=cancelled) if callable(make_scope) else nullcontext()
+        with self._work, scope:
+            with self._lock:
+                if expected_epoch != self._epoch or self._engine is not engine or self._cancelled(cancelled):
+                    return self._receipt(action, payload, success=False, reason="cancelled-or-stale", stale=True)
+                observed_floor = self._s1_floor_observer_available(engine)
+            if observed_floor:
+                return self._capture_s1_observed_floor(action, payload, cancelled, expected_epoch=expected_epoch)
+            return self._capture_operator_alignment(action, payload, cancelled, expected_epoch=expected_epoch)
 
     def _capture_s1_observed_floor(self, action, payload, cancelled, *, expected_epoch=None):
         """Manual identity plus a fresh, independent floor observation.
@@ -6042,7 +6218,7 @@ class LiveRuntime:
                             self._observed_floor = self._floor = ""
                             self._s1_floor_source = "unknown"
                             self._floor_required = True
-                            if not self._arm_map_open_recovery(cancelled, epoch, payload):
+                            if not self._arm_map_open_recovery(cancelled, epoch, payload, preparation.fallback_probe):
                                 return self._receipt(action, payload, success=False, reason="cancelled-or-stale", stale=True)
                             if payload.get("bindingResume") is True and preparation.last_capture is not None:
                                 captured, capture_generation = preparation.last_capture
@@ -6298,7 +6474,7 @@ class LiveRuntime:
                         attempt_id=payload.get("_diagnosticAttemptId"), current=lambda: not obsolete(),
                         diagnostic=dict(self._failure_diagnostic(payload), preparationObservation=diagnostic))
                     preparation.diagnostics.finish("map-open-preparation-deadline")
-                    if not self._arm_map_open_recovery(cancelled, epoch, payload):
+                    if not self._arm_map_open_recovery(cancelled, epoch, payload, preparation.fallback_probe):
                         return self._receipt(action, payload, success=False, reason="cancelled-or-stale", stale=True)
                     if payload.get("bindingResume") is True and preparation.last_capture is not None:
                         captured, capture_generation = preparation.last_capture

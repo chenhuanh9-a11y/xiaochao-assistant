@@ -456,6 +456,8 @@ xscrollcommand y yellowRatio yscrollcommand zeroExplorationDisplayAllowed zeroGe
 """.split())
 
 CODES = frozenset("""
+client-dc-stale-suspected client-dc-stale-fallback-trial client-dc-stale-fallback-confirmed
+game-client-dc-repeated-non-map-frame game-client-dc-stale-safe-fallback-unavailable
 -1 -2 -3 -4 105001 105002 105003 105004 105005 105006 105007 105008 105009 105010 105011 105012 105013 105014 105015 106001 106002 106003 106004 106005 106007 106008 106009 106010 106011 106012 106013
 106014 106015 106016 106017 106018 106019 106020 106021 106022 106023 106024 106025 107001 107002 107003 107004 107005 107006 107007 107008
 107009 107010 107011 107012 107013 107014 107015 107016 107017 107018 107019 107020 B1 B2 B3 B4 Darwin F1 F2 Linux ResourceMigrationError Windows __call__ __enter__
@@ -1175,7 +1177,7 @@ runtime-snapshot-failed runtime-stage-completed runtime-successes runtime-transi
 s0 s0-controls-bank-identity-v1 s0-hershey-static-v1 s0-signed-controls-ui-geometry s0-template-resource-invalid s0:difficult s0:nightmare s1 s1-candidate-reselection
 s1-common-entrance-coordinate-index-v1 s1-floor-column-ambiguous s1-floor-column-unverified s1-floor-context-unsupported s1-floor-empty-roi s1-floor-frame-size s1-floor-frame-type
 s1-floor-independent-ui-unverified s1-floor-localization-budget s1-floor-localization-ui-unverified s1-floor-map-not-open s1-floor-observed s1-floor-only-manual-map-use
-s1-floor-signed-labels-incomplete s1-floor-stale-frame s1-map-ui-shape-group s1-no-current-material s1-pose-not-verified s1-round-evidence s1-scan-no-material s1-scan-plan s1-scan-result
+stale-manual-catalog s1-fourth-needs-upper-floor s1-floor-signed-labels-incomplete s1-floor-stale-frame s1-map-ui-shape-group s1-no-current-material s1-pose-not-verified s1-round-evidence s1-scan-no-material s1-scan-plan s1-scan-result
 s1-signed-pixel-column s1:difficult s1:nightmare safe-area-floor-triplet-not-localized safe-viewport safety same-coordinate-positive-contradictions-only same-floor-door-current-frame-translation
 same-floor-local-edge-current-frame same-floor-local-edge-v2 same-floor-reopen same-floor-reopen-linear-change same-floor-reopen-must-be-translation-only same-floor-reopen-relaxed-3s
 same-floor-reopen-residual same-floor-reopen-v2 same-floor-reopen-verified-refresh same-floor-window-cache-current-frame-verified same-frame-failure same-group-member-current-frame-margin

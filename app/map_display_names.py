@@ -1,4 +1,4 @@
-"""Canonical numeric display names for S0 maps while preserving internal map IDs.
+"""Canonical display labels while preserving every internal map ID.
 
 Internal map IDs (e.g. ``nightmare-01``, ``33956dfb-...``, ``nightmare-layout-104026``,
 ``difficult-01``) are referenced by structure packages, author packs, custom galleries,
@@ -45,12 +45,22 @@ def format_map_display_name(
 
     - For ``season == 's0'`` with a recognized S0 map ID, returns a clean numeric label
       such as ``01号图`` .. ``26号图`` (or ``<num>号图`` for large layout IDs).
-    - For S1/S2+ or synthetic test fixture IDs, preserves ``fallback_name`` (or ``map_id``).
+    - S1 shows the registered route number beside its original game ID.
+      The two numbers can differ. Do not re-number sparse catalogs or aliases.
     """
-    del mode  # reserved for future mode-specific formatting if needed
     mid = str(map_id or "").strip()
     fallback = str(fallback_name or "").strip()
-    if str(season or "").strip().lower() == "s0":
+    sid = str(season or "").strip().lower()
+    if sid == "s1":
+        from s1_fourth_registration import SEASON_MAPS
+        kind, label = SEASON_MAPS.get(mid, ("", ""))
+        if kind and mode in ("", kind, "difficult" if kind == "hard" else kind):
+            generic = ("", mid, label, "地图" + mid[-3:], label.split()[0] + " " + mid)
+            if fallback in generic:
+                return f"{label} · {mid}"
+    if sid == "s0":
+        if mid == "nightmare-layout-104028":
+            return "圣诞树 · 104028"
         num = s0_numeric_index(mid)
         if num is not None:
             return f"{num:02d}号图" if num < 100 else f"{num}号图"

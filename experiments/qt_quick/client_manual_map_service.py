@@ -20,6 +20,7 @@ from client_paths import APP_ROOT
 if str(APP_ROOT) not in sys.path:
     sys.path.insert(0, str(APP_ROOT))
 
+from map_display_names import format_map_display_name
 from client_manual_map import (MODE_TITLES, OPTION_KEYS, PICKER_KEY_NAMES, PickerState,
                                normalize_selection_mode, option_title, picker_groups)
 
@@ -75,12 +76,13 @@ class ManualMapPickerService(QObject):
     changed = Signal()
 
     def __init__(self, *, settings, windows, input_backend, session, catalog_provider, commit,
-                 geometry_provider=None, parent=None):
+                 geometry_provider=None, catalog_current=None, parent=None):
         super().__init__(parent)
         self.settings, self.windows = settings, windows
         self.input, self.session = input_backend, session
         self._catalog_provider, self._commit = catalog_provider, commit
         self._geometry_provider = geometry_provider
+        self._catalog_current = catalog_current
         self._pool = QThreadPool(self)
         self._pool.setMaxThreadCount(1)
         self._job = None
@@ -94,6 +96,7 @@ class ManualMapPickerService(QObject):
         self._catalog_identity = None
         self._catalog_mode = ""
         self._catalog_stale = False
+        self._stale_retry = False
         self._opened_selection_mode = "auto"
         initial = session.snapshot if session is not None else {}
         self._last_round_work = bool(initial.get("roundActive") or initial.get("roundPreparing"))
@@ -122,6 +125,11 @@ class ManualMapPickerService(QObject):
     def _session_context(self):
         state = self.session.snapshot if self.session is not None else {}
         return (state.get("season", "s0"), self._applied_mode(), state.get("profileId"), state.get("roundId"))
+
+    def _is_current(self, identity):
+        if self._catalog_current is None:
+            return identity is not None
+        return isinstance(identity, dict) and self._catalog_current(identity.get("catalogToken"))
 
     def _title(self):
         mode = self._catalog_mode or self._applied_mode()
@@ -164,9 +172,14 @@ class ManualMapPickerService(QObject):
                                         count=len(items)))
             else:
                 group = state.groups[state.group][0]
+                season, mode, *_ = self._catalog_session_context
                 for index, item in enumerate(state.options()):
+                    title = option_title(item, group)
+                    label = format_map_display_name(item.id, title, season=season, mode=mode)
+                    if season == "s0" and title not in ("", item.id, label) and title not in label:
+                        label = f"{label} · {title}"
                     options.append(dict(kind="map", key=OPTION_KEYS[index],
-                                        label=option_title(item, group), mapId=item.id,
+                                        label=label, mapId=item.id,
                                         thumbnailUrl=_thumbnail_url(item)))
         self._options = options
         self.changed.emit()
@@ -238,7 +251,12 @@ class ManualMapPickerService(QObject):
         if (self._closed or self._catalog_provider is None
                 or state.get("resourceLocked") or state.get("closed")):
             return False
-        self._opened_session_context = self._session_context()
+        context = self._session_context()
+        if (self._visible and self._opened_session_context == context and not self._catalog_stale
+                and (self._busy or (self._state is not None and self._is_current(self._catalog_identity)))):
+            return True  # A repeated open keeps the existing page and worker.
+        self._stale_retry = source == "retry-stale"
+        self._opened_session_context = context
         self._catalog_session_context = None
         self._opened_selection_mode = normalize_selection_mode(
             self.settings.values.get("mapSelectionMode"))
@@ -250,9 +268,11 @@ class ManualMapPickerService(QObject):
         self._catalog_identity = None
         self._catalog_mode = ""
         self._catalog_stale = False
+        generation = self._generation
         self._set_visible(True)
         self._present()
-        self._start_catalog(self._generation)
+        if generation == self._generation and self._visible and self._busy:
+            self._start_catalog(generation)
         return True
 
     def _start_catalog(self, generation):
@@ -263,9 +283,9 @@ class ManualMapPickerService(QObject):
 
     @Slot(int, object, object)
     def _catalog_finished(self, generation, result, error):
-        self._job = None
-        if self._closed or generation != self._generation or not self._visible:
+        if self._closed or generation != self._generation or not self._visible or not self._busy:
             return
+        self._job = None
         if error:
             self._busy = False
             self._message = f"地图资源读取失败：{error}"
@@ -285,18 +305,22 @@ class ManualMapPickerService(QObject):
             QTimer.singleShot(0, self._place)
             return
         mode = str(result.get("mode") or self._applied_mode())
-        if (result.get("season", "s0") != self._session_context()[0]
-                or mode != self._applied_mode()
-                or self._opened_session_context != self._session_context()):
+        context = self._session_context()
+        if (self._opened_session_context != context or result.get("season", "s0") != context[0]
+                or mode != context[1] or result.get("profileId", context[2]) != context[2]
+                or result.get("roundId", context[3]) != context[3]
+                or not self._is_current(result.get("identity"))):
             # A mode switch landed while this job ran; do not show the old
             # map pack. Retry with a bound delay rather than spinning while
             # the runtime context is still being applied.
             self._busy = False
             self._catalog_stale = True
-            self._message = "正在切换模式，稍后重新读取地图资源…"
+            self._message = ("地图列表已变化，请重新打开选图" if self._stale_retry else
+                             "正在切换模式，稍后重新读取地图资源…")
             self._present()
             QTimer.singleShot(0, self._place)
-            QTimer.singleShot(200, self._retry_stale_catalog)
+            if not self._stale_retry:
+                QTimer.singleShot(200, lambda: self._retry_stale_catalog(generation))
             return
         entries = [MapEntry(str(row.get("id", "")), str(row.get("name", "")),
                             str(row.get("direction", "") or ""),
@@ -313,15 +337,16 @@ class ManualMapPickerService(QObject):
         self._present()
         QTimer.singleShot(0, self._place)  # QML settles the option grid height first.
 
-    def _retry_stale_catalog(self):
-        if self._closed or not self._visible or self._busy or not self._catalog_stale:
+    def _retry_stale_catalog(self, generation):
+        if (self._closed or not self._visible or self._busy or not self._catalog_stale
+                or generation != self._generation):
             return
-        self._catalog_stale = False
-        self.open("mode-changed")
+        self.open("retry-stale")
 
     @Slot()
     def close(self):
         self._generation += 1
+        self._job = None
         self._busy = False
         self._state = None
         self._options = []
@@ -373,15 +398,21 @@ class ManualMapPickerService(QObject):
         if state.get("resourceLocked") or state.get("closed"):
             self.close()
             return False
-        if (identity is None or mode != self._applied_mode()
+        if (not self._is_current(identity) or mode != self._applied_mode()
                 or self._catalog_session_context != self._session_context()):
             self._message = "地图列表已变化，请重新选择"
             self.open("stale-catalog")
             return False
         map_id = str(value.id)
-        accepted = bool(self._commit(map_id)) if callable(self._commit) else False
+        args = (map_id, identity["catalogToken"]) if self._catalog_current is not None else (map_id,)
+        generation = self._generation
+        accepted = bool(self._commit(*args)) if callable(self._commit) else False
+        if generation != self._generation:
+            return accepted
         if accepted:
             self.close()
+        elif not self._is_current(identity):
+            self.open("stale-catalog")
         else:
             # Keep the current page so a busy command can be retried without
             # reopening the picker and losing the group choice.
@@ -407,8 +438,7 @@ class ManualMapPickerService(QObject):
         self._last_round_work = round_work
         if (self._visible
                 and (self._opened_session_context != self._session_context()
-                     or (not self._busy and (self._catalog_stale
-                         or (self._catalog_mode and self._catalog_mode != self._applied_mode()))))):
+                     or (not self._busy and self._catalog_mode and self._catalog_mode != self._applied_mode()))):
             self._catalog_stale = False
             self.open("mode-changed")
 

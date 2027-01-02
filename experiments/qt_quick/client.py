@@ -151,7 +151,8 @@ class QtClient:
         from client_capture_exclusion import QtCaptureExclusion
         self.capture_exclusion = QtCaptureExclusion(parent=app,
             is_closing=lambda: self._closed or bool(getattr(getattr(self, "coordinator", None), "closing", False)))
-        self.capture = ClientCaptureProvider(full_capture=self.capture_exclusion.full_capture)
+        self.capture = ClientCaptureProvider(full_capture=self.capture_exclusion.full_capture,
+            stale_capture=self.capture_exclusion.capture_after_freeze)
         self.input = NativeShortcutBackend()
         self.providers = build_imported_engine_factories(self.resource_resolver, self.paths)
         self.providers.set_custom_display(self.custom_display.layer, base_provider=self.custom_display.base_layer)
@@ -225,7 +226,7 @@ class QtClient:
         self.manual_map_picker = ManualMapPickerService(
             settings=self.settings, windows=self.windows, input_backend=self.input,
             session=self.session, catalog_provider=self.runtime.manual_map_catalog,
-            commit=self.coordinator.confirmManualMap,
+            commit=self.coordinator.confirmManualMap, catalog_current=self.runtime.manual_catalog_current,
             geometry_provider=self.coordinator.manualMapPickerGeometry, parent=self.coordinator)
         self.coordinator._manual_map_picker = self.manual_map_picker
         self.reference_preview = ReferencePreviewProvider(self.providers, parent=self.coordinator,

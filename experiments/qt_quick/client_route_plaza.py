@@ -17,7 +17,7 @@ from route_scopes import SCOPES, structure_package_import_hint
 
 class PlazaRows(ResourceRows):
     fields = ("key", "title", "description", "author", "scopeLabel", "mapCount", "downloadCount", "updatedDate",
-              "installed", "updateAvailable", "thumbnailUrl", "coverUrl")
+              "installed", "updateAvailable", "localNewer", "thumbnailUrl", "coverUrl")
 
 
 class SubmissionRows(ResourceRows):
@@ -432,10 +432,11 @@ class RoutePlazaService(QObject):
         rows = []
         for route in self._public_routes():
             local = installed.get((route.scope.id, route.work_id), {})
+            delta = route.work_revision_delta(local)
             rows.append(dict(key=route.key, title=route.title, description=route.description, author=route.author,
                 scopeLabel=route.scope.label, mapCount=route.map_count, downloadCount=route.download_count,
                 updatedDate=route.updated_date, installed=local.get("versionId") == route.version_id,
-                updateAvailable=bool(local) and route.revision > local.get("revision", 0),
+                updateAvailable=delta > 0, localNewer=delta < 0,
                 thumbnailUrl=thumbnails.get((route.key, "local"), ""), coverUrl=thumbnails.get((route.key, "cover"), "")))
         self.model.reconcile(rows)
 
@@ -693,22 +694,24 @@ class RoutePlazaService(QObject):
         self.changed.emit()
 
     @Slot(str, str, str)
-    def submitGallery(self, gallery_id, title, description):
+    @Slot(str, str, str, int)
+    def submitGallery(self, gallery_id, title, description, generation=None):
         if not self._editor_open or self._busy or self._closing or self._closed:
             return
         if not self.account.username:
             self.openAccount()
-            self._pending_action = ("submit", self._editor_generation, gallery_id, title, description)
+            self._pending_action = ("submit", self._editor_generation, gallery_id, title, description, generation)
             return
         try:
             if self._submission is None:
                 route_submission.metadata(title, description)
-                self._submission_context = self.galleries.submissionSnapshot(gallery_id)
+                self._submission_context = self.galleries.submissionSnapshot(gallery_id, generation)
                 self._submission_owner = self.account.identity_context
                 self._editor_title, self._editor_description = title, description
                 self._submission = route_submission.Submission(gallery_id, None, title, description,
                                                               version=self._editor_version or None, scope_id=self._scope_id)
             elif (self._submission_owner != self.account.identity_context
+                  or gallery_id != self._submission.gallery_id
                   or not self.galleries.submissionContextCurrent(self._submission_context)):
                 raise ValueError("账号、图库或资源已变化，请关闭投稿窗口后重新选择；已有草稿请到「我的投稿」确认")
         except (ValueError, AccountError) as error:
@@ -732,11 +735,17 @@ class RoutePlazaService(QObject):
             if attempt.maps is None:
                 library, _resource_generation, gallery = context
                 try:
-                    attempt.maps = route_submission.prepare_maps(library, gallery, cancelled=cancelled)
+                    prepared = route_submission.prepare_maps(library, gallery, cancelled=cancelled)
                 except route_plaza.RouteError as failure:
                     raise AccountError(str(failure)) from None
                 except (ValueError, KeyError, OSError, TypeError):
                     raise AccountError("投稿导航资源格式或校验不正确，请更新自定义地图资源") from None
+                # A gallery can change on disk while its saved layers are being
+                # planned. Freeze one complete, still-current package for retries.
+                route_submission.check_cancelled(cancelled)
+                if not self.galleries.submissionDiskCurrent(context):
+                    raise AccountError("图库文件已被其他操作修改，请刷新图库后重新选择投稿")
+                attempt.maps = prepared
             return attempt.run(self.account, cancelled=cancelled, progress=progress)
         self._run("submit", work)
         self._note("正在准备投稿…")
@@ -782,6 +791,9 @@ class RoutePlazaService(QObject):
             self._note(str(error) if isinstance(error, AccountError) else "登录已变化，请重新登录后刷新「我的投稿」。", True)
             return
         if error:
+            if operation == "submit" and self._submission and self._submission.maps is None:
+                # Local preparation failed before any draft was sent. Keep the form editable.
+                self._submission = self._submission_context = self._submission_owner = None
             message = str(error)
             if isinstance(error, AccountError) and error.status == 409:
                 message = "投稿状态已变化，请刷新「我的投稿」后重试。" + message
@@ -862,6 +874,10 @@ class RoutePlazaService(QObject):
 
     def _download_in_scope(self, route):
         if not self._check_structure(route):
+            return
+        local = self.galleries.plazaSources().get((route.scope.id, route.work_id), {})
+        if route.work_revision_delta(local) < 0:
+            self._note("本地路线版本较新，已保留本地路线。请刷新广场。", True)
             return
         context = self.galleries.plazaInstallContext()
         if context is None:

@@ -16,6 +16,7 @@ structure itself.
 """
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass
 import hashlib
 import heapq
@@ -84,7 +85,7 @@ PICK_RADIUS = 45  # Native pixels: within one road tile (60 px) of a point.
 PROFILE_PREFIX = "custom:"
 DEFAULT_GALLERY_ID = "default"
 LEGACY_SCHEMA = "xingtu-custom-routes-v1"
-PLAZA_SOURCE_KEYS = ("workId", "versionId", "revision", "author", "title")
+PLAZA_SOURCE_KEYS = ("workId", "versionId", "revision", "workRevision", "author", "title")
 
 USER_ROOT = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[1]
 DEFAULT_LIBRARY_ROOT = Path(os.environ.get("XINGTU_CUSTOM_MAPS_ROOT", "") or USER_ROOT / "assets" / "custom-maps")
@@ -93,6 +94,30 @@ DEFAULT_GALLERY_FILE = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().pa
 
 class RouteError(ValueError):
     pass
+
+
+def _plaza_revision(source, key):
+    value = source.get(key)
+    return value if type(value) is int and value > 0 else 0
+
+
+def _check_plaza_replacement(previous, incoming):
+    """Compare publications, not the independently numbered mode packages.
+
+    Old stores only remember the package. Until the first verified publication
+    is saved, use its package counter to guard against obvious rollback.
+    """
+    old = _plaza_revision(previous, "workRevision")
+    new = _plaza_revision(incoming, "workRevision")
+    same = previous["versionId"] == incoming["versionId"]
+    if old and new and new > old and not same:
+        return  # The author may deliberately reuse an older mode package.
+    if old and (new != old or not same):
+        raise RouteError("广场版本较旧或无法确认版本，已保留本地路线。请刷新广场。")
+    package = _plaza_revision(previous, "revision")
+    replacement = _plaza_revision(incoming, "revision")
+    if replacement < package or (same and package and replacement != package):
+        raise RouteError("路线包较旧或与已下载的版本不一致，已保留本地路线。请刷新广场。")
 
 
 def _sha256(path: Path) -> str:
@@ -671,6 +696,79 @@ def recolor_base_image(
     return Image.alpha_composite(combined, Image.fromarray(outer_stroke, "RGBA"))
 
 
+def shared_color_runs(lines):
+    """Find exact retraces within one floor, without changing the planned route.
+
+    Use the first visit's direction, so both legs keep their own side even on
+    the return trip. A crossing, a shared room or nearby roads are insufficient.
+    Each vertex carries a unit normal. Scale it at paint time, after zoom.
+    """
+    if len(lines) < 2 or len({color.upper() for _, color, _ in lines}) == 1:
+        return []
+    first, shared = {}, {}
+    for i, (points, color, width) in enumerate(lines):
+        color = color.upper()
+        for j in range(1, len(points)):
+            a, b = tuple(points[j - 1]), tuple(points[j])
+            if a == b:
+                continue
+            edge = (a, b) if a < b else (b, a)
+            if edge not in first:
+                first[edge] = i, j, width
+                continue
+            row, pos, scale = first[edge]
+            origin = row, pos
+            prior = lines[row][1].upper()
+            if prior == color and origin not in shared:
+                first[edge] = row, pos, min(width, scale)
+                continue
+            colors = shared.setdefault(origin, {prior: scale})
+            colors[color] = min(width, colors.get(color, width))
+
+    runs = []
+    previous = None
+    for (i, j), colors in sorted(shared.items()):
+        signature = (tuple(colors), min(colors.values()))
+        points = lines[i][0]
+        a, b = points[j - 1], points[j]
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        size = math.hypot(dx, dy)
+        nx, ny = -dy / size, dx / size
+        continuing = previous == (i, j - 1, signature)
+        if continuing:
+            vertices = runs[-1]["vertices"]
+            # Use the bisector at turns. Keep every strip inside the stroke.
+            _, _, px, py = vertices[-1]
+            length = math.hypot(px + nx, py + ny)
+            if length > 1e-6:
+                vertices[-1][2:] = [(px + nx) / length, (py + ny) / length]
+            else:
+                continuing = False
+        if not continuing:
+            vertices = [[a[0], a[1], nx, ny]]
+            runs.append(dict(colors=list(colors), scale=signature[1], vertices=vertices))
+        vertices.append([b[0], b[1], nx, ny])
+        previous = i, j, signature
+    return runs
+
+
+def _paint_shared_colors(draw, lines, width):
+    for run in shared_color_runs(lines):
+        vertices = run["vertices"]
+        colors = run["colors"]
+        span = width * run["scale"]
+
+        def side(i):
+            offset = span * (i / len(colors) - .5)
+            return [(x + nx * offset, y + ny * offset) for x, y, nx, ny in vertices]
+
+        previous = side(0)
+        for index, color in enumerate(colors, 1):
+            following = side(index)
+            draw.polygon(previous + following[::-1], fill=(*_rgb(color), 255))
+            previous = following
+
+
 def draw_route(draw: ImageDraw.ImageDraw, transform, lines, markers, *, width: float, pill: float,
                marker_offset=0, marker_bounds=None, width_scales=None, highlights=()):
     """Draw room contour highlights, route lines, and numbered markers."""
@@ -697,6 +795,7 @@ def draw_route(draw: ImageDraw.ImageDraw, transform, lines, markers, *, width: f
             r = stroke / 2
             for x, y in (pts[0], pts[-1]):
                 draw.ellipse((x - r, y - r, x + r, y + r), fill=fill)
+    _paint_shared_colors(draw, drawn, width)
     font = _font(max(10, round(pill * 1.35)))
     for x, y, label in markers:
         cx, cy = transform((x, y))
@@ -758,7 +857,7 @@ def render_game_layer(library: CustomMapLibrary, map_id, floor, points, *, point
 
 
 # Galleries --------------------------------------------------------------------
-def _clean_points(raw, *, floors=FLOORS, max_points=MAX_POINTS) -> list[dict]:
+def _clean_points(raw, *, floors=FLOORS, max_points=MAX_POINTS, has_ink=False) -> list[dict]:
     points = []
     for point in raw if isinstance(raw, list) else ():
         if not isinstance(point, dict) or point.get("floor") not in floors:
@@ -779,18 +878,42 @@ def _clean_points(raw, *, floors=FLOORS, max_points=MAX_POINTS) -> list[dict]:
         if _valid_color(point.get("highlight")):
             clean["highlight"] = point["highlight"].upper()
         points.append(clean)
+    # Do not publish only the surviving part of a saved multi-layer route.
+    # Older upper-only galleries keep their existing tolerant reader.
+    if isinstance(raw, list) and (len(points) != len(raw) or len(raw) > max_points):
+        if has_ink or any(isinstance(p, dict) and str(p.get("floor")).lower() in ("-4", "b4") for p in raw):
+            raise RouteError("含 B4 的路线目标无效或过多，请检查图库")
+    elif has_ink and raw is not None and not isinstance(raw, list):
+        raise RouteError("含 B4 的路线目标格式无效，请检查图库")
     return points[:max_points]
 
 
+GALLERY_MAX_BYTES = 4 * 1024 * 1024
+
+
+def encode_gallery(payload):
+    """Use the same size limit for on-disk saves, local exports and re-imports."""
+    data = json.dumps(payload, ensure_ascii=False, indent=1).encode("utf-8")
+    if len(data) > GALLERY_MAX_BYTES:
+        data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if len(data) > GALLERY_MAX_BYTES:
+            raise RouteError("图库 JSON 超过 4 MiB，请减少路线或拆分图库")
+    return data
+
+
 def _clean_gallery(raw, *, scope=None) -> dict | None:
+    from fourth_floor_routes import attachment, validate
     if not isinstance(raw, dict) or not isinstance(raw.get("id"), str) or not raw["id"]:
         return None
     maps = {}
     for map_id, route in (raw.get("maps") or {}).items() if isinstance(raw.get("maps"), dict) else ():
-        points = _clean_points(route.get("points") if isinstance(route, dict) else None,
+        ink = attachment(route) if isinstance(route, dict) else {}
+        points = _clean_points(route.get("points") if isinstance(route, dict) else None, has_ink=bool(ink),
                                **(dict(floors=scope.floors, max_points=512 if scope.id == "classic-hard" else 128) if scope else {}))
-        if points:
-            maps[str(map_id)] = dict(points=points)
+        if ink:
+            validate(scope, str(map_id), ink)
+        if points or ink:
+            maps[str(map_id)] = dict(points=points, **deepcopy(ink))
     gallery = dict(id=raw["id"], name=str(raw.get("name") or "未命名图库")[:24], maps=maps)
     if raw.get("theme") in BASE_THEME_MAP and raw.get("theme") != DEFAULT_THEME:
         gallery["theme"] = raw["theme"]
@@ -845,6 +968,10 @@ class GalleryStore:
                           if isinstance(value, str) and len(value) == 64]
                 galleries = [gallery for gallery in map(self._clean_gallery, raw.get("galleries") or ())
                              if gallery and gallery["id"] != DEFAULT_GALLERY_ID]
+            except RouteError as error:
+                # Never rewrite or move a gallery with an unreadable drawing.
+                self._write_blocked = True
+                self.load_error = f"{error}，原图库已保留，本次不会保存修改。"
             except (TypeError, AttributeError):
                 self._set_aside("图库文件内容无效")
             else:
@@ -951,13 +1078,14 @@ class GalleryStore:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             temporary = self.path.with_suffix(".tmp")
-            with open(temporary, "w", encoding="utf-8") as handle:
-                handle.write(json.dumps(payload, ensure_ascii=False, indent=1))
+            data = encode_gallery(payload)
+            with open(temporary, "wb") as handle:
+                handle.write(data)
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(temporary, self.path)
             return True
-        except OSError:
+        except (OSError, RouteError):
             return False
 
     def _save_error(self) -> OSError:
@@ -999,6 +1127,8 @@ class GalleryStore:
             before = list(self._galleries)
             earlier = next((g for g in before if g.get("source", {}).get("workId") == source["workId"]), None)
             if earlier is not None:
+                # A newer version may have been committed while the download ran.
+                _check_plaza_replacement(earlier["source"], gallery["source"])
                 gallery["id"] = earlier["id"]
                 self._galleries[self._galleries.index(earlier)] = gallery
             else:
@@ -1041,6 +1171,12 @@ class GalleryStore:
             gallery = self._find(gallery_id)
             route = (gallery or {}).get("maps", {}).get(str(map_id))
             return [dict(point) for point in route["points"]] if route else []
+
+    def fourth_drawing(self, gallery_id, map_id):
+        from fourth_floor_routes import attachment
+        with self._lock:
+            gallery = self._find(gallery_id) or {}
+            return deepcopy(attachment(gallery.get("maps", {}).get(str(map_id), {})))
 
     def drawn_maps(self, gallery_id) -> set[str]:
         with self._lock:
@@ -1088,19 +1224,31 @@ class GalleryStore:
             self.revision += 1
             return True
 
-    def set_route(self, gallery_id, map_id, points) -> bool:
+    def set_route(self, gallery_id, map_id, points, *, ink=None) -> bool:
         with self._lock:
             gallery = self._find(gallery_id)
             if gallery is None or self.readonly(gallery_id):
                 return False
-            points = _clean_points(points, **(dict(floors=self.scope.floors,
+            from fourth_floor_routes import attachment, validate
+            mid = str(map_id)
+            old = gallery["maps"].get(mid)
+            data = attachment(old or {}) if ink is None else attachment(ink)
+            points = _clean_points(points, has_ink=bool(data), **(dict(floors=self.scope.floors,
                 max_points=512 if self.scope.id == "classic-hard" else 128) if self.scope else {}))
-            if points:
-                gallery["maps"][str(map_id)] = dict(points=points)
+            if data:
+                validate(self.scope, mid, data)
+            if points or data:
+                gallery["maps"][mid] = dict(points=points, **deepcopy(data))
             else:
-                gallery["maps"].pop(str(map_id), None)
+                gallery["maps"].pop(mid, None)
+            if not self._save():
+                if old is None:
+                    gallery["maps"].pop(mid, None)
+                else:
+                    gallery["maps"][mid] = old
+                return False
             self.revision += 1
-            return self._save()
+            return True
 
     def export(self, gallery_id, *, include_source=False) -> dict:
         with self._lock:

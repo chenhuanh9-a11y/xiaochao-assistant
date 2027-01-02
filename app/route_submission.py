@@ -22,6 +22,7 @@ import numpy as np
 
 from account_service import AccountError, quoted
 from custom_maps import DEFAULT_COLOR
+from fourth_floor_routes import has_fourth
 from route_plaza import CONTENT_KIND, MANIFEST_NAME, MAX_MANIFEST_BYTES, _download_url_allowed
 
 from route_scopes import SCOPES
@@ -266,12 +267,15 @@ def _json(value):
 
 
 def prepare_maps(library, gallery, *, cancelled=lambda: False):
+    """Package the selected saved gallery, with the same layers as a local export."""
     if gallery.get("readonly") or gallery.get("source") or gallery.get("originWorkId") or gallery.get("id") == "default":
         raise AccountError("请选择自己的可编辑图库；下载作品及其副本仅供个人使用")
     if hasattr(library, "package_maps"):
         return library.package_maps(gallery, cancelled)
     maps, seen = [], set()
     for map_id, row in gallery.get("maps", {}).items():
+        if has_fourth(row):
+            raise AccountError("当前图库不支持这份 B4 路线，请检查结构包")
         if not row.get("points"):
             continue
         check_cancelled(cancelled)
@@ -410,6 +414,19 @@ class Submission:
         def api(method, path, body=None):
             check_cancelled(cancelled)
             return account.authorized(method, path, body)
+        check_cancelled(cancelled)
+        # Local file exchange also accepts PC-only x/y plans. Community
+        # catalogs require an Android template and lossless grid cells.
+        from android_planner_resource_lock import PLANNER_RESOURCES
+        if any(scope == self.scope_id for scope, _ in PLANNER_RESOURCES):
+            for entry in self.maps or ():
+                plan = entry["routePlan"]
+                if (plan.get("version") != 2 or plan.get("navigationVersion") != 1
+                        or not isinstance(plan.get("segments"), list)
+                        or not isinstance(plan.get("points"), list)
+                        or any(type(p.get("cell")) is not int for p in plan["points"])):
+                    name = entry.get("displayName") or entry.get("mapEntryId", "")
+                    raise AccountError(f"「{name}」含有无法对应安卓地图的路线，未投稿。请保留原图库，更新地图资源或在副本中重新选点")
         progress("正在读取投稿草稿")
         if self.draft is None:
             if self.creation_unknown:

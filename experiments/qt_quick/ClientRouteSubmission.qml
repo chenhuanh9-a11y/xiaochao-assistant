@@ -13,7 +13,7 @@ Dialog {
     parent: Overlay.overlay
     anchors.centerIn: parent
     width: Math.min(540, parent ? parent.width - 32 : 540)
-    height: Math.min(580, parent ? parent.height - 24 : 580)
+    height: Math.min(580 + (sharingNote.visible ? sharingNote.implicitHeight + 10 : 0), parent ? parent.height - 24 : 580)
     modal: true; focus: true
     closePolicy: Popup.CloseOnEscape
     title: state.editorVersion ? "更新修订" : "投稿路线"
@@ -29,7 +29,7 @@ Dialog {
                     root.choicesKey = key
                     root.choices = root.state.submissionChoices || []
                     var index = gallery.indexOfValue(previous)
-                    if (index >= 0) gallery.currentIndex = index
+                    if (index >= 0 || (previous && root.visible)) gallery.currentIndex = index
                 }
             }
             if (root.state.editorOpen && !root.visible) {
@@ -46,7 +46,7 @@ Dialog {
         clip: true; contentWidth: availableWidth
         ColumnLayout {
             width: parent.width; spacing: 10
-            Label { text: "选择当前场景与难度下的个人图库。审核通过后会在路线广场公开。"; color: "#526785"; Layout.fillWidth: true; wrapMode: Text.WordWrap }
+            Label { text: "所选个人图库中已保存的各层路线会一同提交审核。审核通过后会在路线广场公开。"; color: "#526785"; Layout.fillWidth: true; wrapMode: Text.WordWrap }
             Label { visible: !!root.scope; text: root.scope ? "投稿范围 · " + root.scope.name : ""; color: "#354f75"; Layout.fillWidth: true; wrapMode: Text.WordWrap }
             Label { text: "作品名称（2–48 字）"; color: "#142b4b" }
             TextField { id: titleInput; objectName: "submissionTitle"; Layout.fillWidth: true; selectByMouse: true; maximumLength: 48; enabled: !root.state.busy && !root.state.submissionLocked; Accessible.name: "投稿作品名称" }
@@ -66,7 +66,19 @@ Dialog {
                 enabled: !root.state.busy && !root.state.submissionLocked
                 Accessible.name: "选择要投稿的图库"
             }
-            Label { visible: gallery.count === 0; text: "还没有个人图库，请到自定义图库复制或新建并保存路线。"; color: "#526785"; Layout.fillWidth: true; wrapMode: Text.WordWrap }
+            Label {
+                id: sharingNote; objectName: "submissionSharingNote"
+                readonly property var choice: root.choices[gallery.currentIndex]
+                text: choice && choice.sharingNote ? choice.sharingNote : ""
+                visible: text.length > 0; color: "#854D0E"
+                Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+            }
+            Label {
+                objectName: "submissionEmptyHint"
+                visible: gallery.count === 0
+                text: "请新建图库并保存自绘路线。下载作品及其副本可在本机使用，不能投稿。"
+                color: "#526785"; Layout.fillWidth: true; wrapMode: Text.WordWrap
+            }
             ProgressBar {
                 objectName: "submissionProgress"; Layout.fillWidth: true
                 visible: root.state.operation === "submit"
@@ -81,8 +93,16 @@ Dialog {
                 AppButton { objectName: "submissionCancel"; visible: root.state.operation === "submit"; text: "停止投稿"; onClicked: routePlazaService.cancelSubmission() }
                 AppButton {
                     objectName: "submissionSubmit"; text: root.state.submissionLocked ? "重试本次投稿" : "打包并提交审核"
-                    primary: true; enabled: !root.state.busy && gallery.count > 0
-                    onClicked: routePlazaService.submitGallery(gallery.currentValue || "", titleInput.text, description.text)
+                    primary: true; enabled: !root.state.busy && !!gallery.currentValue
+                    property var pressedChoice: null
+                    onPressed: pressedChoice = root.choices[gallery.currentIndex]
+                    onCanceled: pressedChoice = null
+                    onClicked: {
+                        var selected = pressedChoice || root.choices[gallery.currentIndex]
+                        pressedChoice = null
+                        if (selected && selected.id === gallery.currentValue)
+                            routePlazaService.submitGallery(selected.id, titleInput.text, description.text, selected.generation)
+                    }
                 }
             }
         }

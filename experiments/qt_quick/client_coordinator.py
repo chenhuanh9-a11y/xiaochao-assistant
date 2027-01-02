@@ -982,7 +982,7 @@ class ClientCoordinator(QObject):
             self.settings.saveFields(["mapSelectionMode"])
 
     @Slot(str, result=bool)
-    def confirmManualMap(self, map_id):
+    def confirmManualMap(self, map_id, catalog_token=None):
         """Commit the picker choice through the existing confirm_route path."""
         if self._closing or self._closed or not map_id:
             return False
@@ -1001,11 +1001,14 @@ class ClientCoordinator(QObject):
             self.changed.emit()
             return False
         payload = {"mapId": str(map_id)}
+        if catalog_token is not None:
+            if not self.runtime.manual_catalog_current(catalog_token):
+                return False
+            payload["manualCatalogToken"] = catalog_token
         if (self._is_package_season(state) and state.get("manualAlignmentSession")
                 and state.get("automaticFloorObservationAvailable")):
             payload["inputObservationSequence"] = self._map_input_sequence
-        self.session.dispatchWithPayload("confirm_route", payload)
-        return True
+        return self.session.dispatchWithPayload("confirm_route", payload)
 
     def _notification_geometry(self):
         from client_screen_geometry import project_client_geometry, ScreenGeometryError

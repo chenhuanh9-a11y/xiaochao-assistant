@@ -7,6 +7,7 @@ import gzip
 import hashlib
 import json
 import pprint
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -18,9 +19,11 @@ from route_plaza_registration import CLASSIC_S0, LEGACY_S0
 PREFIX = 'mobile/app/src/main/assets/'
 RESOURCE_PREFIX = 'assets/route-planner/'
 
-def generate(android, commit, output, lock):
-    def read(relative):
-        return subprocess.check_output(['git', '-C', str(android), 'show', f'{commit}:{PREFIX}{relative}'])
+def generate(android, commit, output, lock, model_commit=None):
+    if any(not re.fullmatch("[0-9a-f]{40}", revision) for revision in (commit, model_commit or commit)):
+        raise ValueError("Pin both Android revisions by full Git object ID")
+    def read(relative, revision=commit):
+        return subprocess.check_output(['git', '-C', str(android), 'show', f'{revision}:{PREFIX}{relative}'])
     def digest(raw):
         return hashlib.sha256(raw).hexdigest()
     classic_rows = {row['mapId']: row for row in json.loads(read('pcport/readable-artwork.json'))['classic']
@@ -64,7 +67,9 @@ def generate(android, commit, output, lock):
             target.write_bytes(encoded)
             records[(scope,mid)] = (relative, digest(encoded), regs)
     lock.write_text('"""Generated immutable Android route graph resource lock."""\n'
-                    + f'SOURCE_COMMIT = {commit!r}\nMODEL_SHA256 = {digest(read("nightmare-route-model.js"))!r}\nDRAFT_SHA256 = {digest(read("nightmare-route-draft.js"))!r}\n'
+                    + f'SOURCE_COMMIT = {commit!r}\nGRAPH_MODEL_SHA256 = {digest(read("nightmare-route-model.js"))!r}\n'
+                    + f'MODEL_COMMIT = {model_commit or commit!r}\n'
+                    + f'MODEL_SHA256 = {digest(read("nightmare-route-model.js", model_commit or commit))!r}\nDRAFT_SHA256 = {digest(read("nightmare-route-draft.js"))!r}\n'
                     + 'PLANNER_RESOURCES = ' + pprint.pformat(records, width=120, sort_dicts=True) + '\n',
                     encoding='utf-8')
     print(f'{len(records)} graphs, {sum((output/v[0]).stat().st_size for v in records.values())} bytes')
@@ -73,5 +78,6 @@ if __name__ == '__main__':
     p = argparse.ArgumentParser()
     p.add_argument('android', type=Path); p.add_argument('commit'); p.add_argument('output', type=Path)
     p.add_argument('lock', type=Path)
+    p.add_argument('--model-commit', help='Reviewed JS model revision when retaining historical graphs')
     a = p.parse_args()
-    generate(a.android, a.commit, a.output, a.lock)
+    generate(a.android, a.commit, a.output, a.lock, a.model_commit)

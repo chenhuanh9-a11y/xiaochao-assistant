@@ -85,6 +85,31 @@ def _same_evidence(left, right):
     return type(left) is type(right) and left == right
 
 
+def fourth_floor_discovery(season, floor, map_ids):
+    """Only apply the registered S1 core-room rule to the matching catalog."""
+    if season != "s1" or floor != "-4":
+        return False
+    from s1_fourth_registration import SEASON_MAPS
+    return any(mid in SEASON_MAPS for mid in map_ids)
+
+
+def reviewable_ids(report, locked_map_id=""):
+    """Keep diagnostic fits. A shared core or incomplete B4 scan cannot pick a route."""
+    supported = report.get("supportedMapIds", [])
+    expected = report.get("expectedMapIds", ())
+    if not fourth_floor_discovery(report.get("season"), report.get("floor"), expected):
+        return supported
+    if locked_map_id:
+        # A round lock still requires this frame's own verified pose.
+        return [locked_map_id] if locked_map_id in supported else []
+    from s1_fourth_registration import FOURTH, SEASON_MAPS
+    if (report.get("status") != "complete" or report.get("scanComplete") is not True
+            or len(supported) != 1 or set(report.get("checkedMapIds", ())) != set(expected)):
+        return []
+    mid = supported[0]
+    return supported if mid in FOURTH or mid not in SEASON_MAPS else []
+
+
 class StructureCandidateScanner:
     """Exhaust the exact selected catalog, or explicitly report unscanned IDs.
 
@@ -216,9 +241,9 @@ class StructureCandidateScanner:
         return report(status)
 
     @staticmethod
-    def rank_rows(report, pack):
+    def rank_rows(report, pack, *, locked_map_id=""):
         rows = []
-        for mid in report["supportedMapIds"]:
+        for mid in reviewable_ids(report, locked_map_id):
             fit = report["poses"][mid]
             residual = fit["selectedRouteCurrentFrameResidual"]
             score = residual.get("withinThreePixels", 0)
@@ -238,6 +263,7 @@ class ObservationTicket:
     round_key: str
     generation: int
     floor: str
+    locked_map_id: str = ""
 
 
 class StructureEvidenceSession:
@@ -259,12 +285,13 @@ class StructureEvidenceSession:
         self._committed_generation = None
         self._session_id, self._ticket = uuid.uuid4().hex, None
 
-    def begin_observation(self, floor):
-        if self._ended or floor not in self.catalog.floors:
+    def begin_observation(self, floor, *, locked_map_id=""):
+        if (self._ended or floor not in self.catalog.floors
+                or (locked_map_id and locked_map_id not in self.catalog.map_ids)):
             raise ValueError("s1-structure-session-unavailable")
         self.generation += 1
         self._current, self._floor = None, floor
-        self._ticket = ObservationTicket(self._session_id, self.round_key, self.generation, floor)
+        self._ticket = ObservationTicket(self._session_id, self.round_key, self.generation, floor, locked_map_id)
         return self._ticket
 
     def commit(self, report, ticket):
@@ -336,9 +363,10 @@ class StructureEvidenceSession:
         # scheduling hints survive early close/cancellation without becoming
         # identity evidence, a confidence vote, or a reusable pose.
         key = (report["floor"], report["frameKey"])
-        if supported and status != "cancelled":
+        reviewable = reviewable_ids(report, ticket.locked_map_id)
+        if reviewable and status != "cancelled":
             previous_hints = self._priority_history.get(key, ())
-            combined = set(previous_hints) | set(supported)
+            combined = set(previous_hints) | set(reviewable)
             self._priority_history[key] = tuple(mid for mid in c.map_ids if mid in combined)
             self._priority_history.move_to_end(key)
             while len(self._priority_history) > self.max_observations:
@@ -354,7 +382,7 @@ class StructureEvidenceSession:
     def choose_candidate(self, map_id, ticket):
         current = self._current
         if (self._ended or ticket != self._ticket or current is None
-                or map_id not in current["supportedMapIds"]):
+                or map_id not in reviewable_ids(current, ticket.locked_map_id)):
             return dict(success=False, reason="s1-structure-candidate-not-current")
         # This is a reviewable candidate change, not an identity/group commit.
         return dict(success=True, mapId=map_id, floor=current["floor"],
@@ -394,7 +422,8 @@ class StructureEvidenceSession:
             priorityHintMapIds=list(self.priority_supported(self._floor)),
             priorityHintsOnly=True,
             supportCounts=counts, conflictingSupport=bool(observations and not common),
-            currentSupportedMapIds=list(self._current["supportedMapIds"]) if self._current else [],
+            currentSupportedMapIds=(list(reviewable_ids(self._current, self._ticket.locked_map_id))
+                                    if self._current and self._ticket else []),
             currentScanComplete=bool(self._current and self._current["scanComplete"]),
             currentStatus=self._current["status"] if self._current else "",
             candidateReuse=self._current.get("candidateReuse", "none") if self._current else "none",

@@ -4,7 +4,7 @@ import time
 from priority_admission import Candidate, Scope, load_rebuilt
 
 
-def candidate_order(engine, catalog, floor, snapshot, prior, policy, config, handles):
+def candidate_order(engine, catalog, floor, snapshot, prior, policy, config, handles, *, cancelled=None):
     started = time.monotonic()
     natural = tuple(catalog.map_ids)
     details = dict(policy=policy, admissionSeconds=0., usedPriority=False)
@@ -12,7 +12,8 @@ def candidate_order(engine, catalog, floor, snapshot, prior, policy, config, han
         shortlist = getattr(engine, 'qt_generic_structure_shortlist', None)
         if callable(shortlist) and len(natural) > 1 and snapshot is not None:
             try:
-                ordered = tuple(shortlist(snapshot.pixels, floor, natural))
+                options = dict(cancelled=cancelled) if cancelled is not None else {}
+                ordered = tuple(shortlist(snapshot.pixels, floor, natural, **options))
                 if len(ordered) == len(natural) and set(ordered) == set(natural):
                     return ordered, dict(details, usedPriority=True, reason='generic-geometry-fingerprint',
                         orderSeconds=time.monotonic()-started)

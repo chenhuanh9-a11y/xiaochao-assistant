@@ -36,6 +36,39 @@ class RouteScope:
         return "difficult" if self.mode == "hard" else "nightmare"
 
 
+# Reviewed removals from the S1 route catalog (Android SeasonRetiredRoutes).
+# Never treat an arbitrary missing template or a different difficulty as retired.
+_RETIRED_ROUTES = {
+    "season-s1-hard": frozenset(("106009", "106014", "106020")),
+    "season-s1-nightmare": frozenset(("107018",)),
+}
+
+
+def package_map_entry_id(scope, mid, plan):
+    """Use SeasonRouteStore.save's key only for an identified Android route.
+
+    The editor and on-disk gallery keep the structure map ID. Private structures,
+    legacy nightmares and unrecognised templates retain their existing keys.
+    """
+    source = plan.get("sourceMapId")
+    if (plan.get("version") != 2 or not isinstance(source, str) or not source
+            or (plan.get("scenario"), plan.get("difficulty")) != (scope.scenario, scope.mode)):
+        return mid
+    template = plan.get("templateId")
+    if scope.id == "classic-hard" and template == f"classic-hard-{source}" and mid in (source, f"difficult-{source}"):
+        return f"classic-{source}"
+    if scope.id == f"season-s1-{scope.mode}" and template == f"season-s1-{source}" and mid == source:
+        return f"s1-map-{source}"
+    return mid
+
+
+def retired_route(scope, mid, plan):
+    return (mid in _RETIRED_ROUTES.get(scope.id, ())
+            and plan.get("templateId") == f"season-s1-{mid}" and plan.get("sourceMapId") == mid
+            and (plan.get("scenario", scope.scenario), plan.get("difficulty", scope.mode))
+            == (scope.scenario, scope.mode))
+
+
 _LOCK = threading.RLock()
 
 SCOPES = {

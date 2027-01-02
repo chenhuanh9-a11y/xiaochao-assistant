@@ -176,7 +176,7 @@ Item {
                                 model: [{label: "状态", value: session.snapshot.s1FormalRoundLock === true && session.snapshot.identityLocked === true
                                             ? "地图已锁定 · " + (session.snapshot.displayAuthorized ? "当前画面已贴合" : "位置待核对")
                                             : page.privateIdentityRetained ? page.privateStatus : session.snapshot.controlStatusText || (session.snapshot.roundActive ? "本局进行中" : session.snapshot.roundPreparing ? "已准备" : "等待开始")},
-                                        {label: "地图", value: page.privateIdentityRetained ? "本局 " + page.privateLockedMap : session.snapshot.mapName || session.snapshot.mapId || "尚未确认"},
+                                        {label: "地图", value: page.privateIdentityRetained ? "本局 " + (session.snapshot.mapId === page.privateLockedMap && session.snapshot.mapName ? session.snapshot.mapName : page.privateLockedMap) : session.snapshot.mapName || session.snapshot.mapId || "尚未确认"},
                                         {label: "楼层", value: session.snapshot.observedFloor ? page.floorLabel(session.snapshot.observedFloor, "") : "尚未确认"}]
                                 delegate: Rectangle {
                                     required property var modelData

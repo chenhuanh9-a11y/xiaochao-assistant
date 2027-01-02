@@ -1,11 +1,11 @@
 """S1 map landmarks: important room names and minecart spots (display only).
 
 Minecart spots are the B1 minecart exit models plus the rooms named 「矿车」
-(B2/B3 evacuation points) and 「矿车中转站」 (B1/B2 transfer stations).  They
+(B2/B3/B4 evacuation points) and 「矿车中转站」 (B1/B2 transfer stations).  They
 all belong to the 矿车位置 switch, never to the 重点房间 switch.
 
 Ported from the Android client (``assets/custom-map-landmarks.js`` and
-``SeasonMapLandmarks.kt``).  The bundled ``s1_map_landmarks.json`` is generated
+``SeasonMapLandmarks.kt``).  The current table is generated
 by ``tools/maps/build_s1_map_landmarks.py`` in game-native pixels of the S1
 structure package and bound to each floor's shared-structure mask digest.
 
@@ -26,7 +26,8 @@ import threading
 import numpy as np
 
 SCHEMA = "xingtu-s1-map-landmarks-v1"
-DATA_FILE = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "s1_map_landmarks.json"
+DATA_FILE = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "s1_map_landmarks_current.json"
+PREVIOUS_FILE = DATA_FILE.with_name("s1_map_landmarks.json")
 SETTING_ROOMS = "mapLandmarkRooms"
 SETTING_MINECARTS = "mapLandmarkMinecarts"
 SETTING_KEYS = (SETTING_ROOMS, SETTING_MINECARTS)
@@ -41,6 +42,8 @@ CART_ROOMS = {"矿车": "矿车", "矿车中转站": "中转站"}
 # A minecart exit this close to a minecart room (fraction of the floor's long
 # side, about one icon width on screen) is the same spot: draw it once.
 CART_MERGE_RATIO = .06
+CART_ICON_SCALE = .70
+CART_TEXT_SCALE = .80
 
 
 @dataclass(frozen=True)
@@ -62,6 +65,7 @@ class LandmarkPreferences:
 _LOCK = threading.RLock()
 _PREFERENCES = LandmarkPreferences()
 _DATA: dict | None = None
+_PREVIOUS: dict | None = None
 _DATA_PATH: Path | None = None
 _DATA_ERROR = ""
 _DECORATED: "OrderedDict[tuple, np.ndarray]" = OrderedDict()
@@ -89,8 +93,14 @@ def _valid_document(doc) -> bool:
     if not isinstance(doc.get("importantRooms"), dict):
         return False
     for maps in doc["modes"].values():
+        if not isinstance(maps, dict):
+            return False
         for floors in maps.values():
+            if not isinstance(floors, dict):
+                return False
             for row in floors.values():
+                if not isinstance(row, dict):
+                    return False
                 width, height = row.get("width"), row.get("height")
                 if not (isinstance(width, int) and isinstance(height, int) and 0 < width <= 16384 and 0 < height <= 16384):
                     return False
@@ -100,29 +110,48 @@ def _valid_document(doc) -> bool:
                 if not isinstance(items, list) or len(items) > 256:
                     return False
                 for item in items:
+                    if not isinstance(item, dict):
+                        return False
                     x, y = item.get("x"), item.get("y")
                     if (item.get("kind") not in ("room", "minecart") or not isinstance(item.get("label"), str)
                             or not item["label"] or len(item["label"]) > 48
                             or not isinstance(x, (int, float)) or not isinstance(y, (int, float))
                             or not (0 <= x < width and 0 <= y < height)):
                         return False
+                    if "captionOffset" in item:
+                        offset = item["captionOffset"]
+                        if (item["kind"] != "room" or item["label"] not in CART_ROOMS
+                                or not isinstance(offset, list) or len(offset) != 2
+                                or not all(type(v) in (int, float) and -16384 <= v <= 16384 for v in offset)):
+                            return False
     return True
+
+
+def _read_table(path):
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    if not _valid_document(doc):
+        raise ValueError("地图标注格式无效")
+    return doc
 
 
 def load_data(path: Path | None = None) -> dict | None:
     """Bundled landmark table, or ``None`` (labels simply do not appear)."""
-    global _DATA, _DATA_PATH, _DATA_ERROR
+    global _DATA, _DATA_PATH, _DATA_ERROR, _PREVIOUS
     path = Path(path or DATA_FILE)
     with _LOCK:
         if _DATA_PATH == path:
             return _DATA
+        _PREVIOUS = None
+        if path == DATA_FILE:
+            try:
+                _PREVIOUS = _read_table(PREVIOUS_FILE)
+            except (OSError, ValueError):
+                pass
         try:
-            doc = json.loads(path.read_text(encoding="utf-8"))
-            if not _valid_document(doc):
-                raise ValueError("地图标注格式无效")
-            _DATA, _DATA_ERROR = doc, ""
+            _DATA, _DATA_ERROR = _read_table(path), ""
         except (OSError, ValueError) as error:
-            _DATA, _DATA_ERROR = None, str(error)
+            _DATA, _DATA_ERROR = _PREVIOUS, str(error)
+            _PREVIOUS = None
         _DATA_PATH = path
         _DECORATED.clear()
         return _DATA
@@ -137,11 +166,27 @@ def floor_entry(map_id, floor, *, data=None) -> dict | None:
     data = load_data() if data is None else data
     if not data:
         return None
+    if str(floor) == "-4" and data is _DATA and _DATA_PATH == DATA_FILE:
+        from fourth_floor_planner import cart_landmark
+        marker = cart_landmark(str(map_id))
+        if marker:
+            return marker
     for maps in data["modes"].values():
         row = maps.get(str(map_id), {}).get(str(floor))
         if row is not None:
             return row
     return None
+
+
+def _floor_candidates(map_id, floor, data):
+    """The older table is eligible only with its own matching mask or layer digest."""
+    primary = floor_entry(map_id, floor, data=data)
+    if primary is not None:
+        yield primary
+    if data is _DATA and _PREVIOUS is not None and str(floor) != "-4":
+        older = floor_entry(map_id, floor, data=_PREVIOUS)
+        if older is not None:
+            yield older
 
 
 def bound_entry(map_id, floor, binding, *, data=None) -> dict | None:
@@ -151,17 +196,19 @@ def bound_entry(map_id, floor, binding, *, data=None) -> dict | None:
     ``maskSha256`` of the native canvas) or an Android route-editor binding
     (``androidLayerMaskSha256``).
     """
-    row = floor_entry(map_id, floor, data=data)
-    if row is None or not isinstance(binding, dict):
+    data = load_data() if data is None else data
+    if not data or not isinstance(binding, dict):
         return None
+    candidates = _floor_candidates(map_id, floor, data)
     android = binding.get("androidLayerMaskSha256")
     if android is not None:
-        return row if android == row.get("androidLayerMaskSha256") else None
+        return next((r for r in candidates if android == r.get("androidLayerMaskSha256")), None)
     try:
         size = (int(binding["width"]), int(binding["height"]))
     except (KeyError, TypeError, ValueError):
         return None
-    return row if size == (row["width"], row["height"]) and binding.get("maskSha256") == row["maskSha256"] else None
+    return next((r for r in candidates if size == (r["width"], r["height"])
+                 and binding.get("maskSha256") == r["maskSha256"]), None)
 
 
 def important_items(row, floor, *, data=None) -> list[dict]:
@@ -181,7 +228,9 @@ def important_items(row, floor, *, data=None) -> list[dict]:
                 continue
             out.append(dict(item))
         elif item["kind"] == "room" and item["label"] in CART_ROOMS:
-            out.append(dict(item, kind="minecart", caption=CART_ROOMS[item["label"]]))
+            # Transfers use the same switch and a caption, but no cart icon.
+            out.append(dict(item, kind="minecart", caption=CART_ROOMS[item["label"]],
+                            drawIcon=item["label"] == "矿车"))
         elif item["kind"] == "room" and item["label"] in names:
             out.append(dict(item))
     return out
@@ -247,7 +296,7 @@ def _draw_cart(image, x, y, r):
     image.alpha_composite(patch, (int(round(left)), int(round(top))))
 
 
-def _draw_room(image, label, x, y, size, width, height, route):
+def _draw_room(image, label, x, y, size, width, height, route, *, cart=False):
     from PIL import Image, ImageDraw
     font = _font(max(6, round(size)))
     lines = [label[i:i + 6] for i in range(0, len(label), 6)] or [label]
@@ -255,7 +304,7 @@ def _draw_room(image, label, x, y, size, width, height, route):
     text_width = max(probe.textlength(line, font=font) for line in lines)
     half = min(text_width / 2 + 1, width / 2 - 1)
     x = min(max(x, half + 1), width - half - 1)
-    edge = min(size * (len(lines) + 1) / 2, height / 2)
+    edge = min(size * .6 if cart else size * (len(lines) + 1) / 2, height / 2)
     y = min(max(y - (size * 1.05 if route else 0), edge), height - edge)
     stroke = max(1, round(size * 1.8 / 10.5 / 2))
     squeeze = half * 2 / text_width if text_width > half * 2 else 1.0
@@ -278,30 +327,43 @@ def _draw_room(image, label, x, y, size, width, height, route):
 def draw(image, items, *, route=False) -> dict:
     """Draw selected items (already in ``image`` pixels) on a PIL RGBA image.
 
-    Same proportions as Android ``SeasonMapLandmarks.draw``: text 3.5% and
-    minecart radius 3% of the long side; with a route both shift upwards so
-    the route line underneath stays visible.  A minecart room's caption sits
-    just under its icon, in the room-name text size.
+    Match SeasonMapLandmarks. The cart stays at its registered location
+    even with a route. A caption has its own offset in display pixels.
     """
     width, height = image.size
     count = dict(rooms=0, minecarts=0)
     if width <= 2 or height <= 2:
         return count
     size = min(max(max(width, height) * .035, 10.0), min(width, height) / 3)
-    radius = min(max(max(width, height) * .03, 7.0), min(width, height) / 4)
+    cart_size = size * CART_TEXT_SCALE
+    r = min(max(max(width, height) * .03, 7.0), min(width, height) / 4) * CART_ICON_SCALE
     for item in items:
         if item["kind"] == "minecart":
-            r = radius
-            x = min(max(float(item["x"]), r * 1.25), width - r * 1.25)
-            y = min(max(float(item["y"]) - (r * 1.8 if route else 0), r * 1.1), height - r * 1.4)
-            _draw_cart(image, x, y, r)
+            x, y = float(item["x"]), float(item["y"])
+            icon = item.get("drawIcon", True)
+            if icon:
+                _draw_cart(image, x, y, r)
             if item.get("caption"):
-                _draw_room(image, item["caption"], x, y + r * 1.1 + size * .75, size, width, height, False)
+                dx, dy = item.get("captionOffset", (0, 0))
+                if icon:
+                    below = y + r * 1.1 + cart_size * .65
+                    above = y - r * 1.05 - cart_size * .55
+                    y = below if below <= height - cart_size * .6 else above
+                elif route:
+                    y -= cart_size * 1.05
+                _draw_room(image, item["caption"], x + dx, y + dy, cart_size, width, height, False, cart=True)
             count["minecarts"] += 1
         elif item["kind"] == "room":
             _draw_room(image, item["label"], float(item["x"]), float(item["y"]), size, width, height, route)
             count["rooms"] += 1
     return count
+
+
+def _place_caption(item, placed, matrix):
+    if "captionOffset" in item:
+        # This is a displacement. Applying the affine translation twice moves the text off its room.
+        delta = matrix[:2, :2] @ item["captionOffset"]
+        placed["captionOffset"] = delta.tolist()
 
 
 def decorate_bgra(pixels, map_id, floor, reference_mask, matrix_display_to_reference=None, *,
@@ -322,11 +384,13 @@ def decorate_bgra(pixels, map_id, floor, reference_mask, matrix_display_to_refer
     if not data:
         return pixels
     height, width = np.asarray(reference_mask).shape[:2]
-    row = floor_entry(map_id, floor, data=data)
-    if row is None or (row["width"], row["height"]) != (width, height):
+    candidates = [r for r in _floor_candidates(map_id, floor, data)
+                  if (r["width"], r["height"]) == (width, height)]
+    if not candidates:
         return pixels
     digest = mask_sha256(reference_mask)
-    if digest != row["maskSha256"]:
+    row = next((r for r in candidates if r["maskSha256"] == digest), None)
+    if row is None:
         return pixels
     items = select(important_items(row, floor, data=data), prefs)
     if not items:
@@ -345,7 +409,9 @@ def decorate_bgra(pixels, map_id, floor, reference_mask, matrix_display_to_refer
     placed = []
     for item in items:
         x, y, _ = inverse @ np.array([item["x"], item["y"], 1.0])
-        placed.append(dict(item, x=float(x), y=float(y)))
+        mark = dict(item, x=float(x), y=float(y))
+        _place_caption(item, mark, inverse)
+        placed.append(mark)
     from PIL import Image
     image = Image.fromarray(np.ascontiguousarray(arr[:, :, [2, 1, 0, 3]]), "RGBA")
     draw(image, placed, route=route)
@@ -375,5 +441,7 @@ def editor_items(map_id, floor, binding) -> list[dict]:
         entry = dict(kind=item["kind"], label=item["label"], x=round(float(x / z), 2), y=round(float(y / z), 2))
         if item.get("caption"):
             entry["caption"] = item["caption"]
+            entry["drawIcon"] = item.get("drawIcon", True)
+            _place_caption(item, entry, matrix)
         out.append(entry)
     return out
