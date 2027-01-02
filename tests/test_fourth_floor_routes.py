@@ -315,6 +315,44 @@ def test_b4_grid_checks_labels_doors_and_stair_direction():
     assert not list(planner.ports(upper, True))
 
 
+def test_only_registered_b4_taps_use_android_image_rounding():
+    from client_custom_gallery import CustomGalleryService
+
+    saved = []
+    planner = SimpleNamespace(cart={"room": 8, "target": [30, 10]})
+    planner.pick = lambda x, y, room: dict(floor="-4", x=x, y=y, room=room)
+    graph = SimpleNamespace(
+        uses_android_editing=lambda f: True,
+        fourth=lambda: planner,
+        pick=lambda f, x, y, **kw: dict(floor=f, x=x, y=y),
+    )
+    asset = SimpleNamespace(image_size=(40, 20), to_native=np.diag([2, 2, 1]))
+    service = SimpleNamespace(
+        _map=MID, _gallery="test", _floor="-4", _color="#FFD54F", _line_width="normal", _start=False,
+        library=SimpleNamespace(floor=lambda *_: asset, graph=lambda _: graph),
+        _store=SimpleNamespace(route=lambda *_: []), _edit=saved.extend,
+        _run=lambda edit, *args, **kw: edit(),
+    )
+
+    def tap(x, y, **options):
+        CustomGalleryService._add_point(service, x, y, 1, **options)
+        return saved[-1]["x"], saved[-1]["y"]
+
+    assert tap(2.5, 7.56) == (6, 16)
+    assert tap(2.49, 7.49) == (4, 14)
+    assert tap(39.9, 19.9) == (78, 38)
+    with pytest.raises(RouteError):
+        tap(-0.25, 10)
+    assert len(saved) == 3
+    assert tap(0, 0, minecart=True) == (30, 10) and saved[-1]["room"] == 8
+    service._floor = "-3"
+    assert tap(2.5, 7.56) == (5, 15.12)
+    service._floor = "-4"
+    graph.uses_android_editing = lambda f: False
+    graph.plan = lambda points: []
+    assert tap(2.5, 7.56) == (5, 15.12)
+
+
 def test_store_write_failure_and_bad_drawing_keep_original(tmp_path, monkeypatch):
     path = tmp_path / "galleries.json"
     store = GalleryStore(path, scope=SCOPE)

@@ -173,6 +173,7 @@ Item {
                     required property string updatedDate
                     required property bool installed
                     required property bool updateAvailable
+                    required property bool localNewer
                     required property string thumbnailUrl
                     required property string coverUrl
                     readonly property bool hasPreview: publicCover.visible || thumbnail.visible
@@ -263,12 +264,14 @@ Item {
                                 }
                                 AppButton {
                                     objectName: "plazaDownload_" + card.key
-                                    text: root.state.downloading === card.key ? "下载中…" : card.installed ? "去使用 ›" : card.updateAvailable ? "更新路线" : "下载路线"
+                                    readonly property bool openLocal: card.installed || card.localNewer
+                                    text: root.state.downloading === card.key ? "下载中…" : card.installed ? "去使用 ›"
+                                          : card.localNewer ? "使用本地新版" : card.updateAvailable ? "更新路线" : "下载路线"
                                     Accessible.description: card.title
-                                    primary: !card.installed
+                                    primary: !openLocal
                                     enabled: root.state.downloading !== card.key
-                                             && (card.installed ? !root.state.galleryBusy : !root.state.busy)
-                                    onClicked: card.installed ? routePlazaService.openInstalledRoute(card.key) : routePlazaService.downloadRoute(card.key)
+                                             && (openLocal ? !root.state.galleryBusy : !root.state.busy)
+                                    onClicked: openLocal ? routePlazaService.openInstalledRoute(card.key) : routePlazaService.downloadRoute(card.key)
                                 }
                             }
                         }

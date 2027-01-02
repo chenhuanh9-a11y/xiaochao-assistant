@@ -73,7 +73,12 @@ Dialog {
                 visible: text.length > 0; color: "#854D0E"
                 Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
             }
-            Label { visible: gallery.count === 0; text: "还没有个人图库，请到自定义图库复制或新建并保存路线。"; color: "#526785"; Layout.fillWidth: true; wrapMode: Text.WordWrap }
+            Label {
+                objectName: "submissionEmptyHint"
+                visible: gallery.count === 0
+                text: "请新建图库并保存自绘路线。下载作品及其副本可在本机使用，不能投稿。"
+                color: "#526785"; Layout.fillWidth: true; wrapMode: Text.WordWrap
+            }
             ProgressBar {
                 objectName: "submissionProgress"; Layout.fillWidth: true
                 visible: root.state.operation === "submit"

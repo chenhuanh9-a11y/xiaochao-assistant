@@ -72,6 +72,13 @@ class PlazaRoute:
     def updated_date(self) -> str:
         return self.updated_at[:10]
 
+    def work_revision_delta(self, local) -> int:
+        """Zero also covers incomparable legacy records. Never mix package and work counters."""
+        current = _count(local.get("workRevision"))
+        if not current or not self.revision or local.get("workId") != self.work_id:
+            return 0
+        return self.revision - current
+
     @property
     def scope(self):
         return scope_for(self.scenario, self.mode)
@@ -480,6 +487,8 @@ def prepare_install(account: AccountService, library: CustomMapLibrary, route: P
         raise AccountError("这套路线里没有本软件能显示的地图")
     source = dict(workId=route.work_id, versionId=route.version_id, revision=_count(manifest.get("revision")),
                   author=route.author, title=route.title)
+    if route.revision:
+        source["workRevision"] = route.revision
     name = _text(manifest.get("title"), 24) or route.title[:24]
     return name, maps, source, report
 
@@ -500,4 +509,7 @@ def install(account: AccountService, library: CustomMapLibrary, store, route: Pl
     """Download, convert and save as a read-only gallery. Returns (gallery id, report)."""
     name, maps, source, report = prepare_install(account, library, route)
     check_update(store, source, report)
-    return store.install_plaza(name, maps, source), report
+    try:
+        return store.install_plaza(name, maps, source), report
+    except RouteError as error:
+        raise AccountError(str(error)) from error

@@ -85,7 +85,7 @@ PICK_RADIUS = 45  # Native pixels: within one road tile (60 px) of a point.
 PROFILE_PREFIX = "custom:"
 DEFAULT_GALLERY_ID = "default"
 LEGACY_SCHEMA = "xingtu-custom-routes-v1"
-PLAZA_SOURCE_KEYS = ("workId", "versionId", "revision", "author", "title")
+PLAZA_SOURCE_KEYS = ("workId", "versionId", "revision", "workRevision", "author", "title")
 
 USER_ROOT = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[1]
 DEFAULT_LIBRARY_ROOT = Path(os.environ.get("XINGTU_CUSTOM_MAPS_ROOT", "") or USER_ROOT / "assets" / "custom-maps")
@@ -94,6 +94,30 @@ DEFAULT_GALLERY_FILE = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().pa
 
 class RouteError(ValueError):
     pass
+
+
+def _plaza_revision(source, key):
+    value = source.get(key)
+    return value if type(value) is int and value > 0 else 0
+
+
+def _check_plaza_replacement(previous, incoming):
+    """Compare publications, not the independently numbered mode packages.
+
+    Old stores only remember the package. Until the first verified publication
+    is saved, use its package counter to guard against obvious rollback.
+    """
+    old = _plaza_revision(previous, "workRevision")
+    new = _plaza_revision(incoming, "workRevision")
+    same = previous["versionId"] == incoming["versionId"]
+    if old and new and new > old and not same:
+        return  # The author may deliberately reuse an older mode package.
+    if old and (new != old or not same):
+        raise RouteError("广场版本较旧或无法确认版本，已保留本地路线。请刷新广场。")
+    package = _plaza_revision(previous, "revision")
+    replacement = _plaza_revision(incoming, "revision")
+    if replacement < package or (same and package and replacement != package):
+        raise RouteError("路线包较旧或与已下载的版本不一致，已保留本地路线。请刷新广场。")
 
 
 def _sha256(path: Path) -> str:
@@ -672,6 +696,79 @@ def recolor_base_image(
     return Image.alpha_composite(combined, Image.fromarray(outer_stroke, "RGBA"))
 
 
+def shared_color_runs(lines):
+    """Find exact retraces within one floor, without changing the planned route.
+
+    Use the first visit's direction, so both legs keep their own side even on
+    the return trip. A crossing, a shared room or nearby roads are insufficient.
+    Each vertex carries a unit normal. Scale it at paint time, after zoom.
+    """
+    if len(lines) < 2 or len({color.upper() for _, color, _ in lines}) == 1:
+        return []
+    first, shared = {}, {}
+    for i, (points, color, width) in enumerate(lines):
+        color = color.upper()
+        for j in range(1, len(points)):
+            a, b = tuple(points[j - 1]), tuple(points[j])
+            if a == b:
+                continue
+            edge = (a, b) if a < b else (b, a)
+            if edge not in first:
+                first[edge] = i, j, width
+                continue
+            row, pos, scale = first[edge]
+            origin = row, pos
+            prior = lines[row][1].upper()
+            if prior == color and origin not in shared:
+                first[edge] = row, pos, min(width, scale)
+                continue
+            colors = shared.setdefault(origin, {prior: scale})
+            colors[color] = min(width, colors.get(color, width))
+
+    runs = []
+    previous = None
+    for (i, j), colors in sorted(shared.items()):
+        signature = (tuple(colors), min(colors.values()))
+        points = lines[i][0]
+        a, b = points[j - 1], points[j]
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        size = math.hypot(dx, dy)
+        nx, ny = -dy / size, dx / size
+        continuing = previous == (i, j - 1, signature)
+        if continuing:
+            vertices = runs[-1]["vertices"]
+            # Use the bisector at turns. Keep every strip inside the stroke.
+            _, _, px, py = vertices[-1]
+            length = math.hypot(px + nx, py + ny)
+            if length > 1e-6:
+                vertices[-1][2:] = [(px + nx) / length, (py + ny) / length]
+            else:
+                continuing = False
+        if not continuing:
+            vertices = [[a[0], a[1], nx, ny]]
+            runs.append(dict(colors=list(colors), scale=signature[1], vertices=vertices))
+        vertices.append([b[0], b[1], nx, ny])
+        previous = i, j, signature
+    return runs
+
+
+def _paint_shared_colors(draw, lines, width):
+    for run in shared_color_runs(lines):
+        vertices = run["vertices"]
+        colors = run["colors"]
+        span = width * run["scale"]
+
+        def side(i):
+            offset = span * (i / len(colors) - .5)
+            return [(x + nx * offset, y + ny * offset) for x, y, nx, ny in vertices]
+
+        previous = side(0)
+        for index, color in enumerate(colors, 1):
+            following = side(index)
+            draw.polygon(previous + following[::-1], fill=(*_rgb(color), 255))
+            previous = following
+
+
 def draw_route(draw: ImageDraw.ImageDraw, transform, lines, markers, *, width: float, pill: float,
                marker_offset=0, marker_bounds=None, width_scales=None, highlights=()):
     """Draw room contour highlights, route lines, and numbered markers."""
@@ -698,6 +795,7 @@ def draw_route(draw: ImageDraw.ImageDraw, transform, lines, markers, *, width: f
             r = stroke / 2
             for x, y in (pts[0], pts[-1]):
                 draw.ellipse((x - r, y - r, x + r, y + r), fill=fill)
+    _paint_shared_colors(draw, drawn, width)
     font = _font(max(10, round(pill * 1.35)))
     for x, y, label in markers:
         cx, cy = transform((x, y))
@@ -1029,6 +1127,8 @@ class GalleryStore:
             before = list(self._galleries)
             earlier = next((g for g in before if g.get("source", {}).get("workId") == source["workId"]), None)
             if earlier is not None:
+                # A newer version may have been committed while the download ran.
+                _check_plaza_replacement(earlier["source"], gallery["source"])
                 gallery["id"] = earlier["id"]
                 self._galleries[self._galleries.index(earlier)] = gallery
             else:

@@ -165,6 +165,7 @@ class AndroidNativePlanner:
         # Measure before projecting, using the same fixed span as the editor.
         edge = max(max(nav["width"], nav["height"]) for nav in self.android.raw.values())
         for line in lines:
+            visits = iter(line.get("displayRuns", ()))
             current, run, previous, pixels = None, [], None, 0.0
             for fid, cell in line["cells"] + [(None, None)]:
                 if fid != current:
@@ -172,6 +173,12 @@ class AndroidNativePlanner:
                         output.append(dict(floor=current, color=line["color"], width=line["width"],
                                            points=run, end=line["end"] + index,
                                            sourcePixels=pixels, sourceLongEdge=edge))
+                        cells = next(visits, None)
+                        if cells:
+                            coords = self.android.floors[current].points
+                            output[-1]["displayPoints"] = [
+                                self.transform(self.matrix[current], *coords[c]) for c in cells
+                            ]
                     current, run, previous, pixels = fid, [], None, 0.0
                 if fid is not None:
                     xy = self.android.floors[fid].points[cell]

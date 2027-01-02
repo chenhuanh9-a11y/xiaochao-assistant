@@ -54,8 +54,11 @@ class CustomGalleryDisplay:
                         message=f"{season_label(season)} 自定义路线资源尚不可用")
         scope_id = str(gallery_id).partition("~")[0] if "~" in str(gallery_id) else "legacy-nightmare"
         scope = SCOPES.get(scope_id)
-        if scope is None or (scope.season, scope.runtime_mode) != (season, mode):
+        if scope is None:
             return dict(allowed=False, reason="custom-gallery-scope-mismatch", message="图库不属于当前场景或难度")
+        if (scope.season, scope.runtime_mode) != (season, mode):
+            return dict(allowed=False, reason="custom-gallery-scope-mismatch",
+                        message=f"请在主页面的“本局”选择「{scope.label}」，再回到这里点“在游戏中使用”。")
         try:
             state = self.service.display_snapshot(str(gallery_id))
             if state is None:

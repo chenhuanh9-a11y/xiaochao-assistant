@@ -65,6 +65,13 @@ ApplicationWindow { width: 720; height: 700; visible: false; ClientRouteSubmissi
         app.processEvents()
         assert not submit.isEnabled() and len(service.actions) == 1
         assert note.property("text") == ""
+        service.state.update(submissionChoices=[])
+        service.changed.emit()
+        app.processEvents()
+        assert not submit.isEnabled() and gallery.property("count") == 0
+        hint = window.findChild(QQuickItem, "submissionEmptyHint").property("text")
+        assert "自绘路线" in hint and "下载作品及其副本" in hint and "不能投稿" in hint
+        assert "复制或新建" not in hint and len(service.actions) == 1
     finally:
         window.close()
         engine.deleteLater()

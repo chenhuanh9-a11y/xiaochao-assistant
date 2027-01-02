@@ -28,6 +28,35 @@ JS_FLOORS = {"B1": "minus-1", "1": "1", "2": "2", "3": "3", "4": "4", "-1": "b1"
 UI_FLOORS = {v: k for k, v in JS_FLOORS.items()}
 
 
+# Reuse the worker's prepared floors. The grid route and its display corners
+# are distinct: only the former belongs in the package and distance calculation.
+_DRAFT_DISPLAY = """(function (legs) {
+    legs.forEach(function (leg) {
+        if (leg.error) return;
+        var visits = [], floor;
+        leg.cells.forEach(function (point) {
+            if (floor !== point.floor) {
+                floor = point.floor;
+                visits.push({floor: floor, cells: []});
+            }
+            visits[visits.length - 1].cells.push(point.cell);
+        });
+        leg.displayRuns = visits.map(function (visit) {
+            var cells = visit.cells;
+            try {
+                return model.straightPath(floors[visit.floor], cells);
+            } catch (e) {
+                // A verified diagonal can have no walkable right-angle corner.
+                // Keep the original walk instead of hiding the leg or inventing an edge.
+                if (e.message !== "路线转角不在可走道路内") throw e;
+                return cells;
+            }
+        });
+    });
+    return legs;
+})"""
+
+
 class ScopedRouteLibrary:
     def __init__(self, root, scope_id):
         self.root = Path(root)
@@ -297,7 +326,40 @@ class ScopedRouteGraph:
             self._edges[row["id"]] = np.repeat(np.array(runs[::2], dtype=np.uint8), runs[1::2])
             self.floors[floor] = SimpleNamespace(points=_Coordinates(raw))
 
-    def _execute(self, expression, *, draft=False, **values):
+    # Each directed leg allocates several typed arrays spanning every floor. Qt's
+    # JS GC can retain those backing stores until the engine is torn down.
+    _BATCH_CELLS = 1_000_000
+
+    def _solve_batches(self, engine, evaluate, points, missing):
+        # Keep one prepared graph, original validation and global segment indexes.
+        # Marking all other endpoints as starts only skips their incoming legs.
+        cells = sum(a.size for a in self._edges.values())
+        chunk = max(1, self._BATCH_CELLS // max(1, cells))
+        if missing is not None:
+            for start in range(0, len(missing), chunk):
+                if start:
+                    engine.collectGarbage()
+                evaluate("route.push.apply(route, NightmareRouteDraft.solve(model, floors, stairs, points, "
+                         f"missing.slice({start},{start + chunk})));")
+            return
+        if len(points) <= chunk + 1:
+            evaluate("route = model.plan(floors, stairs, points);")
+            return
+        for start in range(1, len(points), chunk):
+            if start != 1:
+                engine.collectGarbage()
+            evaluate(f"""(function (first, end) {{
+                var batch = points.map(function (p, i) {{
+                    return i >= first && i < end ? p : Object.assign({{}}, p, {{start: true}});
+                }});
+                var plan = model.plan(floors, stairs, batch);
+                plan.segments.forEach(function (s) {{
+                    route.segments.push(s);
+                    route.cost += s.cost;
+                }});
+            }})({start},{start + chunk});""")
+
+    def _execute(self, expression, *, draft=False, solve=False, **values):
         # An engine lives and dies inside this worker call. No Qt object is cached.
         from PySide6.QtQml import QJSEngine
         engine = QJSEngine()
@@ -309,6 +371,8 @@ class ScopedRouteGraph:
             result = engine.evaluate(DRAFT_FILE.read_text("utf-8"), str(DRAFT_FILE))
             if result.isError():
                 raise RouteError(result.toString())
+        if draft and "missing" in values:
+            expression = _DRAFT_DISPLAY + "(" + expression + ")"
         factory = ("createFourthGuide()" if list(self.raw) == ["b4"] else
                    "createForFloors(" + json.dumps(list(self.raw)) + ")")
         source = "var model=NightmareRouteModel." + factory + ";"
@@ -317,11 +381,19 @@ class ScopedRouteGraph:
         source += "var template=" + json.dumps(self.template, separators=(",", ":")) + ";"
         for key, value in values.items():
             source += "var " + key + "=" + json.dumps(value, separators=(",", ":"), allow_nan=False) + ";"
-        source += "JSON.stringify(" + expression + ")"
-        result = engine.evaluate(source, "qt-route-adapter.js")
-        if result.isError():
-            raise RouteError(result.toString().removeprefix("Error: "))
-        return json.loads(result.toString())
+
+        def evaluate(text):
+            value = engine.evaluate(text, "qt-route-adapter.js")
+            if value.isError():
+                raise RouteError(value.toString().removeprefix("Error: "))
+            return value
+
+        if solve:
+            initial = "[]" if draft else "{segments:[],cost:0}"
+            evaluate(source + "var stairs=model.transitionsForTemplate(template);var route=" + initial + ";")
+            self._solve_batches(engine, evaluate, values["points"], values.get("missing"))
+            source = ""
+        return json.loads(evaluate(source + "JSON.stringify(" + expression + ")").toString())
 
     def encode_points(self, points):
         if len(points) > self.library.max_points:
@@ -482,8 +554,7 @@ class ScopedRouteGraph:
                 if key not in self._draft_legs and key not in (keys[j] for j in missing):
                     missing.append(i)
             if missing:
-                solved = self._execute("NightmareRouteDraft.solve(model,floors,model.transitionsForTemplate(template),points,missing)",
-                                       draft=True, points=encoded, missing=missing)
+                solved = self._execute("route", draft=True, solve=True, points=encoded, missing=missing)
                 for i, leg in zip(missing, solved):
                     self._draft_legs[keys[i]] = leg
             for i, key in keys.items():
@@ -495,17 +566,22 @@ class ScopedRouteGraph:
                 result.append(dict(start=i-1, end=i, cost=leg["cost"],
                                    color=points[i].get("color") or DEFAULT_COLOR,
                                    width=points[i].get("width") or "normal",
+                                   displayRuns=tuple(map(tuple, leg["displayRuns"])),
                                    cells=[(UI_FLOORS[p["floor"]], p["cell"]) for p in leg["cells"]]))
-            cached_cells = sum(len(leg.get("cells", ())) for leg in self._draft_legs.values())
+
+            def size(item):
+                return len(item.get("cells", ())) + sum(map(len, item.get("displayRuns", ())))
+
+            cached_cells = sum(map(size, self._draft_legs.values()))
             while len(self._draft_legs) > 512 or cached_cells > 200000:
                 _, evicted = self._draft_legs.popitem(last=False)
-                cached_cells -= len(evicted.get("cells", ()))
+                cached_cells -= size(evicted)
         return result, gaps
 
     def document(self, points):
         encoded = self.encode_points(points)
         floor = encoded[0]["floor"] if encoded else next(iter(self.raw))
-        document = self._execute("model.document(template,points,model.plan(floors,model.transitionsForTemplate(template),points),floors,style)",
+        document = self._execute("model.document(template,points,route,floors,style)", solve=True,
                                  points=encoded, style=dict(version=2, lineColor=DEFAULT_COLOR, editorFloor=floor))
         # These fields belong to Android's editor/native envelope, rather than
         # the shared grid algorithm (nightmare-route-editor.js save()).
@@ -532,7 +608,7 @@ class ScopedRouteGraph:
     def plan(self, points):
         if not points:
             return []
-        route = self._execute("model.plan(floors,model.transitionsForTemplate(template),points)", points=self.encode_points(points))
+        route = self._execute("route", solve=True, points=self.encode_points(points))
         result = []
         for s in route["segments"]:
             end_idx = s["to"]

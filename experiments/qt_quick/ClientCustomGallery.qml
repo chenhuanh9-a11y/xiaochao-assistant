@@ -69,25 +69,37 @@ Item {
             var item=items[i], cart=item.kind === "minecart"
             if (cart ? !root.showLandmarkMinecarts : !root.showLandmarkRooms) continue
             if (cart) {
-                var r=Math.max(9, Math.min(14, Math.max(w,h)*.012*scale))/scale
-                var cx=Math.max(r*1.25, Math.min(w-r*1.25, item.x)), cy=Math.max(r, Math.min(h-r*1.4, item.y))
-                ctx.strokeStyle="#263847"; ctx.fillStyle="#ffd36f"; ctx.lineWidth=1.5/scale; ctx.lineJoin="round"
-                ctx.beginPath(); ctx.moveTo(cx-r,cy-r*.4); ctx.lineTo(cx+r,cy-r*.4); ctx.lineTo(cx+r*.72,cy+r*.5); ctx.lineTo(cx-r*.72,cy+r*.5); ctx.closePath(); ctx.fill(); ctx.stroke()
-                ctx.fillStyle="#b7c9d5"
-                ctx.beginPath(); ctx.moveTo(cx-r*.85,cy-r*.45); ctx.lineTo(cx-r*.45,cy-r); ctx.lineTo(cx-r*.05,cy-r*.42); ctx.closePath(); ctx.fill(); ctx.stroke()
-                ctx.beginPath(); ctx.moveTo(cx-r*.15,cy-r*.42); ctx.lineTo(cx+r*.35,cy-r*1.05); ctx.lineTo(cx+r*.83,cy-r*.42); ctx.closePath(); ctx.fill(); ctx.stroke()
-                ctx.fillStyle="#263847"; ctx.beginPath(); ctx.arc(cx-r*.6,cy+r*.8,r*.23,0,Math.PI*2); ctx.fill()
-                ctx.beginPath(); ctx.arc(cx+r*.6,cy+r*.8,r*.23,0,Math.PI*2); ctx.fill()
-                ctx.beginPath(); ctx.moveTo(cx-r*1.15,cy+r*1.1); ctx.lineTo(cx+r*1.15,cy+r*1.1); ctx.stroke()
+                var icon=item.drawIcon !== false, cx=item.x, cy=item.y, r=0
+                if (icon) {
+                    var iconScale=.70
+                    r=Math.max(9, Math.min(14, Math.max(w,h)*.012*scale))*iconScale/scale
+                    ctx.strokeStyle="#263847"; ctx.fillStyle="#ffd36f"; ctx.lineWidth=1.5*iconScale/scale; ctx.lineJoin="round"
+                    ctx.beginPath(); ctx.moveTo(cx-r,cy-r*.4); ctx.lineTo(cx+r,cy-r*.4); ctx.lineTo(cx+r*.72,cy+r*.5); ctx.lineTo(cx-r*.72,cy+r*.5); ctx.closePath(); ctx.fill(); ctx.stroke()
+                    ctx.fillStyle="#b7c9d5"
+                    ctx.beginPath(); ctx.moveTo(cx-r*.85,cy-r*.45); ctx.lineTo(cx-r*.45,cy-r); ctx.lineTo(cx-r*.05,cy-r*.42); ctx.closePath(); ctx.fill(); ctx.stroke()
+                    ctx.beginPath(); ctx.moveTo(cx-r*.15,cy-r*.42); ctx.lineTo(cx+r*.35,cy-r*1.05); ctx.lineTo(cx+r*.83,cy-r*.42); ctx.closePath(); ctx.fill(); ctx.stroke()
+                    ctx.fillStyle="#263847"; ctx.beginPath(); ctx.arc(cx-r*.6,cy+r*.8,r*.23,0,Math.PI*2); ctx.fill()
+                    ctx.beginPath(); ctx.arc(cx+r*.6,cy+r*.8,r*.23,0,Math.PI*2); ctx.fill()
+                    ctx.beginPath(); ctx.moveTo(cx-r*1.15,cy+r*1.1); ctx.lineTo(cx+r*1.15,cy+r*1.1); ctx.stroke()
+                }
                 if (item.caption) {
-                    // 矿车 evacuation point / 中转站 caption under the icon.
-                    ctx.save(); ctx.scale(1/scale, 1/scale)
-                    ctx.font="bold "+screenSize+"px sans-serif"
-                    var cw=ctx.measureText(item.caption).width/2+1
-                    var tx=Math.max(cw+1, Math.min(w*scale-cw-1, cx*scale))
-                    var ty=Math.max(screenSize, Math.min(h*scale-screenSize, (cy+r*1.1)*scale+screenSize*.75))
-                    ctx.lineJoin="round"; ctx.strokeStyle="#203b51"; ctx.lineWidth=1.8
-                    ctx.strokeText(item.caption, tx, ty); ctx.fillStyle="#ffffff"; ctx.fillText(item.caption, tx, ty)
+                    var cartSize=Math.max(10.5, Math.min(15, Math.max(w,h)*.0105*scale))*.80/scale
+                    // Measure at a fixed integer font size, then scale to the fractional screen size.
+                    var unit=cartSize/64, offset=item.captionOffset || [0,0], baseY=cy
+                    ctx.save()
+                    ctx.font="bold 64px sans-serif"
+                    var textWidth=ctx.measureText(item.caption).width*unit
+                    var cw=Math.min(w/2-1, textWidth/2+1/scale), padding=cartSize*.6
+                    if (icon) {
+                        var below=cy+r*1.1+cartSize*.65
+                        baseY=below <= h-padding ? below : cy-r*1.05-cartSize*.55
+                    }
+                    var tx=Math.max(cw+1, Math.min(w-cw-1, cx+offset[0]))
+                    var ty=Math.max(padding, Math.min(h-padding, baseY+offset[1]))
+                    ctx.translate(tx,ty)
+                    ctx.scale(unit*Math.min(1, Math.max(1, cw*2)/Math.max(1,textWidth)),unit)
+                    ctx.lineJoin="round"; ctx.strokeStyle="#203b51"; ctx.lineWidth=1.8*.80/(scale*unit)
+                    ctx.strokeText(item.caption, 0, 0); ctx.fillStyle="#ffffff"; ctx.fillText(item.caption, 0, 0)
                     ctx.restore()
                 }
             } else {
@@ -620,6 +632,32 @@ Item {
                                     ctx.strokeStyle=pass === 0 ? outlineColor : lines[i].color
                                     ctx.lineWidth=(pass === 0 ? baseW * outlineScale * wScale : baseW * wScale)/scale
                                     ctx.lineJoin="round"; ctx.lineCap="round"; ctx.stroke()
+                                }
+                            }
+                            // Divide only shared edges. The original centerline, outline,
+                            // selected leg, point order and length are left intact.
+                            var shared = root.state.sharedColors || []
+                            for (var ri = 0; ri < shared.length; ++ri) {
+                                var run = shared[ri], vertices = run.vertices
+                                var count = run.colors.length
+                                var span = baseW * run.scale / scale
+                                for (var lane = 0; lane < count; ++lane) {
+                                    var left = span * (lane / count - 0.5)
+                                    var right = span * ((lane + 1) / count - 0.5)
+                                    var p = vertices[0]
+                                    ctx.beginPath()
+                                    ctx.moveTo(p[0] + p[2] * left, p[1] + p[3] * left)
+                                    for (var v = 1; v < vertices.length; ++v) {
+                                        p = vertices[v]
+                                        ctx.lineTo(p[0] + p[2] * left, p[1] + p[3] * left)
+                                    }
+                                    for (var u = vertices.length - 1; u >= 0; --u) {
+                                        p = vertices[u]
+                                        ctx.lineTo(p[0] + p[2] * right, p[1] + p[3] * right)
+                                    }
+                                    ctx.closePath()
+                                    ctx.fillStyle = run.colors[lane]
+                                    ctx.fill()
                                 }
                             }
                             // Labels sit above route lines and below the numbered markers.

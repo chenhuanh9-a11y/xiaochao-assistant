@@ -583,7 +583,8 @@ class _ImportedStructureGraph:
     @staticmethod
     def floor_lines(segments, floor):
         fid = str(floor)
-        return [(list(seg["points"]), seg["color"]) for seg in segments if str(seg["floor"]) == fid]
+        return [(list(seg.get("displayPoints", seg["points"])), seg["color"])
+                for seg in segments if str(seg["floor"]) == fid]
 
     @staticmethod
     def floor_line_width_scales(segments, floor):

@@ -17,7 +17,7 @@ from route_scopes import SCOPES, structure_package_import_hint
 
 class PlazaRows(ResourceRows):
     fields = ("key", "title", "description", "author", "scopeLabel", "mapCount", "downloadCount", "updatedDate",
-              "installed", "updateAvailable", "thumbnailUrl", "coverUrl")
+              "installed", "updateAvailable", "localNewer", "thumbnailUrl", "coverUrl")
 
 
 class SubmissionRows(ResourceRows):
@@ -432,10 +432,11 @@ class RoutePlazaService(QObject):
         rows = []
         for route in self._public_routes():
             local = installed.get((route.scope.id, route.work_id), {})
+            delta = route.work_revision_delta(local)
             rows.append(dict(key=route.key, title=route.title, description=route.description, author=route.author,
                 scopeLabel=route.scope.label, mapCount=route.map_count, downloadCount=route.download_count,
                 updatedDate=route.updated_date, installed=local.get("versionId") == route.version_id,
-                updateAvailable=bool(local) and route.revision > local.get("revision", 0),
+                updateAvailable=delta > 0, localNewer=delta < 0,
                 thumbnailUrl=thumbnails.get((route.key, "local"), ""), coverUrl=thumbnails.get((route.key, "cover"), "")))
         self.model.reconcile(rows)
 
@@ -873,6 +874,10 @@ class RoutePlazaService(QObject):
 
     def _download_in_scope(self, route):
         if not self._check_structure(route):
+            return
+        local = self.galleries.plazaSources().get((route.scope.id, route.work_id), {})
+        if route.work_revision_delta(local) < 0:
+            self._note("本地路线版本较新，已保留本地路线。请刷新广场。", True)
             return
         context = self.galleries.plazaInstallContext()
         if context is None:

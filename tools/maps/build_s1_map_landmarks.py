@@ -43,6 +43,22 @@ IMPORTANT_ROOMS = {
 MODES = {"difficult": "106", "nightmare": "107"}
 
 
+def _caption_offset(item, matrix):
+    if "captionOffset" not in item:
+        return None
+    delta = item["captionOffset"]
+    if (item.get("kind") != "room" or item.get("label") not in ("矿车", "矿车中转站")
+            or not isinstance(delta, list) or len(delta) != 2
+            or not all(type(v) in (int, float) and -16384 <= v <= 16384 for v in delta)):
+        raise ValueError("矿车文字偏移无效")
+    a, b, _, d, e, _ = matrix
+    dx, dy = delta
+    out = [a * dx + b * dy, d * dx + e * dy]
+    if not all(-16384 <= v <= 16384 for v in out):
+        raise ValueError("矿车文字偏移超出范围")
+    return [round(v, 6) for v in out]
+
+
 def _mask_sha256(mask) -> str:
     return hashlib.sha256(np.ascontiguousarray(np.asarray(mask) > 0, dtype=np.uint8).tobytes()).hexdigest()
 
@@ -113,6 +129,9 @@ def build(android_path: Path, packages: list[Path]) -> dict:
                         raise ValueError(f"标注不在原生画布内：{mid} {fid} {item['id']}")
                     items.append(dict(id=str(item["id"]), kind=item["kind"], label=str(item["label"]),
                                       x=round(nx, 2), y=round(ny, 2)))
+                    offset = _caption_offset(item, (a, b, c, d, e, f))
+                    if offset is not None:
+                        items[-1]["captionOffset"] = offset
                 out[fid] = dict(width=target["width"], height=target["height"],
                                 maskSha256=target["maskSha256"],
                                 androidLayerMaskSha256=str(row["layerMaskSha256"]),

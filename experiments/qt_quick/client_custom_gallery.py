@@ -25,7 +25,8 @@ from scoped_route_library import ScopedRouteLibrary
 from custom_maps import (BASE_THEMES, BASE_THEME_MAP, COLORS, DEFAULT_COLOR, DEFAULT_GALLERY_FILE,
                          DEFAULT_THEME, FLOORS, FLOOR_LABELS, GALLERY_MAX_BYTES, GALLERY_SCHEMA, HIGHLIGHT_COLORS,
                          LINE_WIDTHS, MAX_POINTS, ROUTE_STYLE, CustomMapLibrary, GalleryStore,
-                         RouteError, encode_gallery, insertion_index, marker_groups, recolor_base_image)
+                         RouteError, encode_gallery, insertion_index, marker_groups, recolor_base_image,
+                         shared_color_runs)
 from route_length import (UNIT_SHORT_DESCRIPTION, empty_route_length, map_floor_ids,
                           map_reference_span, summarize_route_length)
 
@@ -59,6 +60,16 @@ def _shared_opening_floor(gallery, map_id, current, available):
     if row.get("b4Drawing") and "-4" in available:
         targets.append("-4")
     return current if not targets or current in targets else targets[0]
+
+
+def _draft_opening_floor(current, floors, points, segments, graph):
+    """Retain a visible waypoint or pass-through line when reopening a personal draft."""
+    targets = [p["floor"] for p in points if p.get("floor") in floors]
+    if not targets or current in targets:
+        return current
+    if any(graph.floor_lines([leg], current) for leg in segments):
+        return current
+    return targets[0]
 
 
 def _outline_floors(library, graph):
@@ -543,7 +554,7 @@ class CustomGalleryService(QObject):
             self._load()
             raise
 
-    def _state_for_selection(self):
+    def _state_for_selection(self, *, opening_card=False):
         store = self._store
         available = {row["id"] for row in self._map_metadata}
         galleries = []
@@ -588,9 +599,6 @@ class CustomGalleryService(QObject):
                     self._floor = floors[0]
                 outlines = _outline_floors(self.library, graph)
                 state.update(supportsTrueRooms=bool(outlines), roomOutlineFloors=outlines)
-                asset = self.library.floor(self._map, self._floor)
-                fourth_planner = graph.fourth() if self._floor == "-4" and hasattr(graph, "fourth") else None
-                state["hasMinecartTarget"] = bool(fourth_planner and fourth_planner.cart)
                 points = store.route(self._gallery, self._map)
                 ink = store.fourth_drawing(self._gallery, self._map)
                 state["hasFourthDrawing"] = bool(ink)
@@ -603,6 +611,14 @@ class CustomGalleryService(QObject):
                         segments = fourth.display_segments(self.library, self._map, ink) + segments
                 except RouteError as error:
                     state["planError"] = str(error)
+                # The existing plan is enough to distinguish an empty floor from one
+                # that carries a connecting leg but no target. Never replan just to open.
+                if (opening_card and not ink and not state["readonly"] and not state["source"]
+                        and not self._committed.get(self._gallery, {}).get("originWorkId")):
+                    self._floor = _draft_opening_floor(self._floor, floors, points, segments, graph)
+                asset = self.library.floor(self._map, self._floor)
+                fourth_planner = graph.fourth() if self._floor == "-4" and hasattr(graph, "fourth") else None
+                state["hasMinecartTarget"] = bool(fourth_planner and fourth_planner.cart)
                 inverse = asset.to_image
                 def xy(point):
                     x, y, z = inverse @ [point[0], point[1], 1]
@@ -657,6 +673,10 @@ class CustomGalleryService(QObject):
                     imageHeight=int(asset.image_size[1]),
                     points=points,
                     lines=lines,
+                    sharedColors=shared_color_runs([
+                        ([(p["x"], p["y"]) for p in line["points"]], line["color"], line["widthScale"])
+                        for line in lines
+                    ]),
                     markers=markers,
                     highlights=highlights,
                     landmarks=self._landmarks(self._map, self._floor),
@@ -758,7 +778,8 @@ class CustomGalleryService(QObject):
         except (OSError, ValueError, KeyError, TypeError):
             return []
 
-    def _run(self, function, message="", *, galleries_changed=False, on_done=None, initialize=True):
+    def _run(self, function, message="", *, galleries_changed=False, on_done=None, initialize=True,
+             opening_card=False):
         if self._closed or self._busy or self._pending:
             return False
         self._busy = True
@@ -776,7 +797,7 @@ class CustomGalleryService(QObject):
             state = None
             if self._store is not None:
                 try:
-                    state = self._state_for_selection()
+                    state = self._state_for_selection(opening_card=opening_card and error is None)
                 except Exception as exc:
                     if error is None:
                         error = exc
@@ -866,7 +887,7 @@ class CustomGalleryService(QObject):
             self._map = mid
             self._editing = True
             self._past, self._future = [], []
-        self._run(select)
+        self._run(select, opening_card=not self._editing)
 
     @Slot()
     def browseGalleries(self):
@@ -1016,9 +1037,18 @@ class CustomGalleryService(QObject):
             if len(points) >= getattr(self.library, "max_points", MAX_POINTS):
                 raise ValueError(f"一张地图最多 {getattr(self.library, 'max_points', MAX_POINTS)} 个目标")
             asset = self.library.floor(self._map, self._floor)
-            u, v, z = asset.to_native @ [image_x, image_y, 1]
             graph = self.library.graph(self._map)
             android_editing = getattr(graph, "uses_android_editing", lambda floor: False)(self._floor)
+            x, y = image_x, image_y
+            if not minecart and self._floor == "-4" and android_editing and graph.fourth():
+                # room-guide.js rounds taps to image pixels before testing the grid.
+                # Fractions at a door can otherwise select the neighboring corridor.
+                width, height = asset.image_size
+                if not (0 <= x <= width and 0 <= y <= height):
+                    raise RouteError("B4 目标超出地图")
+                x = min(width - 1, math.floor(x + 0.5))
+                y = min(height - 1, math.floor(y + 0.5))
+            u, v, z = asset.to_native @ [x, y, 1]
             if minecart:
                 planner = graph.fourth() if self._floor == "-4" else None
                 if not planner or not planner.cart:
